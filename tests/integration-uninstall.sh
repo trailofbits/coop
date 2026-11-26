@@ -106,7 +106,6 @@ JSON
 seed_data_dir() {
     local data_dir="$HOME/.coop"
     mkdir -p "$data_dir/images" "$data_dir/instances"
-    # Touch a config so config_path_is_under_data_dir has something to look at.
     : > "$data_dir/config.toml"
 }
 
@@ -171,6 +170,25 @@ else
     fail "uninstall --yes --keep-data exited non-zero" "$(tail -5 "$TMPDIR/t1.log")"
 fi
 
+# A config load failure must not redirect a purge to the default directory.
+fresh_binary
+printf '[invalid\n' > "$TMPDIR/malformed.toml"
+for cfg in "$TMPDIR/missing.toml" "$TMPDIR/malformed.toml"; do
+    if ! "$TMPDIR/bin/coop" --config "$cfg" uninstall --yes --purge > "$TMPDIR/config-error.log" 2>&1 \
+        && grep -q -- '--keep-data' "$TMPDIR/config-error.log" \
+        && [[ -f "$HOME/.coop/config.toml" && -f "$TMPDIR/bin/coop" ]]; then
+        pass "uninstall preserves data and binary for $(basename "$cfg")"
+    else
+        fail "uninstall selected a fallback or omitted recovery instructions for $(basename "$cfg")"
+    fi
+done
+if "$TMPDIR/bin/coop" --config "$TMPDIR/malformed.toml" uninstall --yes --keep-data \
+    && [[ -f "$HOME/.coop/config.toml" && ! -f "$TMPDIR/bin/coop" ]]; then
+    pass "explicit keep-data permits uninstall with a malformed config"
+else
+    fail "keep-data recovery with a malformed config failed"
+fi
+
 # ── Test 2: --yes --purge wipes everything ───────────────────────────────────
 
 echo "==> Test 2: --yes --purge removes binary + data + update-check state"
@@ -179,7 +197,14 @@ seed_data_dir
 seed_state
 seed_ssh_config
 
-if "$TMPDIR/bin/coop" uninstall --yes --purge > "$TMPDIR/t2.log" 2>&1; then
+# An explicit config outside the data directory survives a successful purge.
+: > "$TMPDIR/external.toml"
+if "$TMPDIR/bin/coop" --config "$TMPDIR/external.toml" uninstall --yes --purge > "$TMPDIR/t2.log" 2>&1; then
+    if [[ -f "$TMPDIR/external.toml" ]] && grep -Fq "Config at $TMPDIR/external.toml is outside the data directory" "$TMPDIR/t2.log"; then
+        pass "external config preserved and reported"
+    else
+        fail "external config missing or its location was not reported"
+    fi
     if [[ -e "$TMPDIR/bin/coop" ]]; then
         fail "binary still present after --purge"
     else

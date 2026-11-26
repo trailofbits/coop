@@ -444,9 +444,8 @@ exclude_re = [
   "\\breport_setup\\b",
 
   # admin.rs — uninstall/init IO: terminal summary, recursive data-dir wipe,
-  # self-binary removal. The decide_remove_data / config_path_is_under_data_dir
-  # / is_dev_target_path / is_nix_store_path predicates are pure and stay in
-  # scope (unit-tested). The Nix install check exercises the early refusal.
+  # self-binary removal. The decide_remove_data, is_dev_target_path, and
+  # is_nix_store_path predicates stay in scope (unit-tested).
   "\\bprint_uninstall_summary\\b",
   "\\bwipe_data_dir\\b",
   "\\bremove_self_binary\\b",
