@@ -67,6 +67,8 @@
               pkgs.gitMinimal
               pkgs.gnused
               pkgs.openssh
+              pkgs.rsync
+              pkgs.zsh
             ];
             # Guest simulations need store tools and a usable login shell.
             # Use Bash's readonly BASHOPTS for the rejected-assignment fixture;
@@ -114,15 +116,8 @@
                 "--skip=commands::lifecycle::tests::check_reprovision_workspace_source_rejects_a_non_utf8_workspace_dir"
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-                # These tests remain enabled in ordinary Linux cargo test runs.
-                # The PID fixture renames sleep's argv[0], which breaks nixpkgs'
-                # multicall coreutils. Its probes also require privileged sudo,
-                # which is unavailable in the Nix build sandbox.
-                "--skip=config::tests::is_running_true_for_live_firecracker_like_pid"
-
                 # Nix's Linux syscall filter rejects setxattr with ENOTSUP, so
-                # the ACL fixtures fail even on ACL-capable filesystems.
-                "--skip=vm::tests::pid_trampoline_normalizes_inherited_default_acl"
+                # the ACL fixture fails even on ACL-capable filesystems.
                 "--skip=private_storage::tests::removes_access_and_inherited_acls"
               ];
 
