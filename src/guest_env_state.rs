@@ -132,15 +132,8 @@ impl GuestEnvState {
     pub fn save(&self, inst: &Instance) -> Result<()> {
         let path = inst.guest_env_state_path();
         if self.entries.is_empty() {
-            // Don't leave a stale or empty snapshot behind — the
-            // missing-file branch already encodes "nothing to overlay."
-            if let Err(e) = crate::fs_util::remove_private_if_exists(&path) {
-                tracing::debug!(
-                    "Failed to remove empty guest_env state {} (non-fatal): {e}",
-                    path.display()
-                );
-            }
-            return Ok(());
+            return crate::fs_util::remove_private_if_exists(&path)
+                .context("Failed to remove guest_env.json");
         }
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize guest_env state")?;
@@ -215,6 +208,16 @@ mod tests {
     }
 
     // ── EnvVarName ───────────────────────────────────────────
+
+    #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = fake_instance(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.guest_env_state_path()).unwrap();
+
+        let error = GuestEnvState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("guest_env.json"));
+    }
 
     #[test]
     fn env_var_name_rejects_invalid_forms() {
