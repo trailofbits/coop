@@ -826,7 +826,8 @@ EOF
     fi
 
     local setup_started=$SECONDS
-    if coop setup -y --image "$image" --agent codex --rebuild "${setup_args[@]}"; then
+    if coop setup -y --image "$image" --agent codex --profile python \
+        --guest-user vscode --rebuild "${setup_args[@]}"; then
         printf 'TIMING setup:codex-only %ds\n' "$((SECONDS - setup_started))"
         pass "Codex-only image setup"
     else
@@ -895,6 +896,13 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
     else
         fail "Codex CLI, Code Mode host and account support are installed" "$(guest_stderr)"
     fi
+    if [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]] \
+        && [[ "$(guest_exec id -un)" == vscode ]] \
+        && guest_exec python3 --version >/dev/null; then
+        pass "builder image preserves alternate user and Python profile"
+    elif [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]]; then
+        fail "builder image preserves alternate user and Python profile" "$(guest_stderr)"
+    fi
     if guest_exec test ! -e /usr/local/bin/claude \
         && guest_exec test ! -e /usr/local/bin/grok \
         && guest_exec test ! -e /usr/local/bin/claude-yolo \
@@ -948,6 +956,101 @@ assert json.load(sys.stdin)["agents"] == ["codex"]
         fail "Codex-only VM cleanup" "$HARNESS_ERR"
     fi
     unset GUEST_INSTANCE
+}
+
+builder_artifacts_absent() {
+    local name="$1"
+    [[ ! -e "$HOME/.coop/instances/$name" ]] \
+        && ! ip -o link show | grep -Eq '(^|[[:space:]])tap[0-9]+:' \
+        && [[ -z "$(systemctl --system --no-legend list-units --state=active 'coop-vmm-*' 2>/dev/null)" ]]
+}
+
+wait_for_builder_pid() {
+    local name="$1"
+    for _ in {1..240}; do
+        [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+test_builder_failure_recovery() {
+    [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]] || return 0
+    echo ""
+    echo "=== Phase: Firecracker builder failure and recovery ==="
+    local image=selective-codex name image_dir original_inode original_config
+    image_dir="$HOME/.coop/images/$image"
+    name=$(cat "$HOME/.coop/firecracker-builder-name") || {
+        fail "builder persisted recovery identity" "identity file is missing"
+        return
+    }
+    original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
+    original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
+
+    printf '#!/bin/bash\nexit 23\n' > "$tmpdir/builder-fail.sh"
+    if coop_fails setup -y --image "$image" --agent codex --rebuild \
+        --post-install "$tmpdir/builder-fail.sh" \
+        && builder_artifacts_absent "$name"; then
+        pass "failed builder provisioner tears down VM and TAP"
+    else
+        fail "failed builder provisioner tears down VM and TAP" "$HARNESS_ERR"
+    fi
+    if [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" == "$original_inode" \
+        && "$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)" == "$original_config" ]]; then
+        pass "failed builder leaves published image and metadata intact"
+    else
+        fail "failed builder leaves published image and metadata intact"
+    fi
+
+    if coop_fails setup -y --image "$image" --agent codex --rebuild --builder-timeout 1s \
+        && builder_artifacts_absent "$name"; then
+        pass "builder timeout tears down VM and TAP"
+    else
+        fail "builder timeout tears down VM and TAP" "$HARNESS_ERR"
+    fi
+
+    "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+        --rebuild >"$tmpdir/builder-interrupt.log" 2>&1 &
+    local setup_pid=$!
+    if wait_for_builder_pid "$name"; then
+        kill -TERM "$setup_pid" 2>/dev/null || true
+        for _ in {1..120}; do
+            kill -0 "$setup_pid" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$setup_pid" 2>/dev/null; then
+            kill -KILL "$setup_pid" 2>/dev/null || true
+        fi
+        local interrupted_status=0
+        wait "$setup_pid" 2>/dev/null || interrupted_status=$?
+        if [[ "$interrupted_status" -ne 0 ]] && builder_artifacts_absent "$name"; then
+            pass "handled interruption tears down builder"
+        else
+            fail "handled interruption tears down builder" "builder artifacts remain"
+        fi
+    else
+        kill -KILL "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        fail "handled interruption reaches a running builder" "builder PID did not appear"
+    fi
+
+    "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+        --rebuild >"$tmpdir/builder-hard-kill.log" 2>&1 &
+    setup_pid=$!
+    if wait_for_builder_pid "$name"; then
+        kill -KILL "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        if coop_fails setup -y --image "$image" --agent codex --rebuild --builder-timeout 1s \
+            && builder_artifacts_absent "$name"; then
+            pass "retry reclaims hard-interrupted builder before allocating a new one"
+        else
+            fail "retry reclaims hard-interrupted builder before allocating a new one" "$HARNESS_ERR"
+        fi
+    else
+        kill -KILL "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        fail "hard interruption reaches a running builder" "builder PID did not appear"
+    fi
 }
 
 test_up_creates_primary_instance() {
@@ -10340,6 +10443,7 @@ EOF
 
     if [[ "$SHARD" == selective ]]; then
         run_timed_test test_selective_image
+        run_timed_test test_builder_failure_recovery
         summary
         return
     fi

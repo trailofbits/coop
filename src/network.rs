@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -447,6 +448,163 @@ pub fn teardown_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
             .map(PathBuf::from)
             .collect()
     })
+}
+
+/// Tear down a temporary image builder without letting a stuck host network
+/// tool hold its instance registration and cancellation path indefinitely.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bounded builder-only teardown follows the shared TAP and bridge rule set"
+)]
+pub(crate) fn teardown_builder_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let policy = production_network_policy()?;
+    let resolve = |tool| {
+        resolve_network_tool_with_candidates(
+            tool,
+            cfg,
+            &tool
+                .production_candidates()
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+            &policy,
+        )
+    };
+    let ip = resolve(NetworkTool::Ip)?;
+    let launch = TrustedLaunchContext::system();
+    let tap = inst.tap_device();
+    if builder_network_status(&launch.command(&ip).args(["link", "show", &tap]), deadline)? {
+        let sudo = resolve(NetworkTool::Sudo)?;
+        builder_network_require(
+            &launch.elevated(&sudo, &ip).args(["link", "del", &tap]),
+            deadline,
+            "builder TAP",
+        )?;
+    }
+    if !builder_network_status(
+        &launch.command(&ip).args(["link", "show", BRIDGE_NAME]),
+        deadline,
+    )? {
+        return Ok(());
+    }
+    let ports = builder_network_output(
+        &launch
+            .command(&ip)
+            .args(["link", "show", "master", BRIDGE_NAME]),
+        deadline,
+    )?;
+    if !ports.status.success() || !String::from_utf8_lossy(&ports.stdout).trim().is_empty() {
+        return Ok(());
+    }
+    let host_iface = match &cfg.host_iface {
+        HostInterface::Named(name) => name.as_str().to_owned(),
+        HostInterface::Auto => {
+            let output = builder_network_output(
+                &launch.command(&ip).args(["route", "show", "default"]),
+                deadline,
+            )?;
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .skip_while(|part| *part != "dev")
+                .nth(1)
+                .map_or_else(|| "eth0".to_owned(), str::to_owned)
+        }
+    };
+    let sudo = resolve(NetworkTool::Sudo)?;
+    if let Ok(iptables) = resolve(NetworkTool::Iptables) {
+        let mut isolation = vec!["-D", "FORWARD"];
+        isolation.extend(GUEST_ISOLATION_SPEC);
+        for args in [
+            isolation,
+            vec![
+                "-t",
+                "nat",
+                "-D",
+                "POSTROUTING",
+                "-o",
+                &host_iface,
+                "-j",
+                "MASQUERADE",
+            ],
+            vec![
+                "-D",
+                "FORWARD",
+                "-i",
+                BRIDGE_NAME,
+                "-o",
+                &host_iface,
+                "-j",
+                "ACCEPT",
+            ],
+            vec![
+                "-D",
+                "FORWARD",
+                "-i",
+                &host_iface,
+                "-o",
+                BRIDGE_NAME,
+                "-m",
+                "state",
+                "--state",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        ] {
+            let _ =
+                builder_network_status(&launch.elevated(&sudo, &iptables).args(args), deadline)?;
+        }
+    }
+    builder_network_require(
+        &launch
+            .elevated(&sudo, &ip)
+            .args(["link", "set", BRIDGE_NAME, "down"]),
+        deadline,
+        "builder bridge shutdown",
+    )?;
+    builder_network_require(
+        &launch
+            .elevated(&sudo, &ip)
+            .args(["link", "del", BRIDGE_NAME]),
+        deadline,
+        "builder bridge removal",
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_output(
+    cmd: &Cmd,
+    deadline: Instant,
+) -> Result<crate::process_output::BoundedOutput> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("Builder network teardown deadline expired");
+    }
+    crate::process_output::run_bounded(
+        &mut cmd.build(),
+        crate::process_output::CapturePolicy {
+            stdout_max: 64 * 1024,
+            stderr_max: 4096,
+            completion: crate::process_output::CompletionPolicy::Deadline(remaining),
+        },
+    )
+    .context("Builder network teardown command failed")
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_status(cmd: &Cmd, deadline: Instant) -> Result<bool> {
+    Ok(builder_network_output(cmd, deadline)?.status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_require(cmd: &Cmd, deadline: Instant, operation: &str) -> Result<()> {
+    if !builder_network_status(cmd, deadline)? {
+        bail!("Failed to complete {operation}");
+    }
+    Ok(())
 }
 
 fn teardown_tap_with_policy(

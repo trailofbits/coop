@@ -2188,6 +2188,8 @@ fn instance_name_limit(instances_dir: &Path) -> Result<usize> {
 #[derive(Clone, Copy)]
 pub(crate) enum AllocationName<'a> {
     Explicit(&'a InstanceName),
+    #[cfg(target_os = "linux")]
+    Builder(&'a InstanceName),
     Workspace(&'a Path),
     Generated(&'a InstanceName),
     Index,
@@ -2788,15 +2790,18 @@ impl CoopConfig {
                 .context("All 253 instance slots are in use")?,
         };
 
+        #[cfg(target_os = "linux")]
+        let builder_allocation = matches!(name, AllocationName::Builder(_));
         let max_name_len = instance_name_limit(&instances_dir)?;
         let available = |candidate: &InstanceName| {
             candidate_dir_available(
                 fs::symlink_metadata(instances_dir.join(candidate.as_str())).map(|_| ()),
             )
         };
-
         let name = match name {
             AllocationName::Explicit(name) => name.clone(),
+            #[cfg(target_os = "linux")]
+            AllocationName::Builder(name) => name.clone(),
             AllocationName::Workspace(path) => {
                 let basename = path
                     .file_name()
@@ -2810,6 +2815,15 @@ impl CoopConfig {
                 InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
             }
         };
+
+        #[cfg(target_os = "linux")]
+        if self.firecracker_builder_name()?.as_ref() == Some(&name) {
+            if !builder_allocation {
+                bail!("'{name}' is reserved for the private image builder");
+            }
+        } else if builder_allocation {
+            bail!("Builder allocation has no matching saved identity");
+        }
 
         if name.as_str().len() > max_name_len {
             bail!(

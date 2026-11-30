@@ -43,10 +43,12 @@ The KVM matrix sets `COOP_TEST_SKIP_BRIDGE=1` because regular CI runs that
 host-only gate. Unsharded full runs still include it.
 The `selective` shard alone sets `COOP_TEST_BUILDER_VM=1` to exercise the
 experimental Linux builder. Its post-install witness runs inside Firecracker,
-and the resulting Codex-only image boots as a project VM. Other shards use the
-default chroot path. This builder check does not cover failed provisioning,
-timeout or interruption cleanup, alternate guest users, or arbitrary profiles
-inside the builder; those remain required before making it the default.
+disables SSH and vsock before same-session repair, and the resulting Codex-only
+image boots as a project VM with an alternate guest user and Python profile.
+The shard also checks failed provisioning, timeout, handled interruption, and
+retry after a hard interruption, including builder VM and TAP teardown. Other
+shards use the default chroot path. Full agent/profile combinations and the
+macOS/Lima backend are separate validation gates.
 
 ## Cross-platform compile and lint checks
 

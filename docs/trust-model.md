@@ -207,8 +207,9 @@ origins runtime-selectable. See [architecture](ARCHITECTURE.md#coop-update).
   in the guest at boot, avoiding the normal host mount during creation and
   restore. Host filesystem parsing remains in base preparation, resize,
   commit, and legacy image paths. A saved builder identity directs retry cleanup after a hard
-  interruption, but that recovery and full profile compatibility are not yet
-  covered by builder integration tests.
+  interruption. The selective Linux KVM shard exercises that recovery and a
+  Python profile with an alternate guest user; full profile combinations are
+  not yet covered by builder integration tests.
 - `DOCKER_INSECURE_NO_IPTABLES_RAW=1`, `iptables-legacy`, and a static guest
   resolver are guest-side workarounds for the minimal Firecracker CI kernel.
   See [platform notes](platform-notes.md).

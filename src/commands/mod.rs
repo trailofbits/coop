@@ -55,6 +55,8 @@ fn merge_runtime_guest_env(
 /// Shared by `coop destroy --all` and `coop uninstall`. Does **not** remove
 /// the `data_dir` itself or the binary — uninstall handles those.
 fn purge_all_data(be: &backend::PlatformBackend, cfg: &config::CoopConfig) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _builder_lock = crate::setup::recover_firecracker_builder_for_purge(cfg)?;
     let instances = cfg.list_instances()?;
     for inst in &instances {
         tracing::info!("Destroying instance '{}'", inst.name);

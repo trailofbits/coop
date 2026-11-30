@@ -1394,11 +1394,17 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // Compose the install recipe and compute its hashes.
     let recipe_script =
         compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
+    let builder_mode = std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1");
+    let script_hash = if builder_mode {
+        Sha256Hash::of(format!("{recipe_script}{SCRIPT_BUILDER_NETWORK}"))
+    } else {
+        Sha256Hash::of(&recipe_script)
+    };
     let post_install_content = load_post_install(opts.post_install.as_ref())?;
     let recipe = BuildRecipe {
         profiles: &profiles,
         extra_packages: &extra_packages,
-        script_hash: Sha256Hash::of(&recipe_script),
+        script_hash,
         post_install_hash: post_install_content.as_ref().map(Sha256Hash::of),
         script: &recipe_script,
         post_install_content: post_install_content.as_deref(),
@@ -1448,7 +1454,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
-        capabilities: if std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1") {
+        capabilities: if builder_mode {
             BTreeSet::from([
                 ImageCapability::FirecrackerVsockSsh,
                 ImageCapability::FirecrackerOnlineExt4Growth,
@@ -1595,7 +1601,10 @@ fn build_template(
     let marker_json = serde_json::to_string_pretty(template_config)
         .context("Failed to serialize version marker")?;
     let full_script = compose_full_script(recipe.script, &marker_json, recipe.post_install_content);
-    if std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1") {
+    if template_config
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+    {
         install_guest_packages_in_builder(
             cfg,
             image,
@@ -1878,6 +1887,8 @@ fn compose_full_script(
 const SCRIPT_PREAMBLE: &str = include_str!("../scripts/guest/preamble.sh");
 const SCRIPT_GUEST_CONFIG: &str = include_str!("../scripts/guest/guest-config.sh");
 const SCRIPT_CLEANUP: &str = include_str!("../scripts/guest/cleanup.sh");
+#[cfg(target_os = "linux")]
+const SCRIPT_BUILDER_NETWORK: &str = include_str!("../scripts/guest/builder-network.sh");
 
 // ── Infrastructure (prerequisites, FC, kernel) ────────────────
 
@@ -2845,6 +2856,35 @@ fn ensure_firecracker_builder_name(cfg: &CoopConfig) -> Result<InstanceName> {
 }
 
 #[cfg(target_os = "linux")]
+fn recover_firecracker_builder(cfg: &CoopConfig, name: &InstanceName) -> Result<()> {
+    let dir = cfg.instances_dir().join(name.as_str());
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Cannot inspect interrupted builder directory"),
+        Ok(_) => {}
+    }
+    let previous =
+        Instance::load(&dir).context("Cannot recover interrupted Firecracker builder metadata")?;
+    if previous.name != *name || previous.dir != dir {
+        bail!("Saved Firecracker builder identity does not match its instance directory");
+    }
+    cleanup_builder_vm(cfg, &previous).context("Cannot recover interrupted Firecracker builder")
+}
+
+/// Hold the builder lifecycle lock until `destroy --all` or uninstall has
+/// finished deleting shared state, so an in-flight builder cannot reappear.
+#[cfg(target_os = "linux")]
+pub(crate) fn recover_firecracker_builder_for_purge(
+    cfg: &CoopConfig,
+) -> Result<crate::fs_util::FileLock> {
+    let lock = crate::fs_util::lock_sibling(&cfg.data_dir.join("firecracker-builder"))?;
+    if let Some(name) = cfg.firecracker_builder_name()? {
+        recover_firecracker_builder(cfg, &name)?;
+    }
+    Ok(lock)
+}
+
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_lines,
     reason = "ordered builder lifecycle and cleanup"
@@ -2869,18 +2909,9 @@ fn install_guest_packages_in_builder(
     // VMM, disk, and TAP before allocating another network identity.
     let _builder_lock = crate::fs_util::lock_sibling(&cfg.data_dir.join("firecracker-builder"))?;
     let builder_name = ensure_firecracker_builder_name(cfg)?;
-    let previous_dir = cfg.instances_dir().join(builder_name.as_str());
-    if fs::symlink_metadata(&previous_dir).is_ok() {
-        let previous = Instance::load(&previous_dir)
-            .context("Cannot recover interrupted Firecracker builder metadata")?;
-        if previous.name != builder_name || previous.dir != previous_dir {
-            bail!("Saved Firecracker builder identity does not match its instance directory");
-        }
-        cleanup_builder_vm(cfg, &previous)
-            .context("Cannot recover interrupted Firecracker builder")?;
-    }
+    recover_firecracker_builder(cfg, &builder_name)?;
     let (mut builder, _provisioning) =
-        cfg.allocate_for_provisioning(AllocationName::Explicit(&builder_name), image)?;
+        cfg.allocate_for_provisioning(AllocationName::Builder(&builder_name), image)?;
     builder.firecracker_control = FirecrackerControlMode::LegacyTcp;
     let deadline = builder_timeout.unwrap_or(SETUP_TOOL_DEADLINE);
     let started = Instant::now();
@@ -2932,6 +2963,8 @@ fn install_guest_packages_in_builder(
         let mut input = tempfile::tempfile_in(&cfg.data_dir)
             .context("Cannot create private builder recipe input")?;
         input.write_all(script.as_bytes())?;
+        input.write_all(b"\n")?;
+        input.write_all(SCRIPT_BUILDER_NETWORK.as_bytes())?;
         input.seek(SeekFrom::Start(0))?;
         let mut upload = target.ssh_command()?;
         upload
@@ -3015,7 +3048,7 @@ fn install_guest_packages_in_builder(
     })();
     let cleanup = cleanup_builder_vm(cfg, &builder);
     match (result, cleanup) {
-        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => crate::signal::check_shutdown(),
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(cleanup)) => Err(cleanup).context("Builder cleanup failed"),
         (Err(error), Err(cleanup)) => {
@@ -3217,7 +3250,7 @@ fn cleanup_builder_vm(cfg: &CoopConfig, builder: &Instance) -> Result<()> {
     if let Err(error) = crate::firecracker_jail::cleanup_stopped(builder) {
         errors.push(format!("jail: {error:#}"));
     }
-    if let Err(error) = crate::network::teardown_tap(&cfg.network, builder) {
+    if let Err(error) = crate::network::teardown_builder_tap(&cfg.network, builder) {
         errors.push(format!("network: {error:#}"));
     }
     if let Err(error) = crate::privileged_disk::ensure_disk_unmounted(&builder.rootfs_path()) {
@@ -4078,8 +4111,13 @@ mod tests {
         let name = ensure_firecracker_builder_name(&cfg).unwrap();
         assert_eq!(ensure_firecracker_builder_name(&cfg).unwrap(), name);
         let image = ImageName::new("default").unwrap();
+        assert!(
+            cfg.allocate_for_provisioning(crate::config::AllocationName::Explicit(&name), &image)
+                .is_err(),
+            "ordinary allocation must not claim the saved builder name"
+        );
         let (builder, lock) = cfg
-            .allocate_for_provisioning(crate::config::AllocationName::Explicit(&name), &image)
+            .allocate_for_provisioning(crate::config::AllocationName::Builder(&name), &image)
             .unwrap();
         assert!(cfg.list_instances().unwrap().is_empty());
         assert!(cfg.resolve_instance(Some(&name)).is_err());
