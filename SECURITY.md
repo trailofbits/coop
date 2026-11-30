@@ -19,7 +19,7 @@ Include the following elements:
   macOS/Lima).
 - A description of the issue and the impact you expect it to have.
 - A proof of concept working for the latest main commit (at the submission time).
-- Steps to reproduce and the affected code path.
+- Steps to reproduce and the affected code path, if known.
 - Optional: a suggested remediation or directly a patch.
 
 ## Response

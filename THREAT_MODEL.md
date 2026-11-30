@@ -2,7 +2,7 @@
 
 coop runs coding agents in Firecracker microVMs on Linux and Lima VMs on macOS.
 
-The **VM is the isolation boundary**. Agents have broad privileges inside the guest and a guest compromise is an expected case for this model. The security goal is to keep guest control from malicious actions on the host side. 
+The **VM is the isolation boundary**. Agents have broad privileges inside the guest and a guest compromise is an expected case for this model. The security goal is to keep guest control from malicious actions on the host side.
 
 This document identifies the principal threats and priorities; [`docs/trust-model.md`](docs/trust-model.md) records detailed invariants and accepted trade-offs, and [`SECURITY.md`](SECURITY.md) defines how to report a vulnerability.
 
