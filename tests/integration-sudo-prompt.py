@@ -73,7 +73,9 @@ def invoke_coop(user, binary, config, cancel=False):
     output = bytearray()
     prompted = False
     status = None
-    deadline = time.monotonic() + 30
+    started = time.monotonic()
+    prompt_at = None
+    deadline = started + 60
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master], [], [], 0.1)
@@ -86,6 +88,8 @@ def invoke_coop(user, binary, config, cancel=False):
                     chunk = b""
                 output.extend(chunk)
                 if not prompted and b"password for" in output.lower():
+                    prompt_at = time.monotonic()
+                    deadline = prompt_at + (10 if cancel else 30)
                     if cancel:
                         # Signal coop alone so its bounded runner must stop sudo.
                         os.kill(pid, signal.SIGTERM)
@@ -108,7 +112,13 @@ def invoke_coop(user, binary, config, cancel=False):
                     break
                 output.extend(chunk)
         if status is None:
-            print(f"cancel timeout state: {process_snapshot(pid)}", file=sys.stderr)
+            elapsed = time.monotonic() - started
+            after_prompt = None if prompt_at is None else time.monotonic() - prompt_at
+            print(
+                f"cancel timeout: elapsed={elapsed:.1f}s after_prompt={after_prompt} "
+                f"state={process_snapshot(pid)}",
+                file=sys.stderr,
+            )
             raise AssertionError("coop did not finish after the sudo prompt")
         if not prompted:
             raise AssertionError("disposable sudo policy did not request a password")

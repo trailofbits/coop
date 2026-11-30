@@ -61,9 +61,10 @@ Linux setup runs trusted `sudo` in coop's foreground terminal group when a
 password may be needed. It rejects a background terminal job before launch and
 uses noninteractive `sudo` when no controlling terminal exists. Cancellation
 signals the direct sudo process. Its relay behavior depends on sudo policy;
-the root-side timeout remains a second bound on the privileged command. Terminal
-settings are restored when coop still owns the terminal. Other bounded setup
-tools use isolated process groups.
+the root-side timeout remains a second bound on the privileged command. If
+sudo resists termination, coop reports a cleanup error after a bounded wait.
+Terminal settings are restored when coop still owns the terminal. Other
+bounded setup tools use isolated process groups.
 
 Guest-bound environment variables use generated `COOP_SSH_ENV_*` aliases until
 a guest shell restores their intended names. Missing aliases or failed guest

@@ -157,6 +157,14 @@ impl MigrationOutcome {
             {
                 Err(error).context("Managed storage repair interrupted")
             }
+            (_, Self::Rejected(error))
+                if matches!(
+                    error.downcast_ref::<crate::process_output::CaptureError>(),
+                    Some(crate::process_output::CaptureError::Termination(_))
+                ) =>
+            {
+                Err(error).context("Managed storage repair cleanup failed")
+            }
             (MigrationPolicy::SharedCredentials, Self::Rejected(error)) => {
                 Err(error).context("Shared credential storage failed validation")
             }
@@ -597,6 +605,17 @@ mod tests {
             )
             .unwrap_err();
             assert!(interrupted.to_string().contains("interrupted"));
+            let cleanup_failed = apply_migration_policy(
+                policy,
+                Err(
+                    anyhow::Error::new(crate::process_output::CaptureError::Termination(
+                        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                    ))
+                    .context("Failed to stop privileged repair"),
+                ),
+            )
+            .unwrap_err();
+            assert!(cleanup_failed.to_string().contains("cleanup failed"));
         }
     }
 

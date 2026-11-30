@@ -156,6 +156,8 @@ pub(crate) enum CaptureError {
     Spawn(#[source] std::io::Error),
     #[error("failed while capturing process output")]
     Io(#[source] std::io::Error),
+    #[error("failed to stop foreground sudo process")]
+    Termination(#[source] std::io::Error),
     #[error("process identifier cannot be represented as a process group")]
     InvalidPid,
     #[error("process stdin payload exceeds the 4096-byte setup limit")]
@@ -262,35 +264,32 @@ fn run_status_bounded_with_shutdown_mode(
     };
     if let Some(bytes) = input {
         let Some(mut stdin) = child.stdin.take() else {
-            kill_child(pid, &mut child, mode);
-            let _ = child.wait();
+            kill_child(pid, &mut child, mode)?;
             return Err(CaptureError::Io(std::io::Error::other(
                 "child stdin pipe was not created",
             )));
         };
         if let Err(error) = stdin.write_all(bytes) {
-            kill_child(pid, &mut child, mode);
-            let _ = child.wait();
+            kill_child(pid, &mut child, mode)?;
             return Err(CaptureError::Io(error));
         }
     }
     let started = Instant::now();
     loop {
         if shutdown_requested() {
-            terminate_child(pid, &mut child, mode);
+            terminate_child(pid, &mut child, mode)?;
             return Err(CaptureError::Interrupted);
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
             Err(error) => {
-                kill_child(pid, &mut child, mode);
-                let _ = child.wait();
+                kill_child(pid, &mut child, mode)?;
                 return Err(CaptureError::Io(error));
             }
         }
         if started.elapsed() >= deadline {
-            terminate_child(pid, &mut child, mode);
+            terminate_child(pid, &mut child, mode)?;
             return Err(CaptureError::Timeout(deadline));
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -308,25 +307,67 @@ fn terminate_group(pid: i32, child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn terminate_child(pid: i32, child: &mut std::process::Child, mode: LaunchMode) {
+fn terminate_child(
+    pid: i32,
+    child: &mut std::process::Child,
+    mode: LaunchMode,
+) -> Result<(), CaptureError> {
     if mode == LaunchMode::Isolated {
         terminate_group(pid, child);
-    } else {
-        // Ask sudo to stop its command. Relay behavior depends on sudo's
-        // monitor policy; the root-side timeout bounds any surviving command.
-        // Keep the direct child unreaped so its PID cannot be reused.
-        let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-        std::thread::sleep(Duration::from_secs(3));
-        let _ = child.kill();
-        let _ = child.wait();
+        return Ok(());
+    }
+    // Ask sudo to stop its command. Relay behavior depends on sudo's
+    // monitor policy; the root-side timeout bounds any surviving command.
+    // Keep the direct child unreaped so its PID cannot be reused.
+    let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+    let grace_started = Instant::now();
+    while grace_started.elapsed() < Duration::from_secs(3) {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                tracing::warn!("Could not poll sudo during termination: {error}");
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Err(error) = child.kill() {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+        return Err(CaptureError::Termination(error));
+    }
+    let kill_started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(CaptureError::Termination(error)),
+        }
+        if kill_started.elapsed() >= Duration::from_secs(1) {
+            return Err(CaptureError::Termination(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "sudo did not exit after SIGKILL",
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-fn kill_child(pid: i32, child: &mut std::process::Child, mode: LaunchMode) {
+fn kill_child(
+    pid: i32,
+    child: &mut std::process::Child,
+    mode: LaunchMode,
+) -> Result<(), CaptureError> {
     if mode == LaunchMode::Isolated {
         kill_group(pid, child);
+        child.wait().map_err(CaptureError::Io)?;
+        Ok(())
     } else {
-        terminate_child(pid, child, mode);
+        terminate_child(pid, child, mode)
     }
 }
 
@@ -407,16 +448,14 @@ fn run_bounded_with_shutdown_mode(
         return Err(CaptureError::InvalidPid);
     };
     let Some(mut stdout) = child.stdout.take() else {
-        kill_child(pid, &mut child, mode);
-        let _ = child.wait();
+        kill_child(pid, &mut child, mode)?;
         return Err(CaptureError::Io(std::io::Error::other(
             "child stdout pipe was not created",
         )));
     };
     let Some(mut stderr) = child.stderr.take() else {
-        kill_child(pid, &mut child, mode);
+        kill_child(pid, &mut child, mode)?;
         drop(stdout);
-        let _ = child.wait();
         return Err(CaptureError::Io(std::io::Error::other(
             "child stderr pipe was not created",
         )));
@@ -424,8 +463,7 @@ fn run_bounded_with_shutdown_mode(
     if let Err(error) =
         set_nonblocking(stdout.as_raw_fd()).and_then(|()| set_nonblocking(stderr.as_raw_fd()))
     {
-        kill_child(pid, &mut child, mode);
-        let _ = child.wait();
+        kill_child(pid, &mut child, mode)?;
         return Err(CaptureError::Io(error));
     }
     let mut stdout_bytes = Vec::with_capacity(policy.stdout_max.min(8192));
@@ -483,10 +521,9 @@ fn run_bounded_with_shutdown_mode(
     };
 
     if let Some(error) = failure {
-        kill_child(pid, &mut child, mode);
+        kill_child(pid, &mut child, mode)?;
         drop(stdout);
         drop(stderr);
-        let _ = child.wait();
         return Err(error);
     }
 
@@ -729,6 +766,31 @@ mod tests {
                     .foreground_sudo()
                     .run_bounded(Duration::from_secs(2))
                     .unwrap();
+
+                let fixture = tempfile::tempdir().unwrap();
+                let marker = fixture.path().join("ignoring-term");
+                let mut ignoring_term = Command::new("/bin/sh");
+                ignoring_term
+                    .args([
+                        "-c",
+                        "trap '' TERM; printf '%s' \"$$\" > \"$COOP_MARKER\"; exec /bin/sleep 15",
+                    ])
+                    .env("COOP_MARKER", &marker);
+                let started = Instant::now();
+                let error = run_status_bounded_with_shutdown_mode(
+                    &mut ignoring_term,
+                    Duration::from_secs(5),
+                    None,
+                    None,
+                    || marker.exists(),
+                    LaunchMode::ForegroundSudo,
+                )
+                .unwrap_err();
+                assert!(matches!(error, CaptureError::Interrupted));
+                assert!(started.elapsed() < Duration::from_secs(7));
+                let pid: i32 = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
+                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
                 return;
             }
             Ok("background") => {
