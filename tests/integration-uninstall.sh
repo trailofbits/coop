@@ -9,8 +9,9 @@ set -euo pipefail
 #   1. --yes --keep-data removes the binary and leaves the data dir alone.
 #   2. --yes --purge removes binary, data dir, update-check state, and
 #      any coop SSH config blocks.
-#   3. Non-interactive (non-TTY) without --yes exits non-zero with a hint.
-#   4. The dev-build guard refuses to remove a binary that lives under
+#   3. A failed data-directory wipe preserves the binary for retry.
+#   4. Non-interactive (non-TTY) without --yes exits non-zero with a hint.
+#   5. The dev-build guard refuses to remove a binary that lives under
 #      `target/release` or `target/debug`.
 #
 # Run manually:   ./tests/integration-uninstall.sh
@@ -189,9 +190,27 @@ else
     fail "keep-data recovery with a malformed config failed"
 fi
 
-# ── Test 2: --yes --purge wipes everything ───────────────────────────────────
+# A regular file at data_dir makes remove_dir_all fail without requiring root
+# privileges or relying on permissions that root can bypass.
+echo "==> Test 2: failed data-directory wipe keeps binary for retry"
+fresh_binary
+WIPE_BLOCKER="$TMPDIR/data-dir-file"
+: > "$WIPE_BLOCKER"
+printf 'data_dir = "%s"\n' "$WIPE_BLOCKER" > "$TMPDIR/wipe-failure.toml"
+if "$TMPDIR/bin/coop" --config "$TMPDIR/wipe-failure.toml" uninstall --yes --purge \
+    > "$TMPDIR/wipe-failure.log" 2>&1; then
+    fail "uninstall succeeded despite failed data-directory wipe"
+elif grep -Fq "Failed to remove data directory $WIPE_BLOCKER" "$TMPDIR/wipe-failure.log" \
+    && [[ -f "$WIPE_BLOCKER" && -f "$TMPDIR/bin/coop" ]]; then
+    pass "failed wipe reports its cause and preserves data and binary"
+else
+    fail "failed wipe did not preserve binary or report the data-directory error" \
+        "$(tail -5 "$TMPDIR/wipe-failure.log")"
+fi
 
-echo "==> Test 2: --yes --purge removes binary + data + update-check state"
+# ── Test 3: --yes --purge wipes everything ───────────────────────────────────
+
+echo "==> Test 3: --yes --purge removes binary + data + update-check state"
 fresh_binary
 seed_data_dir
 seed_state
@@ -229,9 +248,9 @@ else
     fail "uninstall --yes --purge exited non-zero" "$(tail -5 "$TMPDIR/t2.log")"
 fi
 
-# ── Test 3: non-TTY without --yes fails with a helpful message ───────────────
+# ── Test 4: non-TTY without --yes fails with a helpful message ───────────────
 
-echo "==> Test 3: non-TTY without --yes errors"
+echo "==> Test 4: non-TTY without --yes errors"
 fresh_binary
 seed_data_dir
 
@@ -252,9 +271,9 @@ else
     fail "binary removed despite refusal"
 fi
 
-# ── Test 4: dev-build guard refuses to remove target/debug/coop ────────────
+# ── Test 5: dev-build guard refuses to remove target/debug/coop ────────────
 
-echo "==> Test 4: dev-build guard refuses target/debug binary"
+echo "==> Test 5: dev-build guard refuses target/debug binary"
 seed_data_dir
 
 # The fixture has the same consecutive `target/debug` components as a Cargo
