@@ -154,6 +154,13 @@ enum Commands {
     #[cfg(target_os = "linux")]
     #[command(name = "__patch-guest-vsock-listener", hide = true)]
     PatchGuestVsockListener { mount: PathBuf },
+    /// Internal privileged preparation of a temporary Linux builder rootfs.
+    #[cfg(target_os = "linux")]
+    #[command(name = "__prepare-builder-rootfs", hide = true)]
+    PrepareBuilderRootfs {
+        mount: PathBuf,
+        ip: std::net::Ipv4Addr,
+    },
 
     /// Ensure an environment for a project directory exists and is running.
     ///
@@ -1011,6 +1018,11 @@ pub fn run() -> Result<()> {
         return setup::patch_guest_vsock_listener_files(mount);
     }
 
+    #[cfg(target_os = "linux")]
+    if let Commands::PrepareBuilderRootfs { ref mount, ip } = cli.command {
+        return setup::prepare_builder_rootfs_files(mount, ip);
+    }
+
     if let Commands::Completions { shell } = cli.command {
         completions::emit(shell)?;
         return Ok(());
@@ -1116,6 +1128,10 @@ pub fn run() -> Result<()> {
         Commands::PatchGuestNetwork { .. } => unreachable!("handled before config loading"),
         #[cfg(target_os = "linux")]
         Commands::PatchGuestVsockListener { .. } => {
+            unreachable!("handled before config loading")
+        }
+        #[cfg(target_os = "linux")]
+        Commands::PrepareBuilderRootfs { .. } => {
             unreachable!("handled before config loading")
         }
         Commands::Up {
