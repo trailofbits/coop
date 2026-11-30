@@ -55,6 +55,9 @@ exclude_globs = [
 # operator/value mutants inside that function, without catching longer names
 # that share a prefix (e.g. \bprobe_user\b leaves probe_user_login alone).
 exclude_re = [
+  # Guest grow is gated on real Firecracker SSH in the integration suite;
+  # marker persistence and capacity parsing have direct unit tests.
+  "src/disk_growth\\.rs:.*\\bcomplete_if_pending\\b",
   # Jail staging, root subprocesses, and NSS are host IO. Candidate UID and
   # jailed-log path rules remain in mutation scope.
   "src/firecracker_jail\\.rs:.*\\brequire_jail_tools\\b",

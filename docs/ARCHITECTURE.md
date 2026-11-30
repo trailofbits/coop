@@ -239,7 +239,8 @@ Per-instance runtime state is a set of JSON sidecar files under the instance
 dir: `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
 `guest_env.json`, `model.json`, `proxy.json`,
 `creation.json` (selected creation recipe, completion, and deferred
-startup hook; mode `0600`), plus
+startup hook; mode `0600`), Firecracker's durable `disk-growth-pending` intent,
+plus
 the Firecracker `.pid`/`.socket`/`.log`/vsock files.
 Allocation refuses an occupied instance path. If any instance directory has
 unreadable metadata, allocation stops because its network index cannot be

@@ -58,6 +58,7 @@ mod network;
 mod prompt;
 mod signal;
 // Setup is an interactive CLI workflow — stderr output is intentional user communication.
+mod disk_growth;
 #[cfg_attr(
     target_os = "macos",
     expect(dead_code, reason = "Firecracker setup functions unused on macOS")

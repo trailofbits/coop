@@ -440,7 +440,8 @@ coop status my-project
 With `--json`, a bare `coop status` emits a JSON array and `coop status NAME`
 emits a single object. Each carries the common fields — `name`, `state`
 (`running`/`stopped`), `image`, `agents`, `restore_pending`,
-`model_apply_pending`, `backend` (`firecracker`/`lima`), `network`
+`disk_growth_pending`, `model_apply_pending`, `backend`
+(`firecracker`/`lima`), `network`
 (`open`/`isolated` for Firecracker or `null` for Lima), and `usage` (raw MiB /
 load, or `null` when stopped or the query fails). The rich
 single-instance text report (guest IP, PID, SSH port, …) is text-only. JSON goes
@@ -450,6 +451,8 @@ to stdout; tracing stays on stderr, so `coop status --json | jq` stays clean.
 `restore_pending` identifies an interrupted disk replacement or reprovision;
 retry `coop restore VM --image IMAGE --reprovision` to complete it before
 starting or connecting to the VM.
+`disk_growth_pending` means a Firecracker image was extended but guest ext4
+growth has not completed; a successful start clears it. It is always false on Lima.
 `model_apply_pending` means a live model change did not finish; restart the VM
 normally to reapply it before launching an agent. `coop shell` and `coop exec`
 remain available for diagnosis when only a model change is pending.
@@ -462,6 +465,7 @@ $ coop status my-project --json
   "image": "default",
   "agents": ["claude", "codex", "grok"],
   "restore_pending": null,
+  "disk_growth_pending": false,
   "model_apply_pending": false,
   "backend": "firecracker",
   "network": "isolated",
@@ -850,9 +854,21 @@ reported by `coop status`.
 The global `[vm]` settings in `config.toml` only seed these values for *new*
 instances.
 
-On Firecracker, retry an interrupted disk resize with the same absolute
-`--size` while the instance is stopped. The retry checks and grows the ext4
-filesystem even if the image file already has the requested length.
+On Firecracker, disk resize records pending ext4 growth and extends the disk
+image. The filesystem grows after the next authenticated guest boot, before
+workspace sync or agent setup. A stopped resize reports the image change but
+does not claim the filesystem has grown. `--start` returns success only after
+the guest grow succeeds. Retry an interrupted grow with the same absolute
+`--size` while stopped, or run `coop start` after stopping a VM left running by
+a failed grow. `coop status` reports pending growth, including in JSON. New
+images include `e2fsprogs`. Coop refuses a larger new instance or a reprovision
+that must regrow a replacement disk when the image lacks a verified resize
+capability; rebuild the base image or boot a separate instance at the image's
+own size, install `e2fsprogs`, and commit it as a new image. For an existing
+instance without `resize2fs`, install the package in its running recovery
+shell before retrying. A grow failure is not by
+itself evidence of filesystem corruption. See the [Firecracker repair guide](backends.md#offline-filesystem-diagnosis-and-repair-on-linux)
+for offline diagnosis after inspecting `coop logs`.
 
 By default the instance is left stopped and the change takes effect on the next
 `coop start`. Pass `--start` to boot it immediately. If a start fails and the
@@ -862,13 +878,13 @@ in that case coop keeps the new configuration so it matches the running VM.
 If the VM state cannot be determined, coop also keeps the new configuration
 and reports that uncertainty. Inspect the instance before retrying.
 
-For a disk-only resize, a failed `--start` leaves the disk change in place. The
-VM may already be running; inspect its status before retrying.
+For a disk-only resize, a failed `--start` leaves the disk change and pending
+intent in place. The VM may already be running; inspect its status before retrying.
 
 Combining `--size` with `--mem`/`--vcpus` applies the disk change first, then the
 machine-resource change; the two are separate artifacts and are not applied
-transactionally, so if the second step fails the disk change has already taken
-effect.
+transactionally, so if the second step fails the disk image has already changed
+and ext4 growth may still be pending.
 
 ```
 coop resize my-project --size 150G
@@ -880,6 +896,8 @@ coop resize my-project --mem 4096 --start
 ### `commit`
 
 Save a stopped instance's filesystem as a reusable image, like `docker container commit`. The committed image is an ordinary coop image: `coop images` lists it and `coop up --image <name>` launches new instances from it. The instance must be stopped first so the filesystem is consistent.
+On Firecracker, pending disk growth blocks commit until a successful start
+completes it.
 
 ```
 coop commit [NAME] --image <name> [FLAGS]

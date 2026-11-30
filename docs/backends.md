@@ -134,7 +134,7 @@ Creating an instance (`coop up`) follows this sequence:
 
 1. Copies the template rootfs to the instance directory using `cp --reflink=auto` for copy-on-write on supported filesystems.
 2. Mounts the copy and patches the guest network config with the instance's unique IP address, plus `/etc/hostname` and the matching `/etc/hosts` alias so the guest can resolve its own name.
-3. Optionally resizes the rootfs if a larger disk was requested (truncate + e2fsck + resize2fs).
+3. If a larger disk was requested, records durable pending growth and extends the rootfs image. After boot and authenticated SSH readiness, the guest runs `resize2fs` before provisioning.
 4. Writes a Firecracker JSON config specifying the kernel, rootfs drive, vCPU/memory allocation, vsock device, and either the open-mode network interface or an empty interface list.
 5. In `open` mode, creates and attaches a TAP device to the bridge (see TAP networking below). Isolated mode skips all per-instance host networking setup.
 6. Verifies the installed root-owned Firecracker/jailer pair, reserves a
@@ -221,7 +221,74 @@ These settings are ignored on macOS. Lima handles its own networking. coop's gen
 
 ### Resize (disk, memory, vCPUs)
 
-Resizing a stopped Firecracker instance's disk extends the rootfs image if needed, then runs `e2fsck -fy` and `resize2fs` to grow the filesystem in place. Retrying the same absolute size resumes an interrupted filesystem resize when the filesystem is repairable; it also checks a fully grown filesystem. Shrinking is not supported.
+Resizing a stopped Firecracker instance's disk records a durable growth intent, then extends the pinned rootfs image if needed. On the next boot, coop verifies that `/` is writable ext4 on `/dev/vda`, checks the guest block-device size, and runs `resize2fs` with a five-minute deadline after SSH authentication. The start returns success only after guest growth and a `sync`; a failure or unknown completion leaves the intent for retry. A same-size resize records the intent again. Shrinking is not supported. This path no longer runs an automatic offline `e2fsck`; successful online growth does not establish that the filesystem has no latent errors. See [offline diagnosis and repair](#offline-filesystem-diagnosis-and-repair-on-linux).
+
+New Firecracker images record a verified guest resize capability after setup.
+Committed images gain it only if the stopped staged copy has a real executable
+`/usr/sbin/resize2fs`. Coop rejects creating a larger disk or reprovisioning
+to a smaller replacement image without that capability before it swaps the
+disk. The boot gate still checks the actual tool; image metadata does not prove
+the filesystem is clean or that a later guest modification kept the tool.
+
+#### Offline filesystem diagnosis and repair on Linux
+
+A failed boot or online grow does not establish filesystem corruption. Inspect
+`coop logs NAME` and the grow error first. A missing `resize2fs`, read-only root,
+or unexpected root device needs its own fix. Do not run a filesystem checker on
+an image attached to a running VM. The Firecracker rootfs is ext4 directly in
+`rootfs.ext4`, without a partition table or loop device.
+
+Host `e2fsck` parses guest-controlled ext4 metadata, sometimes as root. A
+crafted image could exploit a parser vulnerability and compromise the host;
+this procedure does not remove that exposure. An operator who wants the parser
+inside a separate isolation boundary can attach a **copy** of the stopped
+disk as an unmounted secondary drive in a clean, disposable Linux VM and run
+`e2fsck` there. Coop does not currently attach secondary disks through its CLI,
+so this is an operator-configured Firecracker or QEMU workflow, not a supported
+one-command Coop repair.
+
+For host-side diagnosis and repair, use a Linux host with `e2fsprogs` installed:
+
+1. Stop the instance and confirm `coop status NAME` says stopped. Choose a
+   backup location outside the instance directory with enough free space.
+2. Acquire the same operation lock that Coop uses, then confirm the instance
+   is still stopped. In a shell, replace `NAME` and `BACKUP` below. Keep this
+   shell and its file descriptor open through the remaining steps.
+
+   ```sh
+   name=NAME
+   disk="$HOME/.coop/instances/$name/rootfs.ext4"
+   backup=BACKUP
+   exec 9>"$HOME/.coop/instances/.$name.operation.lock"
+   flock -x 9
+   coop status "$name"
+   test -f "$disk" && test ! -e "$backup"
+   sudo cp --reflink=auto --sparse=always -p -- "$disk" "$backup"
+   ```
+
+   Verify the selected path is the intended instance disk and that the backup
+   completed before proceeding. If the status is running or uncertain, stop.
+3. Diagnose a private working copy, without modifying the original:
+
+   ```sh
+   working="$disk.repair"
+   test ! -e "$working"
+   sudo cp --reflink=auto --sparse=always -p -- "$disk" "$working"
+   sudo e2fsck -fn "$working"
+   echo "e2fsck status: $?"
+   ```
+
+   Exit status 0 found no errors. A nonzero status needs investigation; `-n`
+   is diagnostic only. If repair is appropriate, run `sudo e2fsck -p
+   "$working"`, record its exit status, and stop on bit 4 (uncorrected errors)
+   or bit 8 and above (operational failure). Bits 1 and 2 mean corrections and
+   a requested reboot. Do not use `-y` for unattended repair.
+4. Run `sudo e2fsck -fn "$working"` again and require exit status 0 before
+   promoting. With the lock still held and the VM still stopped, run
+   `sudo mv -f -- "$working" "$disk"`. This rename is atomic because the
+   working copy is in the instance directory. Release the lock with `exec
+   9>&-`, then run `coop start NAME`. Keep the backup until the guest boots and
+   its files are checked. If any step fails, retain both copies for inspection.
 
 Memory and vCPU changes edit the `machine-config` block of the instance's per-instance JSON (`vm_config.json`), written atomically so a crash mid-write leaves the prior values intact. This JSON is authoritative: on every restart `configure()` regenerates the infra fields (kernel path, boot args, drive, network) from the global config so they roll forward, but preserves the on-disk `mem_size_mib`/`vcpu_count` rather than resetting them to the global `[vm]` defaults. Those defaults therefore only seed *new* instances. Firecracker does not boot the VM to apply the change; it takes effect on the next `coop start` (or immediately with `--start`).
 
@@ -271,7 +338,7 @@ the intentional setup and mount differences listed below:
 | `coop status` | Queries `limactl list --json` | Queries systemd service and main PID (or legacy PID), then the guest via SSH |
 | `coop logs` | Reads Lima's `serial.log` while running | Reads the active Firecracker unit's journal or a stopped VM's saved snapshot; legacy VMs use their log file |
 | `coop shell` | SSH to localhost on Lima-assigned port | SSH over the instance's persisted control mode: guest IP for `legacy_tcp`, Firecracker vsock ProxyCommand for `vsock` |
-| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image if needed, then runs fsck + resize2fs. Mem/vCPU: edits per-instance JSON |
+| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image and records pending guest growth; `start` runs resize2fs. Mem/vCPU: edits per-instance JSON |
 | Resource monitoring | SSH query to guest | SSH query to guest |
 | Docker in guest | Works (full kernel) | Works (with iptables-legacy workaround) |
 | `--mount` host mounts | Live virtiofs (changes visible immediately) | One-time rsync sync (use `push`/`pull` to re-sync) |

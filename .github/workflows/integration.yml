@@ -74,6 +74,12 @@ jobs:
           ./tests/run-integration.sh "${args[@]}" 2>&1 \
             | tee "$RUNNER_TEMP/firecracker-integration.log"
 
+      - name: Privileged disk recovery probe
+        if: ${{ matrix.shard == 'lifecycle' }}
+        run: |
+          cargo build --bin coop
+          bash tests/privileged-disk.sh
+
       - name: Upload integration output
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

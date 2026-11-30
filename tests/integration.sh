@@ -4733,6 +4733,21 @@ test_resize_disk_size() {
     else
         fail "inspect disk after resize" "host image size unavailable"
     fi
+    if [[ $(uname -s) == Linux ]]; then
+        if coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"disk_growth_pending": true'* ]]; then
+            pass "stopped Firecracker resize reports pending ext4 growth"
+        else
+            fail "stopped Firecracker resize reports pending ext4 growth" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        fi
+        if coop_fails commit "$INSTANCE" --image "${INSTANCE}-pending-grow" &&
+            [[ "$HARNESS_ERR" == *"disk growth pending"* ]]; then
+            pass "commit rejects a disk with pending growth"
+        else
+            fail "commit rejects a disk with pending growth" "$HARNESS_ERR"
+        fi
+    fi
 }
 
 test_resize_retry_firecracker() {
@@ -4753,8 +4768,8 @@ test_resize_retry_firecracker() {
     target_gib=$((current_bytes / 1073741824 + 1))
     target_bytes=$((target_gib * 1073741824))
 
-    # Leave the image at the target length without growing ext4, as a failed
-    # fsck or resize2fs would. The public retry must finish the work.
+    # Leave the image at the target length without growing ext4, as an
+    # interrupted host extension would. The public retry must record intent.
     if ! sudo -n "$BINARY" __disk-op truncate "$data_dir" "$rootfs" "$target_gib"; then
         fail "extend Firecracker image for retry" "privileged truncate failed"
         return
@@ -4773,16 +4788,93 @@ test_resize_retry_firecracker() {
         fail "same-size Firecracker resize retry exits 0" "stderr: $HARNESS_ERR"
         return
     fi
+    if ! coop status "$INSTANCE" --json ||
+        [[ "$HARNESS_OUT" != *'"disk_growth_pending": true'* ]]; then
+        fail "same-size retry keeps growth pending" "status=$HARNESS_OUT"
+        return
+    fi
+    local grow_started_ms grow_finished_ms
+    grow_started_ms=$(date +%s%3N)
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "boot completes pending Firecracker growth" "stderr=$HARNESS_ERR"
+        return
+    fi
+    grow_finished_ms=$(date +%s%3N)
+    echo "Firecracker real-grow boot: $((grow_finished_ms - grow_started_ms)) ms"
+    if ! guest_exec sh -c 'test "$(findmnt -n -o FSTYPE --mountpoint /)" = ext4 &&
+        test "$(findmnt -n -o MAJ:MIN --mountpoint /)" = "$(lsblk -dn -o MAJ:MIN /dev/vda)" &&
+        test "$(sudo -n blockdev --getsize64 /dev/vda)" -gt "$(df -B1 --output=size / | tail -n 1)"'; then
+        fail "guest sees ext4 on enlarged /dev/vda" "stderr=$(guest_stderr)"
+    else
+        pass "guest sees ext4 on enlarged /dev/vda"
+    fi
+    if ! coop status "$INSTANCE" --json ||
+        [[ "$HARNESS_OUT" != *'"disk_growth_pending": false'* ]]; then
+        fail "successful guest grow clears pending intent" "status=$HARNESS_OUT"
+    else
+        pass "successful guest grow clears pending intent"
+    fi
+    if ! guest_exec sudo -n mv /usr/sbin/resize2fs /usr/sbin/resize2fs.coop-test; then
+        fail "stage missing resize2fs recovery test" "stderr=$(guest_stderr)"
+        return
+    fi
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after pending Firecracker grow" "stderr=$HARNESS_ERR"
+        return
+    fi
     if ! after_bytes=$(sudo -n dumpe2fs -h "$rootfs" 2>/dev/null |
         awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }'); then
         fail "inspect Firecracker filesystem after retry" "dumpe2fs failed"
         return
     fi
     if [[ "$after_bytes" == "$target_bytes" ]]; then
-        pass "same-size retry grows the ext4 filesystem"
+        pass "boot after same-size retry grows the ext4 filesystem"
     else
-        fail "same-size retry grows the ext4 filesystem" \
+        fail "boot after same-size retry grows the ext4 filesystem" \
             "fs=$after_bytes image=$target_bytes"
+    fi
+
+    # An older image without the tool must leave the VM usable for a recovery
+    # shell, retain intent, and complete on a later no-op retry.
+    if ! coop resize "$INSTANCE" --size "${target_gib}GiB"; then
+        fail "record no-op grow for missing-tool recovery" "stderr=$HARNESS_ERR"
+        return
+    fi
+    if coop start "$INSTANCE" --no-agents; then
+        fail "missing resize2fs blocks start" "start unexpectedly succeeded"
+        return
+    elif [[ "$HARNESS_ERR" == *"resize2fs is missing"* ]] &&
+        coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": true'* ]]; then
+        pass "missing resize2fs leaves running recovery shell and pending growth"
+    else
+        fail "missing resize2fs leaves running recovery shell and pending growth" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        return
+    fi
+    if ! guest_exec sudo -n mv /usr/sbin/resize2fs.coop-test /usr/sbin/resize2fs ||
+        ! coop stop "$INSTANCE"; then
+        fail "restore guest resize2fs before retry" "stderr=$(guest_stderr) $HARNESS_ERR"
+        return
+    fi
+    local noop_started_ms noop_finished_ms
+    noop_started_ms=$(date +%s%3N)
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "same-size guest grow is idempotent" "stderr=$HARNESS_ERR"
+        return
+    fi
+    noop_finished_ms=$(date +%s%3N)
+    echo "Firecracker no-op grow boot: $((noop_finished_ms - noop_started_ms)) ms"
+    if coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+        pass "same-size guest grow clears intent without changing ext4"
+    else
+        fail "same-size guest grow clears intent without changing ext4" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after no-op guest grow" "stderr=$HARNESS_ERR"
     fi
 }
 

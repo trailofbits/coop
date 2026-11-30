@@ -35,7 +35,7 @@ const FIRECRACKER_ARCHIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Monotonic version bumped when the base install script changes
 /// in a way that requires rebuilding templates.
-pub const TEMPLATE_VERSION: u32 = 2;
+pub const TEMPLATE_VERSION: u32 = 3;
 
 // ── Public types ──────────────────────────────────────────────
 
@@ -166,6 +166,9 @@ pub enum ImageCapability {
     /// dependencies are present. Runtime health is still proved by SSH
     /// readiness when the VM boots.
     FirecrackerVsockSsh,
+    /// The published image has an executable guest resize2fs at the fixed
+    /// path used by Firecracker's online root growth gate.
+    FirecrackerOnlineExt4Growth,
 }
 
 impl TemplateConfig {
@@ -419,18 +422,30 @@ pub fn create_instance(
         );
     }
 
+    let template_bytes = std::fs::metadata(&template)
+        .with_context(|| format!("Failed to stat {}", template.display()))?
+        .len();
+    if disk_gib.is_some_and(|size| size.as_bytes() > template_bytes)
+        && !TemplateConfig::load_for(cfg, &inst.image)?
+            .capabilities
+            .contains(&ImageCapability::FirecrackerOnlineExt4Growth)
+    {
+        bail!(
+            "Image '{}' has not been verified to contain guest resize2fs; rebuild a base image, or boot a new instance at the image's own size, install e2fsprogs, and commit a new image before requesting a larger disk",
+            inst.image
+        );
+    }
+
     // Remove existing instance rootfs if present (may be root-owned)
     crate::privileged_disk::remove(&rootfs)?;
 
     tracing::info!("Creating instance '{}' from template", inst.name);
     reflink_copy(&template, &rootfs).context("Failed to copy template to instance")?;
+    crate::disk_growth::clear(inst)?;
 
     // The image file, including committed images, is authoritative. Config
     // describes the setup default and may differ from this image's length.
     if let Some(requested) = disk_gib {
-        let template_bytes = std::fs::metadata(&rootfs)
-            .with_context(|| format!("Failed to stat {}", rootfs.display()))?
-            .len();
         if requested.as_bytes() < template_bytes {
             tracing::warn!(
                 "Requested disk size ({}) < template image ({}), using image size",
@@ -439,9 +454,8 @@ pub fn create_instance(
             );
         } else if requested.as_bytes() > template_bytes {
             tracing::info!("Resizing instance to {requested} GiB");
+            crate::disk_growth::mark_pending(inst, requested.as_bytes())?;
             crate::privileged_disk::truncate_gib(&rootfs, requested.as_u32())?;
-            crate::privileged_disk::fsck_fix(&rootfs)?;
-            crate::privileged_disk::resize(&rootfs)?;
         }
     }
 
@@ -480,13 +494,14 @@ pub fn resize_rootfs(
             inst.name,
             crate::config::format_disk_bytes(current_bytes)
         );
+        crate::disk_growth::mark_pending(inst, requested_bytes)?;
         crate::privileged_disk::truncate_gib(&rootfs, new_size.as_u32())?;
+    } else {
+        crate::disk_growth::mark_pending(inst, requested_bytes)?;
     }
-
-    // A previous attempt may have extended the image before ext4 was grown.
-    crate::privileged_disk::fsck_fix(&rootfs)?;
-    crate::privileged_disk::resize(&rootfs)?;
-    tracing::info!("Filesystem resize complete");
+    tracing::info!(
+        "Disk image size is {new_size} GiB; ext4 growth will finish on the next `coop start`"
+    );
     Ok(())
 }
 
@@ -535,7 +550,13 @@ pub fn commit_instance_rootfs(
     }
     let result = (|| {
         reflink_copy(&rootfs, &staging)?;
-        patch_image_vsock_listener(&staging, &cfg.data_dir.join("rootfs-mount"))?;
+        let can_grow = patch_image_vsock_listener(&staging, &cfg.data_dir.join("rootfs-mount"))?;
+        let mut metadata = metadata.clone();
+        if can_grow {
+            metadata
+                .capabilities
+                .insert(ImageCapability::FirecrackerOnlineExt4Growth);
+        }
         begin_image_publication(cfg, image)?;
         crate::privileged_disk::swap(&staging).context("Failed to publish committed image disk")?;
         if std::env::var_os("COOP_TEST_INJECT_COMMIT_METADATA_FAILURE").is_some() {
@@ -622,7 +643,7 @@ pub(crate) fn cleanup_unpublished_image_dir(cfg: &CoopConfig, image: &ImageName)
 /// capability metadata cannot be inherited as proof. Patch the copied disk
 /// with canonical units before the caller publishes fresh metadata.
 #[cfg(target_os = "linux")]
-fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<()> {
+fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<bool> {
     let rootfs_str = rootfs.display().to_string();
     let mount_str = mount_dir.display().to_string();
     let guard = MountGuard::simple(&rootfs_str, &mount_str)?;
@@ -632,9 +653,12 @@ fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<()> {
         .arg(&mount_str)
         .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Failed to restore Firecracker vsock listener in image")?;
+    let can_grow =
+        verify_guest_regular_file(mount_dir, &["usr", "sbin"], "resize2fs", true).is_ok();
     guard
         .finish()
-        .context("Failed to unmount repaired Firecracker image")
+        .context("Failed to unmount repaired Firecracker image")?;
+    Ok(can_grow)
 }
 
 /// Replace a stopped instance's rootfs with image `image`'s template.
@@ -1289,7 +1313,10 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
-        capabilities: BTreeSet::from([ImageCapability::FirecrackerVsockSsh]),
+        capabilities: BTreeSet::from([
+            ImageCapability::FirecrackerVsockSsh,
+            ImageCapability::FirecrackerOnlineExt4Growth,
+        ]),
     };
 
     let result = build_template(cfg, opts, image, &recipe, &template_config, &staging);
@@ -1573,6 +1600,7 @@ fn compose_recipe_for_agents(
          --no-install-recommends \\\n    ",
     );
     s.push_str(&crate::guest::base_packages_for_agents(agents).join(" "));
+    s.push_str(" e2fsprogs");
     s.push_str(" < /dev/null\n\n");
 
     // Profile pre-install (repo additions like NodeSource)
@@ -2683,14 +2711,17 @@ fn chroot_host_deadline(builder_timeout: Option<Duration>) -> Duration {
 
 /// Verify critical binaries exist in the chroot after provisioning.
 ///
-/// Runs `test -x` inside the chroot so absolute symlink targets resolve against
-/// the guest root. Checking from the host with either `exists` or `lstat` would
-/// respectively reject valid absolute guest symlinks or accept dangling ones.
+/// The fixed resize2fs path is checked without following guest symlinks.
+/// Other agent binaries are tested inside the newly built chroot so their
+/// absolute symlink targets resolve against the guest root.
 fn verify_chroot_binaries(
     mount_str: &str,
     guest_user: &GuestUser,
     agents: &crate::agents::AgentSet,
 ) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    verify_guest_regular_file(Path::new(mount_str), &["usr", "sbin"], "resize2fs", true)
+        .context("New Firecracker image lacks guest resize2fs")?;
     crate::guest::verify_required_binaries_for_agents(
         guest_user,
         agents,
@@ -3408,6 +3439,59 @@ mod tests {
         let serialized = serde_json::to_value(&tc).unwrap();
         assert_eq!(serialized["version"], 1);
         assert!(serialized.get("oci_features").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn old_image_cannot_expand_before_guest_tool_is_verified() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("old-image").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&image)).unwrap();
+        let template = cfg.template_path_for(&image);
+        let file = std::fs::File::create(&template).unwrap();
+        file.set_len(crate::config::GIB_BYTES).unwrap();
+        let metadata = TemplateConfig {
+            version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
+            created: "2026-01-01T00:00:00Z".into(),
+            install_script_hash: Sha256Hash::of("old image"),
+            profiles: Vec::new(),
+            extra_packages: Vec::new(),
+            post_install_hash: None,
+            marketplaces: Vec::new(),
+            plugins: Vec::new(),
+            codex_marketplaces: Vec::new(),
+            codex_plugins: Vec::new(),
+            grok_marketplaces: Vec::new(),
+            grok_plugins: Vec::new(),
+            guest_user: GuestUser::default(),
+            capabilities: BTreeSet::new(),
+        };
+        metadata.save_for(&cfg, &image).unwrap();
+        let inst = Instance {
+            name: InstanceName::new("old-instance").unwrap(),
+            index: crate::config::InstanceIndex::new(0).unwrap(),
+            dir: cfg.data_dir.join("instances/old-instance"),
+            image,
+            firecracker_control: crate::config::FirecrackerControlMode::LegacyTcp,
+        };
+        crate::fs_util::private_dir(&inst.dir).unwrap();
+        let error =
+            create_instance(&cfg, &inst, Some(crate::config::GiB::new(2).unwrap())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not been verified to contain guest resize2fs")
+        );
+        assert!(!inst.rootfs_path().exists());
+        assert_eq!(
+            std::fs::metadata(&template).unwrap().len(),
+            crate::config::GIB_BYTES
+        );
     }
 
     #[cfg(target_os = "linux")]

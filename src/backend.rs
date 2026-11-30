@@ -702,6 +702,28 @@ impl SshTarget {
         Ok(())
     }
 
+    /// Execute a guest command with bounded output and a separate deadline.
+    /// A timeout kills the local SSH process; the remote command may still
+    /// finish, so callers must keep their recovery intent until success.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn exec_bounded(
+        &self,
+        command: RemoteCommand,
+        deadline: Duration,
+    ) -> Result<crate::process_output::BoundedOutput> {
+        let mut ssh = self.ssh_command()?;
+        ssh.arg("--").arg(self.addr()).arg(command.into_string());
+        crate::process_output::run_bounded_tail(
+            &mut ssh,
+            crate::process_output::CapturePolicy {
+                stdout_max: 4096,
+                stderr_max: 4096,
+                completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+            },
+        )
+        .context("Guest command did not complete; its outcome may be unknown")
+    }
+
     /// Run a command on the guest via SSH, piping `stdin` to the remote shell.
     ///
     /// The bytes are written to ssh's stdin and forwarded to the remote shell.
@@ -1305,7 +1327,10 @@ fn start_firecracker_with_cleanup(
     inst: &Instance,
     vm: crate::vm::FirecrackerVm<'_, crate::vm::Configured>,
 ) -> Result<()> {
-    let result = vm.start().and_then(|running| running.wait_for_boot());
+    let result = vm
+        .start()
+        .and_then(|running| running.wait_for_boot())
+        .and_then(|()| crate::disk_growth::complete_if_pending(cfg, inst));
     let Err(error) = result else { return Ok(()) };
     match inst.probe_liveness() {
         Ok(false) => {

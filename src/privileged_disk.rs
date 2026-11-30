@@ -381,6 +381,7 @@ pub(crate) fn run(operation: &str, root: &Path, path: &Path, argument: Option<&s
                 bail!("Shrinking a managed disk is not supported");
             }
             file.set_len(target)?;
+            file.sync_all().context("Failed to sync enlarged disk")?;
             Ok(())
         }
         "fsck-fix" if argument.is_none() => {
@@ -935,14 +936,8 @@ pub(crate) fn cleanup_copy_scratch(directory: &Path) -> Result<()> {
 pub(crate) fn truncate_gib(path: &Path, size_gib: u32) -> Result<()> {
     invoke("truncate", path, Some(OsStr::new(&size_gib.to_string())))
 }
-pub(crate) fn fsck_fix(path: &Path) -> Result<()> {
-    invoke("fsck-fix", path, None)
-}
 pub(crate) fn fsck_read(path: &Path) -> Result<()> {
     invoke("fsck-read", path, None)
-}
-pub(crate) fn resize(path: &Path) -> Result<()> {
-    invoke("resize", path, None)
 }
 pub(crate) fn format(path: &Path) -> Result<()> {
     invoke("format", path, None)
