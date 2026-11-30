@@ -57,6 +57,7 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 EOF
 systemctl enable --now ssh.service
+touch /run/coop-builder-ready
 ";
 
 /// Monotonic version bumped when the base install script changes
@@ -2839,10 +2840,7 @@ fn install_guest_packages_in_builder(
         target
             .wait_until_ready(boot_limit)
             .context("Builder bootstrap did not make SSH available")?;
-        target.exec(RemoteCommand::new().literal(
-            "systemctl is-active --quiet coop-builder-bootstrap.service || \
-             test $(systemctl show -p Result --value coop-builder-bootstrap.service) = success",
-        ))?;
+        wait_builder_bootstrap(&target, &builder, boot_limit)?;
 
         let mut input = tempfile::tempfile_in(&cfg.data_dir)
             .context("Cannot create private builder recipe input")?;
@@ -2894,6 +2892,33 @@ fn install_guest_packages_in_builder(
             Err(error).context(format!("Builder cleanup also failed: {cleanup:#}"))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_builder_bootstrap(
+    target: &crate::backend::SshTarget,
+    builder: &Instance,
+    timeout: Duration,
+) -> Result<()> {
+    use crate::remote_command::RemoteCommand;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    while !target.exec_ok(RemoteCommand::new().literal("test -f /run/coop-builder-ready"))? {
+        crate::signal::check_shutdown()?;
+        match crate::firecracker_service::probe(builder)? {
+            crate::firecracker_service::ServiceProbe::Active(_) => {}
+            crate::firecracker_service::ServiceProbe::None => {
+                bail!("Builder exited before bootstrap completed")
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+        }
+        if started.elapsed() >= timeout {
+            bail!("Builder bootstrap did not complete within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
