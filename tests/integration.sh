@@ -8637,7 +8637,27 @@ STATEEOF
         mv "$openai_token_file.missing" "$openai_token_file" 2>/dev/null || true
 
         local openai_tunnel_pid="$HOME/.coop/instances/$inst_name/proxy-openai-fwd.pid"
-        if kill "$(cat "$openai_tunnel_pid")" && sleep 1 \
+        local tunnel_terminated=0
+        if python3 - "$openai_tunnel_pid" <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+record = json.loads(Path(sys.argv[1]).read_text())
+pid = record["pid"]
+with os.fdopen(os.pidfd_open(pid)) as pidfd:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    start_identity = int(stat.rsplit(") ", 1)[1].split()[19])
+    if start_identity != record["start_identity"]:
+        sys.exit("proxy tunnel PID no longer names the recorded process")
+    signal.pidfd_send_signal(pidfd.fileno(), signal.SIGTERM)
+PY
+        then
+            tunnel_terminated=1
+        fi
+        if [[ $tunnel_terminated -eq 1 ]] && sleep 1 \
             && ! px codex "$inst_name" -- --version \
             && [[ "$HARNESS_ERR" == *"proxy is unavailable in isolated network mode"* ]]; then
             pass "isolated Codex launch fails locally after its tunnel terminates"
@@ -9078,6 +9098,7 @@ test_creation_hooks_restore() {
     local inst_name=$1 source=$2 cfg=$3
     if coop_fails --config "$cfg" restore "$inst_name" --reprovision --no-agents -y &&
         [[ "$HARNESS_ERR" == *"global post_create failed"* ]] &&
+        [[ "$HARNESS_ERR" != *"--reprovision"* ]] &&
         guest_exec test -f /workspace/creation-input; then
         pass "reprovision resets creation progress and copies workspace before retrying saved hooks"
     else
