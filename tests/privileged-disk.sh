@@ -101,6 +101,11 @@ sudo -n "$coop_bin" __disk-op copy "$data_dir" "$sparse_source" "$sparse_target"
 sudo -n cmp "$sparse_source" "$sparse_target"
 [[ $(stat -c %b "$sparse_target") -lt 2048 ]]
 [[ ! -e $data_dir/instances/sparse/.coop-disk-copy.tmp ]]
+# Exercise a sparse 8 GiB rootfs file without allocating its full length.
+sudo -n "$coop_bin" __disk-op format "$data_dir" "$sparse_target" >/dev/null
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$sparse_target" 8
+[[ $(stat -c %s "$sparse_target") == 8589934592 ]]
+[[ $(stat -c %b "$sparse_target") -lt 1048576 ]]
 
 # Rebuild with ordinary guest directories and exercise all chroot mounts twice.
 rm "$data_dir/squashfs-root/proc"

@@ -168,8 +168,9 @@ pub(crate) fn run_bounded(
     )
 }
 
-/// Drain all stdout while retaining only its last `stdout_max` bytes. The
-/// child still runs to completion, so a large journal cannot erase its tail.
+/// Drain both output streams while retaining only their last bounded bytes.
+/// The child still runs to completion, so verbose diagnostics do not erase
+/// the exit status or their own useful tail.
 pub(crate) fn run_bounded_tail(
     command: &mut Command,
     policy: CapturePolicy,
@@ -189,6 +190,10 @@ enum StdoutMode {
     Tail,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the capture loop keeps process cleanup and both stream states together"
+)]
 fn run_bounded_with_shutdown(
     command: &mut Command,
     policy: CapturePolicy,
@@ -232,6 +237,7 @@ fn run_bounded_with_shutdown(
     let mut stdout_bytes = Vec::with_capacity(policy.stdout_max.min(8192));
     let mut stdout_next = 0;
     let mut stderr_bytes = Vec::with_capacity(policy.stderr_max.min(8192));
+    let mut stderr_next = 0;
     let mut stdout_eof = false;
     let mut stderr_eof = false;
     let started = Instant::now();
@@ -251,7 +257,13 @@ fn run_bounded_with_shutdown(
             }
             Err(error) => break Some(CaptureError::Io(error)),
         }
-        match drain_available(&mut stderr, &mut stderr_bytes, policy.stderr_max) {
+        match drain_stdout(
+            &mut stderr,
+            &mut stderr_bytes,
+            &mut stderr_next,
+            policy.stderr_max,
+            stdout_mode,
+        ) {
             Ok(Drain::Eof) => stderr_eof = true,
             Ok(Drain::Pending) => {}
             Ok(Drain::Overflow) => {
@@ -297,7 +309,7 @@ fn run_bounded_with_shutdown(
     Ok(BoundedOutput {
         status,
         stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        stderr: finish_stdout(stderr_bytes, stderr_next, stdout_mode),
     })
 }
 
@@ -730,6 +742,14 @@ mod tests {
         let mut command = shell("printf 'discarded'");
         let output = run_bounded_tail(&mut command, policy(0)).unwrap();
         assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn retains_stderr_tail_and_exit_status_after_large_diagnostic() {
+        let mut command = shell("head -c 20000 /dev/zero >&2; printf 'fatal-detail' >&2; exit 7");
+        let output = run_bounded_tail(&mut command, policy(12)).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stderr, b"fatal-detail");
     }
 
     #[test]

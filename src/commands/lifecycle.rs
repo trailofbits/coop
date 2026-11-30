@@ -760,6 +760,16 @@ fn allocate_and_start(
     }
     if let Err(error) = &result {
         match crate::disk_growth::is_pending(&inst) {
+            #[cfg(not(target_os = "macos"))]
+            Ok(false) if error.is::<crate::disk_growth::GrowthGateError>() => {
+                crate::proxy::stop_checked(&inst)?;
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Guest growth or its completion record is uncertain; the instance and disk were retained. Check `coop status {}` and `coop logs {}` before continuing",
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                ));
+            }
             Ok(true) => {
                 crate::proxy::stop_checked(&inst).with_context(|| {
                     format!(
@@ -2551,7 +2561,12 @@ pub(crate) fn cmd_status(
             report
         };
         let report = if crate::disk_growth::is_pending(&inst)? {
-            format!("{report}\n  Disk growth: pending (start to finish ext4 growth)")
+            let next = if is_running {
+                "stop, then start to retry ext4 growth"
+            } else {
+                "start to finish ext4 growth"
+            };
+            format!("{report}\n  Disk growth: pending ({next})")
         } else {
             report
         };

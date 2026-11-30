@@ -19,6 +19,13 @@ const MARKER: &str = "disk-growth-pending";
 #[cfg(not(target_os = "macos"))]
 const GROW_DEADLINE: Duration = Duration::from_secs(300);
 
+/// Distinguishes an attempted guest grow from other first-boot failures so a
+/// newly allocated instance is never discarded after uncertain completion.
+#[cfg(not(target_os = "macos"))]
+#[derive(Debug, thiserror::Error)]
+#[error("guest disk growth did not complete conclusively")]
+pub(crate) struct GrowthGateError;
+
 /// No guest or host-supplied value is interpolated into this program. The only
 /// argument is the expected byte count from the private recovery record.
 #[cfg(not(target_os = "macos"))]
@@ -38,10 +45,10 @@ case ,$root_options, in *,rw,*) ;; *) echo 'root filesystem is read-only' >&2; e
 drive_bytes=$(/usr/bin/sudo -n /usr/sbin/blockdev --getsize64 /dev/vda)
 test "$drive_bytes" = "$expected_bytes" || { echo "guest drive size $drive_bytes does not match expected size $expected_bytes" >&2; exit 1; }
 before=$(/usr/bin/df -B1 --output=size / | /usr/bin/tail -n 1)
-printf 'COOP_GROW_BEFORE=%s\n' "$before"
 /usr/bin/sudo -n /usr/sbin/resize2fs /dev/vda
 /usr/bin/sync
 after=$(/usr/bin/df -B1 --output=size / | /usr/bin/tail -n 1)
+printf 'COOP_GROW_BEFORE=%s\n' "$before"
 printf 'COOP_GROW_AFTER=%s\n' "$after"
 test "$after" -ge "$before" || { echo 'root capacity decreased after resize2fs' >&2; exit 1; }
 "#;
@@ -106,6 +113,15 @@ pub(crate) fn complete_if_pending(cfg: &crate::config::CoopConfig, inst: &Instan
     let Some(expected_bytes) = pending_size(inst)? else {
         return Ok(());
     };
+    complete_pending(cfg, inst, expected_bytes).context(GrowthGateError)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn complete_pending(
+    cfg: &crate::config::CoopConfig,
+    inst: &Instance,
+    expected_bytes: u64,
+) -> Result<()> {
     let disk_bytes = std::fs::metadata(inst.rootfs_path())
         .context("Cannot stat pending rootfs image")?
         .len();

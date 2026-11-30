@@ -542,8 +542,8 @@ pub fn commit_instance_rootfs(
     let template = cfg.template_path_for(image);
     let staging = template.with_extension("ext4.new");
     tracing::info!("Committing instance '{}' to image '{image}'", inst.name);
-    // Repair a private staging disk before publishing it. The existing image
-    // and its metadata remain a matched pair if copying, repair, or unmounting
+    // Patch a private staging disk before publishing it. The existing image
+    // and its metadata remain a matched pair if copying, patching, or unmounting
     // fails; swap is the only operation that replaces the live disk.
     if let Err(error) = crate::privileged_disk::remove(&staging) {
         tracing::debug!("Failed to remove stale commit staging disk (non-fatal): {error}");
@@ -657,7 +657,7 @@ fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<bool> {
         verify_guest_regular_file(mount_dir, &["usr", "sbin"], "resize2fs", true).is_ok();
     guard
         .finish()
-        .context("Failed to unmount repaired Firecracker image")?;
+        .context("Failed to unmount patched Firecracker image")?;
     Ok(can_grow)
 }
 

@@ -58,6 +58,7 @@ exclude_re = [
   # Guest grow is gated on real Firecracker SSH in the integration suite;
   # marker persistence and capacity parsing have direct unit tests.
   "src/disk_growth\\.rs:.*\\bcomplete_if_pending\\b",
+  "src/disk_growth\\.rs:.*\\bcomplete_pending\\b",
   # Jail staging, root subprocesses, and NSS are host IO. Candidate UID and
   # jailed-log path rules remain in mutation scope.
   "src/firecracker_jail\\.rs:.*\\brequire_jail_tools\\b",
@@ -407,6 +408,7 @@ exclude_re = [
   "\\bresolve_running\\b",
   "\\ballocate_and_start\\b",
   "\\bopen_ssh_session\\b",
+  "\\brecovery_shell_session\\b",
   "\\bpreflight_start_target\\b",
   "\\bresolve_project_dir\\b",
   # current_disk_bytes stats the disk image; GiB::from_bytes_ceil is the

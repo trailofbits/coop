@@ -450,9 +450,11 @@ to stdout; tracing stays on stderr, so `coop status --json | jq` stays clean.
 `agents` is the set recorded when this VM's disk was copied or restored.
 `restore_pending` identifies an interrupted disk replacement or reprovision;
 retry `coop restore VM --image IMAGE --reprovision` to complete it before
-starting or connecting to the VM.
-`disk_growth_pending` means a Firecracker image was extended but guest ext4
-growth has not completed; a successful start clears it. It is always false on Lima.
+starting or connecting to the VM. If a reprovisioned VM is running with disk
+growth pending, `coop shell VM` opens a recovery shell without forwarding host
+credentials or guest environment variables.
+`disk_growth_pending` means Firecracker guest ext4 growth was requested and has
+not completed; a successful start clears it. It is always false on Lima.
 `model_apply_pending` means a live model change did not finish; restart the VM
 normally to reapply it before launching an agent. `coop shell` and `coop exec`
 remain available for diagnosis when only a model change is pending.

@@ -5923,6 +5923,61 @@ test_project_agent_workflow() {
 
 # ── Project workflow tests (`coop up`, --full only) ───────────
 
+test_up_larger_firecracker_disk() {
+    if [[ $(uname -s) != Linux ]]; then
+        skip "coop up --disk guest growth" "Firecracker only"
+        return
+    fi
+
+    local template="$HOME/.coop/images/default/rootfs-template.ext4"
+    local image_bytes target_gib target_bytes base_fs_bytes guest_fs_bytes content
+    image_bytes=$(stat -c %s "$template") || {
+        fail "inspect base image for up --disk" "missing image"
+        return
+    }
+    target_gib=$(((image_bytes + 1073741823) / 1073741824 + 1))
+    target_bytes=$((target_gib * 1073741824))
+    base_fs_bytes=$(sudo -n dumpe2fs -h "$template" 2>/dev/null |
+        awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }') || {
+        fail "inspect ext4 size for up --disk" "dumpe2fs failed"
+        return
+    }
+
+    local workspace="$tmpdir/up-growth-workspace" instance="up-growth-disk"
+    mkdir -p "$workspace"
+    echo "growth-data" >"$workspace/keep.txt"
+    if ! coop up "$workspace" --name "$instance" --disk "${target_gib}GiB" --no-agents; then
+        fail "coop up --disk completes guest growth" "$HARNESS_ERR"
+        return
+    fi
+    STARTED_INSTANCES+=("$instance")
+    GUEST_INSTANCE="$instance"
+    guest_fs_bytes=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') || {
+        fail "inspect up --disk ext4 size" "$(guest_stderr)"
+        unset GUEST_INSTANCE
+        return
+    }
+    content=$(guest_exec cat /workspace/keep.txt) || {
+        fail "inspect up --disk workspace" "$(guest_stderr)"
+        unset GUEST_INSTANCE
+        return
+    }
+    if [[ $guest_fs_bytes -gt $base_fs_bytes ]] &&
+        [[ $(host_disk_bytes "$instance") -eq $target_bytes ]] &&
+        [[ $content == growth-data ]] &&
+        coop status "$instance" --json &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+        pass "coop up --disk grows ext4 before workspace provisioning"
+    else
+        fail "coop up --disk grows ext4 before workspace provisioning" \
+            "ext4=$guest_fs_bytes base=$base_fs_bytes status=$HARNESS_OUT"
+    fi
+    unset GUEST_INSTANCE
+    coop stop "$instance" || fail "stop up --disk instance" "$HARNESS_ERR"
+    coop destroy "$instance" || fail "destroy up --disk instance" "$HARNESS_ERR"
+    untrack_instance "$instance"
+}
+
 test_up_project_workflow() {
     echo ""
     echo "=== Phase: project up ==="
@@ -10169,6 +10224,7 @@ EOF
 
     # Extended tests (each manages its own instance lifecycle)
     if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == workspace ) ]]; then
+        run_timed_test test_up_larger_firecracker_disk
         run_timed_test test_project_agent_workflow
         run_timed_test test_up_project_workflow
         run_timed_test test_git_repo
