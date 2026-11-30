@@ -3039,20 +3039,72 @@ fn wait_builder_bootstrap(
                 )
                 .is_ok_and(|status| status.success())
             {
+                dump_builder_bootstrap_diagnostics(target, builder);
                 bail!("Builder bootstrap service failed before its ready marker was written");
             }
         }
         match crate::firecracker_service::probe(builder)? {
             crate::firecracker_service::ServiceProbe::Active(_) => {}
             crate::firecracker_service::ServiceProbe::None => {
+                dump_builder_bootstrap_diagnostics(target, builder);
                 bail!("Builder exited before bootstrap completed")
             }
             crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
         }
         if started.elapsed() >= timeout {
+            dump_builder_bootstrap_diagnostics(target, builder);
             bail!("Builder bootstrap did not complete within {timeout:?}");
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Only called before the provisioning recipe runs, so these bounded guest
+/// bootstrap logs cannot contain user script output or forwarded credentials.
+#[cfg(target_os = "linux")]
+fn dump_builder_bootstrap_diagnostics(target: &crate::backend::SshTarget, builder: &Instance) {
+    use crate::remote_command::RemoteCommand;
+
+    if let Ok(mut command) = target.ssh_command() {
+        command.arg("--").arg(target.addr()).arg(
+            RemoteCommand::new()
+                .literal("journalctl --no-pager -o cat -n 30 -u coop-builder-bootstrap.service; \
+                          systemctl show -p ActiveState,SubState,Result coop-builder-bootstrap.service")
+                .into_string(),
+        );
+        let policy = crate::process_output::CapturePolicy {
+            stdout_max: 8192,
+            stderr_max: 1024,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(10)),
+        };
+        if let Ok(output) = crate::process_output::run_bounded_tail(&mut command, policy)
+            && !output.stdout.is_empty()
+        {
+            eprintln!(
+                "  Builder bootstrap guest status (bounded):\n{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+    if let Ok(crate::firecracker_service::ServiceProbe::Active(service)) =
+        crate::firecracker_service::probe(builder)
+        && let Ok(journalctl) = SetupTool::Journalctl.resolve()
+        && let Ok(command) = SetupTool::Sudo.command()
+        && let Ok(output) = command
+            .arg("--")
+            .arg(journalctl.launch_path())
+            .args([
+                "--no-pager",
+                "--quiet",
+                "--output=cat",
+                "--unit",
+                service.unit(),
+                "--lines=30",
+            ])
+            .capture_bounded(Duration::from_secs(10), 8192)
+        && !output.is_empty()
+    {
+        eprintln!("  Builder bootstrap VMM console (bounded):\n{output}");
     }
 }
 
