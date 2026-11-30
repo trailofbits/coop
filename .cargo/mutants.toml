@@ -398,6 +398,9 @@ exclude_re = [
   # stop; a unit mutant cannot observe the VM lifecycle recovery context.
   "\\bprepare_reprovision_payload\\b",
   "\\bprovision_first_boot\\b",
+  # Restore-intent publication is host IO; the reprovision integration test
+  # checks that a failed creation hook leaves guest debugging available.
+  "\\bfinish_restore_provisioning\\b",
   "\\bwarn_on_live_git_mounts\\b",
   "\\bresolve_running\\b",
   "\\ballocate_and_start\\b",

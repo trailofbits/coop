@@ -971,9 +971,12 @@ disk is proven unchanged.
 
 Before replacing the disk, coop checks that the image exists, the state files
 parse, the recorded workspace directory is still there, and host ports for
-forwards are available. A later failure leaves the instance in place with a
-partly provisioned guest. Re-running the command replaces the disk again and
-restarts provisioning; save any guest-only work before retrying.
+forwards are available. A failure during disk replacement, bootstrap, or
+workspace setup leaves the instance in place with a partly provisioned guest.
+Re-running the command replaces the disk again and restarts provisioning; save
+any guest-only work before retrying. Once the workspace is ready, a failed
+creation hook leaves `shell` and `exec` available for repair. Retry the saved
+hook with `up` on the running VM or `start` after stopping it.
 
 Compared with the neighbouring commands:
 

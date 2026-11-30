@@ -1342,6 +1342,19 @@ fn provision_first_boot(
     Ok(())
 }
 
+fn finish_restore_provisioning(inst: &config::Instance) -> Result<()> {
+    // The replacement image, bootstrap, and workspace are ready. A failing
+    // creation hook has its own retry state and leaves shell/exec available
+    // so the user can repair the guest before retrying.
+    if matches!(
+        crate::restore_intent::RestoreIntent::load(inst)?.map(|intent| intent.phase),
+        Some(crate::restore_intent::RestorePhase::ProvisioningPending)
+    ) {
+        crate::restore_intent::RestoreIntent::clear(inst)?;
+    }
+    Ok(())
+}
+
 /// Emit a warning for each live-mounted host directory that contains a
 /// `.git` entry. Git operations inside the guest (worktree creation,
 /// `prek install`, etc.) may write absolute `/workspace`-prefixed paths
@@ -1790,6 +1803,7 @@ fn creation_post_start(
     post_start_override: Option<&str>,
 ) -> Result<Option<String>> {
     crate::creation_hooks::set_preparation(inst, crate::creation_hooks::Preparation::Ready)?;
+    finish_restore_provisioning(inst)?;
     Ok(resume_creation(be, cfg, inst)?.post_start(post_start_override, cfg.post_start.as_deref()))
 }
 
@@ -3038,11 +3052,19 @@ fn reprovision_instance(
         persisted_guest_env: &saved_guest_env,
     };
 
-    crate::restore_intent::with_provisioning_permit(&inst, || {
-        be.start_existing(cfg, &inst).with_context(partial)?;
-        provision_first_boot(be, cfg, &inst, &inputs, &payload).with_context(partial)
-    })?;
-    crate::restore_intent::RestoreIntent::clear(&inst).with_context(partial)?;
+    let provision_result = crate::restore_intent::with_provisioning_permit(&inst, || {
+        be.start_existing(cfg, &inst)?;
+        provision_first_boot(be, cfg, &inst, &inputs, &payload)
+    });
+    if let Err(error) = provision_result {
+        // Once the guest reaches its creation hook, the image contract is
+        // complete; only the creation recipe remains pending. Its own error
+        // already gives the correct repair and retry instructions.
+        if crate::restore_intent::RestoreIntent::load(&inst)?.is_none() {
+            return Err(error);
+        }
+        return Err(error).with_context(partial);
+    }
 
     tracing::info!("Instance '{}' reprovisioned", inst.name);
     Ok(())
