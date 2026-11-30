@@ -224,14 +224,11 @@ impl<'a> FirecrackerVm<'a, Configured> {
 
     fn effective_config(&self) -> FirecrackerConfig {
         let mut config = build_config(self.cfg, self.inst);
-        if self.builder_reboot
-            && !config
-                .boot_source
-                .boot_args
-                .split_whitespace()
-                .any(|arg| arg == "reboot=k")
-        {
-            config.boot_source.boot_args.push_str(" reboot=k");
+        if self.builder_reboot {
+            if !config.boot_source.boot_args.is_empty() {
+                config.boot_source.boot_args.push(' ');
+            }
+            config.boot_source.boot_args.push_str("reboot=k");
         }
         config
     }
@@ -834,6 +831,13 @@ mod tests {
             "console=ttyS0 reboot=cold reboot=k"
         );
         assert_eq!(cfg.vm.boot_args, "console=ttyS0 reboot=cold");
+
+        cfg.vm.boot_args = "console=ttyS0 reboot=k reboot=cold".to_string();
+        let builder = FirecrackerVm::new_builder(&cfg, &inst).jailed_config(&inst.vm_config_path());
+        assert_eq!(
+            builder.boot_source.boot_args,
+            "console=ttyS0 reboot=k reboot=cold reboot=k"
+        );
     }
 
     #[test]
