@@ -2822,14 +2822,6 @@ fn install_guest_packages_in_builder(
     use std::num::NonZeroU32;
     use std::time::Instant;
 
-    if !cfg
-        .vm
-        .boot_args
-        .split_whitespace()
-        .any(|arg| arg == "reboot=k")
-    {
-        bail!("The Firecracker builder requires reboot=k in vm.boot_args");
-    }
     let builder_name = InstanceName::new("coop-setup-builder")?;
     let (mut builder, _provisioning) =
         cfg.allocate_for_provisioning(AllocationName::Generated(&builder_name), image)?;
@@ -2844,7 +2836,7 @@ fn install_guest_packages_in_builder(
         crate::network::setup_tap(&cfg.network, &builder)?;
 
         let vm = crate::vm::FirecrackerVm::new(cfg, &builder);
-        vm.configure()?;
+        vm.configure_builder()?;
         let _running = vm.start()?;
         let target = crate::backend::SshTarget::firecracker_vsock(
             builder.vsock_path(),
@@ -2938,7 +2930,7 @@ fn install_guest_packages_in_builder(
         if !status.success() {
             bail!("Builder cleanup command exited with {status}");
         }
-        // With reboot=k, a guest reboot exits Firecracker on both architectures.
+        // The builder-only reboot=k argument makes reboot exit Firecracker.
         let _ = builder_ssh_status(
             &target,
             RemoteCommand::new().literal("sync && systemctl reboot"),

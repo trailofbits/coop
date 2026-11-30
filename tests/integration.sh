@@ -810,10 +810,21 @@ test_selective_image() {
     echo ""
     echo "=== Phase: selective coding-agent image ==="
     local image="selective-codex" vm="${INSTANCE}-selective"
+    local setup_args=()
     mkdir -p "$tmpdir/selective-ws"
+    if [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]]; then
+        cat > "$tmpdir/builder-witness.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+test -b /dev/vda
+grep -qw reboot=k /proc/cmdline
+printf 'firecracker-builder\n' > /etc/coop-builder-witness
+EOF
+        setup_args=(--post-install "$tmpdir/builder-witness.sh")
+    fi
 
     local setup_started=$SECONDS
-    if coop setup -y --image "$image" --agent codex --rebuild; then
+    if coop setup -y --image "$image" --agent codex --rebuild "${setup_args[@]}"; then
         printf 'TIMING setup:codex-only %ds\n' "$((SECONDS - setup_started))"
         pass "Codex-only image setup"
     else
@@ -830,7 +841,7 @@ print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective
     else
         fail "image JSON records only Codex" "$HARNESS_ERR"
     fi
-    if coop setup -y --image "$image" && coop images --json \
+    if coop setup -y --image "$image" "${setup_args[@]}" && coop images --json \
         && printf '%s' "$HARNESS_OUT" | python3 -c '
 import json, sys
 images = json.load(sys.stdin)
@@ -855,6 +866,13 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         return
     fi
     GUEST_INSTANCE="$vm"
+    if [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]]; then
+        if guest_exec grep -qx firecracker-builder /etc/coop-builder-witness; then
+            pass "image provisioning ran inside the Firecracker guest"
+        else
+            fail "image provisioning ran inside the Firecracker guest" "$(guest_stderr)"
+        fi
+    fi
     if guest_exec test -x /usr/local/bin/codex \
         && guest_exec test -x /usr/local/bin/codex-code-mode-host \
         && guest_exec test -x /usr/local/bin/codex-account \

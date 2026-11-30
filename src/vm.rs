@@ -210,11 +210,30 @@ impl<'a> FirecrackerVm<'a, Configured> {
     /// global default. A fresh instance (no config yet) seeds them from
     /// the global config.
     pub fn configure(&self) -> Result<()> {
+        self.configure_with_builder_reboot(false)
+    }
+
+    /// The disposable image builder needs a reboot to terminate the VMM on
+    /// x86. Keep that kernel argument local to the builder's VM config.
+    pub(crate) fn configure_builder(&self) -> Result<()> {
+        self.configure_with_builder_reboot(true)
+    }
+
+    fn configure_with_builder_reboot(&self, builder: bool) -> Result<()> {
         crate::fs_util::private_dir(&self.inst.dir)
             .context("Failed to create instance directory")?;
 
         let config_path = self.inst.vm_config_path();
         let mut fc_config = build_config(self.cfg, self.inst);
+        if builder
+            && !fc_config
+                .boot_source
+                .boot_args
+                .split_whitespace()
+                .any(|arg| arg == "reboot=k")
+        {
+            fc_config.boot_source.boot_args.push_str(" reboot=k");
+        }
         if let Some(existing) = read_machine_config(&config_path) {
             fc_config.machine_config = existing;
         }
