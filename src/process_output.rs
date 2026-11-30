@@ -777,6 +777,31 @@ mod tests {
     }
 
     #[test]
+    fn tail_drain_yields_after_bounded_bytes_even_when_always_readable() {
+        struct ContinuouslyReadable(usize);
+        impl std::io::Read for ContinuouslyReadable {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 100 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.0 += 1;
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+
+        let mut stream = ContinuouslyReadable(0);
+        let mut tail = Vec::new();
+        let mut next = 0;
+        assert_eq!(
+            drain_available_tail(&mut stream, &mut tail, &mut next, 64).unwrap(),
+            Drain::Pending
+        );
+        assert_eq!(stream.0, 8);
+        assert_eq!(tail, vec![b'x'; 64]);
+    }
+
+    #[test]
     fn timeout_kills_a_descendant_that_keeps_the_pipes_open() {
         let temp = crate::test_support::private_tempdir().unwrap();
         let pid_file = temp.path().join("descendant-pid");
