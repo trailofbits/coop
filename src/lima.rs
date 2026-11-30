@@ -13,8 +13,8 @@ use crate::agents::{AgentId, AgentSet};
 use anyhow::{Context, Result, bail};
 
 use crate::backend::{Hostname, LogMode, SshTarget, SshUser};
-use crate::config::{CoopConfig, GiB, ImageName, Instance, InstanceName, MiB};
-use crate::fs_util::{PrivateDir, PrivateEntryType};
+use crate::config::{CoopConfig, GiB, ImageName, Instance, InstanceName, LimaBuilderId, MiB};
+use crate::fs_util::{FileLock, PrivateDir, PrivateEntryType};
 use crate::guest::{
     DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_CLAUDE_CODE, SCRIPT_CODEX,
     SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK,
@@ -24,7 +24,150 @@ use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp
 use crate::sha256_hash::Sha256Hash;
 
 const LIMA_PREFIX: &str = "coop-";
-const BUILDER_NAME: &str = "coop-builder";
+// Keep the image builder outside the namespace reserved for project VMs.
+const BUILDER_PREFIX: &str = "cb-";
+const BUILDER_ID_FILE: &str = "lima-builder-id";
+
+fn builder_name(id: &LimaBuilderId) -> String {
+    format!("{BUILDER_PREFIX}{}", id.as_str())
+}
+
+struct BuilderContext {
+    name: String,
+    lock: FileLock,
+    registration: BuilderRegistration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuilderRegistration {
+    New,
+    Existing,
+}
+
+impl BuilderContext {
+    fn acquire(cfg: &CoopConfig) -> Result<Self> {
+        let home = lima_home()?;
+        Self::acquire_in(cfg, &home, limactl_list_output)
+    }
+
+    fn acquire_in(
+        cfg: &CoopConfig,
+        home: &Path,
+        inventory: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
+        let home_dir = PrivateDir::create(home)?;
+        // Lima's home, rather than an image directory, is shared by all coop
+        // installations that can see the same Lima instances.
+        let lock = crate::fs_util::lock_sibling(&home.join("coop-builder-lifecycle"))?;
+        let (id, registration) =
+            ensure_builder_id(cfg, &home_dir, inventory, LimaBuilderId::generate)?;
+        Ok(Self {
+            name: builder_name(&id),
+            lock,
+            registration,
+        })
+    }
+
+    fn command(&self) -> io::Result<Command> {
+        let mut command = private_limactl()?;
+        self.lock.inherit_in(&mut command);
+        Ok(command)
+    }
+
+    fn start_command(&self) -> io::Result<Command> {
+        let mut command = headless_limactl_start()?;
+        self.lock.inherit_in(&mut command);
+        Ok(command)
+    }
+}
+
+fn missing_file(error: &anyhow::Error) -> bool {
+    error
+        .root_cause()
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn read_builder_id(cfg: &CoopConfig) -> Result<Option<LimaBuilderId>> {
+    let dir = match PrivateDir::open_existing(&cfg.data_dir) {
+        Ok(dir) => dir,
+        Err(error) if missing_file(&error) => return Ok(cfg.lima.builder_id.clone()),
+        Err(error) => return Err(error).context("Cannot inspect coop builder identity storage"),
+    };
+    read_builder_id_in(&dir).map(|id| id.or_else(|| cfg.lima.builder_id.clone()))
+}
+
+fn read_builder_id_in(dir: &PrivateDir) -> Result<Option<LimaBuilderId>> {
+    let content = match dir.read_to_string(OsStr::new(BUILDER_ID_FILE)) {
+        Ok(content) => content,
+        Err(error) if missing_file(&error) => return Ok(None),
+        Err(error) => return Err(error).context("Cannot read coop builder identity"),
+    };
+    let id = LimaBuilderId::new(content.strip_suffix('\n').unwrap_or(&content))
+        .context("Invalid coop builder identity in data directory")?;
+    Ok(Some(id))
+}
+
+fn save_builder_id(cfg: &CoopConfig, dir: &PrivateDir, id: &LimaBuilderId) -> Result<()> {
+    dir.write_atomic_private(
+        OsStr::new(BUILDER_ID_FILE),
+        format!("{}\n", id.as_str()).as_bytes(),
+        0o600,
+    )
+    .context("Cannot save coop builder identity")?;
+    dir.open_regular(OsStr::new(BUILDER_ID_FILE))?.sync_all()?;
+    File::open(&cfg.data_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// The Lima-home lock is held while checking a new name and saving it.
+fn ensure_builder_id(
+    cfg: &CoopConfig,
+    home: &PrivateDir,
+    inventory: impl FnOnce() -> Result<String>,
+    mut generate: impl FnMut() -> Result<LimaBuilderId>,
+) -> Result<(LimaBuilderId, BuilderRegistration)> {
+    let data = PrivateDir::create(&cfg.data_dir)?;
+    if let Some(id) = read_builder_id_in(&data)? {
+        return Ok((id, BuilderRegistration::Existing));
+    }
+    if let Some(id) = &cfg.lima.builder_id {
+        save_builder_id(cfg, &data, id)?;
+        return Ok((id.clone(), BuilderRegistration::Existing));
+    }
+
+    let names = lima_inventory_names(&inventory()?)?;
+    for _ in 0..16 {
+        let id = generate()?;
+        let name = builder_name(&id);
+        if names.iter().any(|existing| existing == &name) {
+            continue;
+        }
+        match home.entry_type(OsStr::new(&name)) {
+            Ok(_) => continue,
+            Err(error) if missing_file(&error) => {}
+            Err(error) => return Err(error).context("Cannot inspect Lima builder name"),
+        }
+        save_builder_id(cfg, &data, &id)?;
+        return Ok((id, BuilderRegistration::New));
+    }
+    bail!("Could not find an unused Lima builder name")
+}
+
+fn lima_inventory_names(output: &str) -> Result<Vec<String>> {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let entry: serde_json::Value =
+                serde_json::from_str(line).context("Invalid limactl inventory JSON")?;
+            entry["name"]
+                .as_str()
+                .map(str::to_owned)
+                .context("Lima inventory entry has no name")
+        })
+        .collect()
+}
 
 /// Hostname Lima injects into the guest that resolves to the host machine.
 /// Used to rewrite local-model endpoints so the guest can reach a server
@@ -55,7 +198,8 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
     let (profiles, _) = crate::setup::resolve_template_config(cfg, opts)?;
     crate::setup::report_skipped_claude_profile_plugins(image, &profiles, &agents);
     check_requirements()?;
-    ensure_ssh_key(cfg)?;
+    let builder = BuilderContext::acquire(cfg)?;
+    ensure_ssh_key(cfg, &builder.lock)?;
     if base_img.exists()
         && !opts.rebuild
         && !needs_rebuild_for_agents(cfg, image, &profiles, &opts.guest_user, &agents)
@@ -75,6 +219,7 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
             &opts.guest_user,
             &agents,
             opts.builder_timeout,
+            &builder,
         )?;
     }
 
@@ -1088,7 +1233,7 @@ fn check_requirements() -> Result<()> {
     Ok(())
 }
 
-fn ensure_ssh_key(cfg: &CoopConfig) -> Result<()> {
+fn ensure_ssh_key(cfg: &CoopConfig, builder_lock: &FileLock) -> Result<()> {
     let key_path = cfg.ssh_key_path();
     if key_path.exists() {
         eprintln!("\n=> SSH key: already at {}", key_path.display());
@@ -1096,7 +1241,9 @@ fn ensure_ssh_key(cfg: &CoopConfig) -> Result<()> {
     }
 
     eprintln!("\n=> Generating SSH key pair for VM access");
-    let status = Command::new("ssh-keygen")
+    let mut command = Command::new("ssh-keygen");
+    builder_lock.inherit_in(&mut command);
+    let status = command
         .args(["-t", "ed25519", "-f"])
         .arg(&key_path)
         .args(["-N", "", "-q"])
@@ -1213,6 +1360,7 @@ fn build_golden_image(
     guest_user: &GuestUser,
     agents: &AgentSet,
     builder_timeout: Option<Duration>,
+    builder: &BuilderContext,
 ) -> Result<()> {
     eprintln!(
         "\n=> Building golden VM image \
@@ -1223,12 +1371,7 @@ fn build_golden_image(
     let pubkey = read_public_key(&pubkey_path)
         .with_context(|| format!("Failed to read SSH public key at {}", pubkey_path.display()))?;
 
-    // Clean up any leftover builder instance from a previous failed build
-    if let Err(e) = private_limactl()
-        .and_then(|mut command| command.args(["delete", "--force", BUILDER_NAME]).output())
-    {
-        tracing::debug!("Failed to clean up leftover builder (non-fatal): {e}");
-    }
+    remove_prior_builder_if_needed(builder)?;
 
     // Clean up leftover staging image from a previous failed build
     let base_img = cfg.lima_base_path(image);
@@ -1263,14 +1406,17 @@ fn build_golden_image(
     let result = run_builder_vm(
         cfg,
         profiles,
-        &staging,
-        &builder_template,
+        &BuilderRunPaths {
+            output: &staging,
+            template: &builder_template,
+        },
         guest_user,
         agents,
         builder_timeout,
+        builder,
     );
 
-    cleanup_builder(&data_dir, builder_template_name);
+    cleanup_builder(&data_dir, builder_template_name, builder);
 
     let baked = match result {
         Ok(lists) => lists,
@@ -1346,15 +1492,43 @@ fn report_builder_inputs(profiles: &[ProfileDef]) {
     }
 }
 
-fn cleanup_builder(data_dir: &PrivateDir, template_name: &OsStr) {
+fn cleanup_builder(data_dir: &PrivateDir, template_name: &OsStr, builder: &BuilderContext) {
     eprintln!("  Cleaning up builder VM...");
-    if let Err(error) = private_limactl()
-        .and_then(|mut command| command.args(["delete", "--force", BUILDER_NAME]).status())
+    match builder
+        .command()
+        .and_then(|mut command| command.args(["delete", "--force", &builder.name]).status())
     {
-        tracing::warn!("Failed to delete builder VM (non-fatal): {error}");
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!("Failed to delete builder VM (non-fatal): exit {status}"),
+        Err(error) => tracing::warn!("Failed to delete builder VM (non-fatal): {error}"),
     }
     if let Err(error) = data_dir.remove_child(template_name) {
         tracing::debug!("Failed to remove builder template (non-fatal): {error}");
+    }
+}
+
+/// A prior interrupted build may leave this installation's builder VM. Lima
+/// 2.1+ accepts deletion of an absent instance, so require successful removal
+/// before reusing the same name.
+fn remove_prior_builder(builder: &BuilderContext) -> Result<()> {
+    let status = builder
+        .command()?
+        .args(["delete", "--force", &builder.name])
+        .status()
+        .context("Failed to run limactl delete for prior builder")?;
+    if !status.success() {
+        bail!(
+            "Failed to delete prior Lima image builder '{}'; retry setup after fixing Lima state",
+            builder.name
+        );
+    }
+    Ok(())
+}
+
+fn remove_prior_builder_if_needed(builder: &BuilderContext) -> Result<()> {
+    match builder.registration {
+        BuilderRegistration::New => Ok(()),
+        BuilderRegistration::Existing => remove_prior_builder(builder),
     }
 }
 
@@ -1377,58 +1551,64 @@ fn write_builder_template(
     .with_context(|| format!("Failed to write builder template at {}", path.display()))
 }
 
+struct BuilderRunPaths<'a> {
+    output: &'a Path,
+    template: &'a Path,
+}
+
 /// Start the builder VM, install marketplaces/plugins, clean
-/// cloud-init, stop it, and extract the disk image to `output_path`.
+/// cloud-init, stop it, and extract the disk image to the output path.
 fn run_builder_vm(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
-    output_path: &std::path::Path,
-    builder_template: &std::path::Path,
+    paths: &BuilderRunPaths<'_>,
     guest_user: &GuestUser,
     agents: &AgentSet,
     builder_timeout: Option<Duration>,
+    builder: &BuilderContext,
 ) -> Result<BakedLists> {
     eprintln!("  Starting builder VM and installing packages...");
-    check_writable_mounts(cfg, &[])?;
-    let mut command = headless_limactl_start()?;
+    check_writable_mounts_at(cfg, &[], &lima_home()?)?;
+    let mut command = builder.start_command()?;
     if let Some(timeout) = builder_timeout {
         command
             .arg("--timeout")
             .arg(crate::format_duration(timeout));
     }
     let status = command
-        .arg(builder_template)
-        .arg(format!("--name={BUILDER_NAME}"))
+        .arg(paths.template)
+        .arg(format!("--name={}", builder.name))
         .status()
         .context("Failed to run limactl start for builder")?;
 
-    seal_instance_storage(&lima_home()?.join(BUILDER_NAME))?;
+    seal_instance_storage(&lima_home()?.join(&builder.name))?;
     if !status.success() {
-        dump_builder_logs();
+        dump_builder_logs(builder);
         bail!("Failed to build golden image — limactl start failed.");
     }
 
     // limactl start returns exit 0 even when the provision script
     // fails — it only waits for SSH, not cloud-init completion.
     // Verify cloud-init finished successfully before proceeding.
-    verify_cloud_init_status(builder_timeout)?;
+    verify_cloud_init_status(builder_timeout, builder)?;
 
     // Verify critical binaries are installed before extracting the
     // image. Cloud-init can report "done" even if individual install
     // steps failed silently (e.g. network timeout during download).
-    verify_builder_binaries(guest_user, agents)?;
+    verify_builder_binaries(guest_user, agents, builder)?;
 
     // Install marketplaces and plugins into the builder VM so they're
     // baked into the golden image. Runs after binary verification
     // (confirms claude CLI is installed) and before cloud-init clean.
-    let baked = install_builder_plugins(cfg, profiles, guest_user, agents)?;
+    let baked = install_builder_plugins(cfg, profiles, guest_user, agents, builder)?;
 
     // Clean cloud-init state so it re-runs on new instances
     eprintln!("  Preparing image for reuse...");
-    let ci_status = private_limactl()?
+    let ci_status = builder
+        .command()?
         .args([
             "shell",
-            BUILDER_NAME,
+            &builder.name,
             "--",
             "sudo",
             "cloud-init",
@@ -1447,8 +1627,9 @@ fn run_builder_vm(
 
     // Stop the builder VM
     eprintln!("  Stopping builder VM...");
-    let status = private_limactl()?
-        .args(["stop", BUILDER_NAME])
+    let status = builder
+        .command()?
+        .args(["stop", &builder.name])
         .status()
         .context("Failed to stop builder VM")?;
 
@@ -1459,7 +1640,7 @@ fn run_builder_vm(
     // Extract the disk image.
     // Lima v2.1.0 renamed "diffdisk" to "disk"; try new name first.
     eprintln!("  Extracting disk image...");
-    let lima_dir = lima_home()?.join(BUILDER_NAME);
+    let lima_dir = lima_home()?.join(&builder.name);
     let lima_dir_handle = PrivateDir::open_existing(&lima_dir)?;
     let disk_name = disk_name_at(&lima_dir_handle, &lima_dir)?;
     let src_disk = lima_dir.join(disk_name);
@@ -1469,11 +1650,16 @@ fn run_builder_vm(
             src_disk.display()
         )
     })?;
-    let output_dir =
-        PrivateDir::create(output_path.parent().context("Output image has no parent")?)?;
+    let output_dir = PrivateDir::create(
+        paths
+            .output
+            .parent()
+            .context("Output image has no parent")?,
+    )?;
     output_dir
         .copy_atomic_sparse(
-            output_path
+            paths
+                .output
                 .file_name()
                 .context("Output image has no name")?,
             &source,
@@ -1483,15 +1669,19 @@ fn run_builder_vm(
             format!(
                 "Failed to copy disk from {} to {}",
                 src_disk.display(),
-                output_path.display(),
+                paths.output.display(),
             )
         })?;
     Ok(baked)
 }
 
 /// Get an SSH target for the builder VM.
-fn builder_ssh_target(cfg: &CoopConfig, guest_user: &GuestUser) -> Result<SshTarget> {
-    let info = limactl_list_entry(BUILDER_NAME)?;
+fn builder_ssh_target(
+    cfg: &CoopConfig,
+    guest_user: &GuestUser,
+    builder: &BuilderContext,
+) -> Result<SshTarget> {
+    let info = limactl_list_entry(&builder.name)?;
     let port = info["sshLocalPort"]
         .as_u64()
         .context("Builder VM has no sshLocalPort")?;
@@ -1536,6 +1726,7 @@ fn install_builder_plugins(
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
     agents: &AgentSet,
+    builder: &BuilderContext,
 ) -> Result<BakedLists> {
     let (marketplaces, plugins) = if agents.contains(AgentId::Claude) {
         crate::guest::collect_baked_lists(cfg, profiles)
@@ -1566,7 +1757,7 @@ fn install_builder_plugins(
     }
 
     eprintln!("  Installing marketplaces and plugins...");
-    let target = builder_ssh_target(cfg, guest_user)?;
+    let target = builder_ssh_target(cfg, guest_user, builder)?;
 
     // Minimal env forwarding: GITHUB_TOKEN for private repo access
     let mut env = crate::backend::EnvForward::default();
@@ -1611,13 +1802,13 @@ fn install_builder_plugins(
 ///
 /// Tries two sources: the Lima serial log on the host filesystem,
 /// and (if SSH is still reachable) cloud-init-output.log inside the guest.
-fn dump_builder_logs() {
+fn dump_builder_logs(builder: &BuilderContext) {
     eprintln!("\n  --- Builder VM diagnostic logs ---");
 
     // 1. Host-side: Lima serial log
     if let Ok(lima_home) = lima_home() {
-        let serial = lima_home.join(BUILDER_NAME).join("serial.log");
-        let content = PrivateDir::open_existing(&lima_home.join(BUILDER_NAME))
+        let serial = lima_home.join(&builder.name).join("serial.log");
+        let content = PrivateDir::open_existing(&lima_home.join(&builder.name))
             .and_then(|dir| dir.read_to_string(OsStr::new("serial.log")));
         if let Ok(content) = content {
             let lines: Vec<&str> = content.lines().collect();
@@ -1639,11 +1830,11 @@ fn dump_builder_logs() {
     }
 
     // 2. Guest-side: try to grab cloud-init-output.log via SSH
-    if let Ok(output) = private_limactl().and_then(|mut command| {
+    if let Ok(output) = builder.command().and_then(|mut command| {
         command
             .args([
                 "shell",
-                BUILDER_NAME,
+                &builder.name,
                 "--",
                 "sudo",
                 "tail",
@@ -1670,13 +1861,12 @@ fn dump_builder_logs() {
 /// `limactl start` returns exit 0 as soon as SSH is reachable, even
 /// if the provision script failed. `cloud-init status --wait` blocks
 /// until cloud-init finishes and returns exit 1 on error.
-fn verify_cloud_init_status(builder_timeout: Option<Duration>) -> Result<()> {
+fn verify_cloud_init_status(
+    builder_timeout: Option<Duration>,
+    builder: &BuilderContext,
+) -> Result<()> {
     eprintln!("  Verifying provision script completed...");
-    let mut args = vec![
-        "shell".to_string(),
-        BUILDER_NAME.to_string(),
-        "--".to_string(),
-    ];
+    let mut args = vec!["shell".to_string(), builder.name.clone(), "--".to_string()];
     if let Some(timeout) = builder_timeout {
         args.push("timeout".to_string());
         args.push(crate::format_duration(timeout));
@@ -1687,7 +1877,8 @@ fn verify_cloud_init_status(builder_timeout: Option<Duration>) -> Result<()> {
         "--wait".to_string(),
     ]);
 
-    let output = private_limactl()?
+    let output = builder
+        .command()?
         .args(args)
         .output()
         .context("Failed to check cloud-init status in builder VM")?;
@@ -1710,13 +1901,14 @@ fn verify_cloud_init_status(builder_timeout: Option<Duration>) -> Result<()> {
     if let Err(e) = cloud_init_result {
         // Grab diagnostics from both cloud-init logs
         let grab_log = |path: &str| -> String {
-            private_limactl()
+            builder
+                .command()
                 .ok()
                 .and_then(|mut command| {
                     command
                         .args([
                             "shell",
-                            BUILDER_NAME,
+                            &builder.name,
                             "--",
                             "sudo",
                             "tail",
@@ -1793,16 +1985,21 @@ fn check_cloud_init_output(exit_code: Option<i32>, stdout: &str) -> Result<()> {
 /// Runs after cloud-init completes but before extracting the disk
 /// image. Catches silent install failures (e.g. network timeouts)
 /// that cloud-init doesn't flag as errors.
-fn verify_builder_binaries(guest_user: &GuestUser, agents: &AgentSet) -> Result<()> {
+fn verify_builder_binaries(
+    guest_user: &GuestUser,
+    agents: &AgentSet,
+    builder: &BuilderContext,
+) -> Result<()> {
     crate::guest::verify_required_binaries_for_agents(
         guest_user,
         agents,
         "provision script",
         |path| {
-            Ok(private_limactl()?
+            Ok(builder
+                .command()?
                 .args([
                     "shell",
-                    BUILDER_NAME,
+                    &builder.name,
                     "--",
                     "bash",
                     "-c",
@@ -1813,20 +2010,21 @@ fn verify_builder_binaries(guest_user: &GuestUser, agents: &AgentSet) -> Result<
                 .status()
                 .is_ok_and(|s| s.success()))
         },
-        builder_log_tail,
+        || builder_log_tail(builder),
     )
 }
 
 /// Tail of the builder's cloud-init log, formatted as a trailing section for
 /// the missing-binaries error. Empty when the log is unavailable or blank.
-fn builder_log_tail() -> String {
-    let log_tail = private_limactl()
+fn builder_log_tail(builder: &BuilderContext) -> String {
+    let log_tail = builder
+        .command()
         .ok()
         .and_then(|mut command| {
             command
                 .args([
                     "shell",
-                    BUILDER_NAME,
+                    &builder.name,
                     "--",
                     "sudo",
                     "tail",
@@ -2431,6 +2629,11 @@ fn lima_name_for(name: &InstanceName) -> String {
     format!("{LIMA_PREFIX}{name}")
 }
 
+fn is_coop_lima_name(name: &OsStr, builder_name: Option<&str>) -> bool {
+    builder_name.is_some_and(|builder| name == builder)
+        || name.to_string_lossy().starts_with(LIMA_PREFIX)
+}
+
 /// Restrict files created by Lima, including disks and transient builder state.
 #[cfg_attr(
     test,
@@ -2517,11 +2720,20 @@ fn headless_limactl_start() -> io::Result<Command> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn prepare_private_storage() -> Result<()> {
+pub(crate) fn prepare_private_storage(cfg: &CoopConfig) -> Result<()> {
     let home = lima_home()?;
     let home_dir = PrivateDir::create(&home)?;
+    let builder_name = match read_builder_id(cfg) {
+        Ok(id) => id.as_ref().map(builder_name),
+        Err(error) => {
+            // Recovery commands still need to reach project VMs when builder
+            // metadata is damaged. Boot preflight rejects the same error.
+            tracing::warn!("Cannot inspect Lima builder identity: {error:#}");
+            None
+        }
+    };
     for name in home_dir.entries()? {
-        if !name.to_string_lossy().starts_with(LIMA_PREFIX) {
+        if !is_coop_lima_name(&name, builder_name.as_deref()) {
             continue;
         }
         let path = home.join(&name);
@@ -2585,13 +2797,23 @@ pub(crate) fn check_writable_mounts(
     cfg: &CoopConfig,
     requested: &[crate::config::Mount],
 ) -> Result<()> {
-    let control = lima_home()?;
-    let protected = protected_mount_paths(cfg, &control)?;
+    // Keep guest startup fail-closed when this installation's builder state
+    // cannot be read. The mount scan itself uses the shared Lima namespace.
+    read_builder_id(cfg)?;
+    check_writable_mounts_at(cfg, requested, &lima_home()?)
+}
+
+fn check_writable_mounts_at(
+    cfg: &CoopConfig,
+    requested: &[crate::config::Mount],
+    control: &Path,
+) -> Result<()> {
+    let protected = protected_mount_paths(cfg, control)?;
     let mut sources = requested
         .iter()
         .map(|mount| check_mount_source(&mount.host_path, &protected))
         .collect::<Result<Vec<_>>>()?;
-    sources.extend(check_saved_mounts(&control, &protected)?);
+    sources.extend(check_saved_mounts(control, &protected)?);
     reject_overlapping_sources(&sources)
 }
 
@@ -2685,9 +2907,9 @@ fn check_saved_mounts(
             sources.extend(mount_sources_from_yaml(&yaml, protected, false)?);
         }
     }
-    // Inspect every coop-managed specification, including stopped VMs. A
-    // stopped VM must not be restarted with a mount that can expose state;
-    // an existing live exposure makes that state untrustworthy right now.
+    // Inspect project and builder specifications across the shared Lima
+    // home, including stopped VMs. A builder-shaped name is enough to
+    // inspect its mounts. Cleanup requires the recorded builder ID.
     let entries = match std::fs::read_dir(control) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(sources),
@@ -2695,7 +2917,12 @@ fn check_saved_mounts(
     };
     for entry in entries {
         let entry = entry.context("Cannot inspect Lima control directory entry")?;
-        if !entry.file_name().to_string_lossy().starts_with(LIMA_PREFIX) {
+        let name = entry.file_name();
+        let is_builder = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(BUILDER_PREFIX))
+            .is_some_and(|id| LimaBuilderId::new(id).is_ok());
+        if !is_coop_lima_name(&name, None) && !is_builder {
             continue;
         }
         if !entry.file_type()?.is_dir() {
@@ -2831,7 +3058,7 @@ fn limactl_info(name: &InstanceName) -> Result<serde_json::Value> {
 }
 
 /// Find a `limactl list --json` entry by its Lima VM name (the
-/// `coop-<instance>` form, or the special `coop-builder`).
+/// `coop-<instance>` form or the image builder name).
 fn limactl_list_entry(lima_name: &str) -> Result<serde_json::Value> {
     limactl_list_entry_optional(lima_name)?
         .with_context(|| format!("Lima instance '{lima_name}' not found in limactl list"))
@@ -2947,6 +3174,384 @@ mod tests {
         let protected = protected_path_views([("config", config.as_path())]).unwrap();
         assert!(check_mount_source(&project, &protected).is_err());
         assert!(check_mount_source(&outside, &protected).is_err());
+    }
+
+    #[test]
+    fn image_builder_name_is_outside_project_namespace() {
+        let project_vm = lima_name_for(&InstanceName::new("builder").unwrap());
+        assert_eq!(project_vm, "coop-builder");
+        let builder =
+            builder_name(&LimaBuilderId::new("0123456789abcdef0123456789abcdef").unwrap());
+        assert!(!builder.starts_with(LIMA_PREFIX));
+        assert!(is_coop_lima_name(OsStr::new(&builder), Some(&builder)));
+        assert!(!is_coop_lima_name(OsStr::new(&builder), None));
+        assert!(is_coop_lima_name(OsStr::new(&project_vm), None));
+    }
+
+    #[test]
+    fn builder_id_is_persisted_once_before_reuse() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "# retained comment\nssh_port = 2222\n").unwrap();
+        let mut cfg = CoopConfig::load(&path).unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(root.path().join("data"));
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+
+        let (first, first_registration) =
+            ensure_builder_id(&cfg, &home, || Ok(String::new()), LimaBuilderId::generate).unwrap();
+        let (second, second_registration) = ensure_builder_id(
+            &cfg,
+            &home,
+            || bail!("saved identity should not query Lima"),
+            LimaBuilderId::generate,
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first_registration, BuilderRegistration::New);
+        assert_eq!(second_registration, BuilderRegistration::Existing);
+        assert_eq!(builder_name(&first).len(), BUILDER_PREFIX.len() + 32);
+        assert!(!builder_name(&first).starts_with(LIMA_PREFIX));
+        assert_eq!(read_builder_id(&cfg).unwrap(), Some(first.clone()));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# retained comment\nssh_port = 2222\n"
+        );
+        assert_eq!(
+            fs::metadata(cfg.data_dir.join(BUILDER_ID_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn saved_config_ids_are_migrated_without_rewriting_config() {
+        for (filename, content) in [
+            (
+                "config.toml",
+                "[lima]\nbuilder_id = 'f5lxx1zz5pnorynqglhzmsp33'\n",
+            ),
+            (
+                "config.json",
+                "{\"lima\":{\"builder_id\":\"f5lxx1zz5pnorynqglhzmsp33\"}}\n",
+            ),
+        ] {
+            let root = crate::test_support::private_tempdir().unwrap();
+            let path = root.path().join(filename);
+            fs::write(&path, content).unwrap();
+            let mut cfg = CoopConfig::load(&path).unwrap();
+            cfg.data_dir = crate::config::ConfigPath::new(root.path().join("data"));
+            let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+            let (id, registration) = ensure_builder_id(
+                &cfg,
+                &home,
+                || bail!("migration should not query Lima"),
+                LimaBuilderId::generate,
+            )
+            .unwrap();
+            assert_eq!(registration, BuilderRegistration::Existing);
+            assert_eq!(id.as_str(), "f5lxx1zz5pnorynqglhzmsp33");
+            assert_eq!(read_builder_id(&cfg).unwrap(), Some(id));
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn data_directory_identity_takes_precedence_over_legacy_config() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "[lima]\nbuilder_id = 'f5lxx1zz5pnorynqglhzmsp33'\n").unwrap();
+        let mut cfg = CoopConfig::load(&path).unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(root.path().join("data"));
+        let data = PrivateDir::create(&cfg.data_dir).unwrap();
+        let saved = LimaBuilderId::new(&"a".repeat(32)).unwrap();
+        save_builder_id(&cfg, &data, &saved).unwrap();
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+        let (id, registration) = ensure_builder_id(
+            &cfg,
+            &home,
+            || bail!("saved builder should not query inventory"),
+            LimaBuilderId::generate,
+        )
+        .unwrap();
+        assert_eq!(registration, BuilderRegistration::Existing);
+        assert_eq!(id, saved);
+        assert_eq!(read_builder_id(&cfg).unwrap(), Some(saved));
+    }
+
+    #[test]
+    fn builder_id_does_not_create_missing_config() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let mut cfg = CoopConfig::load(&path).unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(root.path().join("data"));
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+        assert!(!path.exists());
+        let (id, registration) =
+            ensure_builder_id(&cfg, &home, || Ok(String::new()), LimaBuilderId::generate).unwrap();
+        assert_eq!(registration, BuilderRegistration::New);
+        assert_eq!(read_builder_id(&cfg).unwrap(), Some(id));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn malformed_builder_id_file_is_rejected() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        fs::create_dir(&cfg.data_dir).unwrap();
+        let path = cfg.data_dir.join(BUILDER_ID_FILE);
+        for invalid in [
+            "short".to_owned(),
+            "0".repeat(26),
+            format!("{}A", "0".repeat(24)),
+            format!("{}_", "0".repeat(24)),
+            "0".repeat(33),
+            format!("{}A", "0".repeat(31)),
+            format!("{}_", "0".repeat(31)),
+            format!("{}g", "0".repeat(31)),
+        ] {
+            fs::write(&path, format!("{invalid}\n")).unwrap();
+            assert!(read_builder_id(&cfg).is_err(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn first_registration_skips_occupied_lima_names_before_persisting() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+        let inventory_id = LimaBuilderId::new(&"1".repeat(32)).unwrap();
+        let directory_id = LimaBuilderId::new(&"2".repeat(32)).unwrap();
+        let free_id = LimaBuilderId::new(&"3".repeat(32)).unwrap();
+        home.create_child(OsStr::new(&builder_name(&directory_id)))
+            .unwrap();
+        let mut candidates = [inventory_id.clone(), directory_id, free_id.clone()].into_iter();
+        let inventory = format!("{{\"name\":\"{}\"}}\n", builder_name(&inventory_id));
+
+        let (id, registration) = ensure_builder_id(
+            &cfg,
+            &home,
+            || Ok(inventory),
+            || Ok(candidates.next().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(registration, BuilderRegistration::New);
+        assert_eq!(id, free_id);
+        assert_eq!(read_builder_id(&cfg).unwrap(), Some(free_id));
+    }
+
+    #[test]
+    fn first_registration_fails_without_recording_when_names_remain_occupied() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+        let occupied = LimaBuilderId::new(&"1".repeat(32)).unwrap();
+        let inventory = format!("{{\"name\":\"{}\"}}\n", builder_name(&occupied));
+        assert!(
+            ensure_builder_id(&cfg, &home, || Ok(inventory), || Ok(occupied.clone()),).is_err()
+        );
+        assert_eq!(read_builder_id(&cfg).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_lima_inventory_probe_does_not_record_a_builder_name() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        let home = PrivateDir::create(&root.path().join("lima")).unwrap();
+        let candidate = LimaBuilderId::new(&"1".repeat(32)).unwrap();
+        for inventory in ["not JSON", "{\"status\":\"Running\"}"] {
+            assert!(
+                ensure_builder_id(
+                    &cfg,
+                    &home,
+                    || Ok(inventory.to_owned()),
+                    || Ok(candidate.clone()),
+                )
+                .is_err()
+            );
+            assert_eq!(read_builder_id(&cfg).unwrap(), None);
+        }
+        assert!(
+            ensure_builder_id(
+                &cfg,
+                &home,
+                || bail!("limactl list failed"),
+                || Ok(candidate.clone()),
+            )
+            .is_err()
+        );
+        assert_eq!(read_builder_id(&cfg).unwrap(), None);
+    }
+
+    #[test]
+    fn builder_lock_serializes_installs_and_retry_reuses_id() {
+        use std::os::fd::AsRawFd as _;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let home = root.path().join("lima");
+        let config_path = root.path().join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let mut first_cfg = CoopConfig::load(&config_path).unwrap();
+        first_cfg.data_dir = crate::config::ConfigPath::new(root.path().join("data"));
+        let first = BuilderContext::acquire_in(&first_cfg, &home, || Ok(String::new())).unwrap();
+        let first_name = first.name.clone();
+        assert_eq!(first.registration, BuilderRegistration::New);
+        let probe = File::open(home.join(".coop-builder-lifecycle.lock")).unwrap();
+        // SAFETY: probe owns the open descriptor throughout the flock calls.
+        let blocked = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(blocked, -1, "builder context must hold the shared lock");
+        assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+
+        let mut second_cfg = CoopConfig::load(&config_path).unwrap();
+        second_cfg.data_dir = first_cfg.data_dir.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let second = BuilderContext::acquire_in(&second_cfg, &home, || {
+                bail!("saved builder should not query inventory")
+            })
+            .unwrap();
+            acquired_tx
+                .send((second.name, second.registration))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            acquired_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        drop(first);
+        assert_eq!(
+            acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (first_name, BuilderRegistration::Existing)
+        );
+        handle.join().unwrap();
+        // SAFETY: probe is still open and the builder context has been dropped.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    #[test]
+    fn prior_builder_cleanup_uses_saved_name_and_blocks_failed_delete() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let Ok(root) = std::env::var("COOP_TEST_BUILDER_DELETE_ROOT") else {
+            let root = crate::test_support::private_tempdir().unwrap();
+            let bin = root.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let shim = bin.join("limactl");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$COOP_TEST_BUILDER_DELETE_CALLS\"\n[ ! -e \"$COOP_TEST_BUILDER_DELETE_FAIL\" ]\n",
+            )
+            .unwrap();
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lima::tests::prior_builder_cleanup_uses_saved_name_and_blocks_failed_delete",
+                    "--nocapture",
+                ])
+                .env("COOP_TEST_BUILDER_DELETE_ROOT", root.path())
+                .env("COOP_TEST_BUILDER_DELETE_CALLS", root.path().join("calls"))
+                .env("COOP_TEST_BUILDER_DELETE_FAIL", root.path().join("fail"))
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        };
+
+        let root = Path::new(&root);
+        let config_path = root.join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let mut cfg = CoopConfig::load(&config_path).unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(root.join("data"));
+        let home = root.join("lima");
+        let first = BuilderContext::acquire_in(&cfg, &home, || Ok(String::new())).unwrap();
+        assert_eq!(first.registration, BuilderRegistration::New);
+        remove_prior_builder_if_needed(&first).unwrap();
+        assert!(!root.join("calls").exists());
+        drop(first);
+        let builder = BuilderContext::acquire_in(&cfg, &home, || {
+            bail!("saved builder should not query inventory")
+        })
+        .unwrap();
+        remove_prior_builder_if_needed(&builder).unwrap();
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(calls, format!("delete --force {}\n", builder.name));
+        fs::write(root.join("fail"), "").unwrap();
+        assert!(remove_prior_builder_if_needed(&builder).is_err());
+    }
+
+    #[test]
+    fn saved_mount_guard_checks_builders_from_other_data_directories() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let control = root.path().join("lima");
+        let data = root.path().join("data");
+        let data_dir = PrivateDir::create(&data).unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(&data),
+            ..CoopConfig::default()
+        };
+        let id = LimaBuilderId::new("11111111111111111111111111111111").unwrap();
+        save_builder_id(&cfg, &data_dir, &id).unwrap();
+
+        // Unrelated cb-prefixed entries can have no saved Lima spec.
+        crate::fs_util::private_dir(&control.join("cb-unrelated")).unwrap();
+        check_writable_mounts_at(&cfg, &[], &control).unwrap();
+
+        for name in [
+            "cb-0123456789abcdef0123456789abcdef",
+            "cb-f5lxx1zz5pnorynqglhzmsp33",
+        ] {
+            let builder = control.join(name);
+            crate::fs_util::private_dir(&builder).unwrap();
+            let spec = builder.join("lima.yaml");
+            fs::write(
+                &spec,
+                format!(
+                    "mounts:\n- location: '{}'\n  writable: true\n",
+                    data.display()
+                ),
+            )
+            .unwrap();
+            assert!(
+                check_writable_mounts_at(&cfg, &[], &control).is_err(),
+                "{name}"
+            );
+            fs::write(spec, "mounts: []\n").unwrap();
+            check_writable_mounts_at(&cfg, &[], &control).unwrap();
+        }
     }
 
     #[test]

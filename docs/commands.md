@@ -779,11 +779,9 @@ coop ssh-config my-project --clean
 
 The alias is created only when you run `coop ssh-config` (or `coop editor`
 without `--web`).
-The lifecycle keeps it tidy: `coop stop` and `coop destroy` remove the block,
-and `coop start` refreshes an already-installed block so it stays valid across
-a restart. On macOS/Lima the forwarded SSH port changes on each start; the
-refresh keeps the alias current without you re-running the command. On
-Linux/Firecracker the host and port are stable, so the refresh is a no-op.
+`coop stop` keeps the block. On the next start, coop refreshes the alias
+using the current connection details, including Lima’s forwarded SSH port.
+`coop destroy` removes the block.
 
 The block sets `StrictHostKeyChecking no` and `UserKnownHostsFile /dev/null`,
 so `ssh coop-*` connections skip host-key verification. It also sets
@@ -972,9 +970,16 @@ disk is proven unchanged.
 
 Before replacing the disk, coop checks that the image exists, the state files
 parse, the recorded workspace directory is still there, and host ports for
-forwards are available. A later failure leaves the instance in place with a
-partly provisioned guest. Re-running the command replaces the disk again and
-restarts provisioning; save any guest-only work before retrying.
+forwards are available. A failure during disk replacement, bootstrap, or
+workspace setup leaves the instance in place with a partly provisioned guest.
+Re-running the command replaces the disk again and restarts provisioning; save
+any guest-only work before retrying. Once the workspace is ready, a failed
+creation hook leaves `shell` and `exec` available for repair. Retry the saved
+hook with `coop up` on the running VM only when it uniquely matches the saved
+project and transport: use the recorded directory with `--mount` if it was
+mounted, or the recorded URL with `--git-repo` if it was cloned. If multiple VMs
+share that project, `up` rejects the match even with `--name`; use
+`coop stop <name>` followed by `coop start <name>` to retry the named VM.
 
 Compared with the neighbouring commands:
 
