@@ -2835,8 +2835,8 @@ fn install_guest_packages_in_builder(
         prepare_builder_image(&builder)?;
         crate::network::setup_tap(&cfg.network, &builder)?;
 
-        let vm = crate::vm::FirecrackerVm::new(cfg, &builder);
-        vm.configure_builder()?;
+        let vm = crate::vm::FirecrackerVm::new_builder(cfg, &builder);
+        vm.configure()?;
         let _running = vm.start()?;
         let target = crate::backend::SshTarget::firecracker_vsock(
             builder.vsock_path(),

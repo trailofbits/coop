@@ -817,6 +817,7 @@ test_selective_image() {
 #!/bin/bash
 set -euo pipefail
 test -b /dev/vda
+test / -ef /proc/1/root
 grep -qw reboot=k /proc/cmdline
 printf 'firecracker-builder\n' > /etc/coop-builder-witness
 EOF

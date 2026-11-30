@@ -33,6 +33,7 @@ pub struct Running;
 pub struct FirecrackerVm<'a, S> {
     cfg: &'a CoopConfig,
     inst: &'a Instance,
+    builder_reboot: bool,
     launch_service: Option<crate::firecracker_service::ActiveService>,
     _state: PhantomData<S>,
 }
@@ -194,8 +195,16 @@ impl<'a> FirecrackerVm<'a, Configured> {
         Self {
             cfg,
             inst,
+            builder_reboot: false,
             launch_service: None,
             _state: PhantomData,
+        }
+    }
+
+    pub(crate) fn new_builder(cfg: &'a CoopConfig, inst: &'a Instance) -> Self {
+        Self {
+            builder_reboot: true,
+            ..Self::new(cfg, inst)
         }
     }
 
@@ -210,30 +219,43 @@ impl<'a> FirecrackerVm<'a, Configured> {
     /// global default. A fresh instance (no config yet) seeds them from
     /// the global config.
     pub fn configure(&self) -> Result<()> {
-        self.configure_with_builder_reboot(false)
+        self.configure_inner()
     }
 
-    /// The disposable image builder needs a reboot to terminate the VMM on
-    /// x86. Keep that kernel argument local to the builder's VM config.
-    pub(crate) fn configure_builder(&self) -> Result<()> {
-        self.configure_with_builder_reboot(true)
-    }
-
-    fn configure_with_builder_reboot(&self, builder: bool) -> Result<()> {
-        crate::fs_util::private_dir(&self.inst.dir)
-            .context("Failed to create instance directory")?;
-
-        let config_path = self.inst.vm_config_path();
-        let mut fc_config = build_config(self.cfg, self.inst);
-        if builder
-            && !fc_config
+    fn effective_config(&self) -> FirecrackerConfig {
+        let mut config = build_config(self.cfg, self.inst);
+        if self.builder_reboot
+            && !config
                 .boot_source
                 .boot_args
                 .split_whitespace()
                 .any(|arg| arg == "reboot=k")
         {
-            fc_config.boot_source.boot_args.push_str(" reboot=k");
+            config.boot_source.boot_args.push_str(" reboot=k");
         }
+        config
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn jailed_config(&self, config_path: &Path) -> FirecrackerConfig {
+        let mut config = self.effective_config();
+        if let Some(existing) = read_machine_config(config_path) {
+            config.machine_config = existing;
+        }
+        "/kernel".clone_into(&mut config.boot_source.kernel_image_path);
+        "/rootfs.ext4".clone_into(&mut config.drives[0].path_on_host);
+        if let Some(vsock) = &mut config.vsock {
+            "/vsock.sock".clone_into(&mut vsock.uds_path);
+        }
+        config
+    }
+
+    fn configure_inner(&self) -> Result<()> {
+        crate::fs_util::private_dir(&self.inst.dir)
+            .context("Failed to create instance directory")?;
+
+        let config_path = self.inst.vm_config_path();
+        let mut fc_config = self.effective_config();
         if let Some(existing) = read_machine_config(&config_path) {
             fc_config.machine_config = existing;
         }
@@ -280,15 +302,7 @@ impl<'a> FirecrackerVm<'a, Configured> {
             })?;
         }
 
-        let mut jailed_config = build_config(self.cfg, self.inst);
-        if let Some(existing) = read_machine_config(&config_path) {
-            jailed_config.machine_config = existing;
-        }
-        "/kernel".clone_into(&mut jailed_config.boot_source.kernel_image_path);
-        "/rootfs.ext4".clone_into(&mut jailed_config.drives[0].path_on_host);
-        if let Some(vsock) = &mut jailed_config.vsock {
-            "/vsock.sock".clone_into(&mut vsock.uds_path);
-        }
+        let jailed_config = self.jailed_config(&config_path);
         let jail_config = serde_json::to_vec(&jailed_config)
             .context("Cannot serialize jail-relative Firecracker config")?;
         let service = crate::firecracker_service::launch(
@@ -318,6 +332,7 @@ impl<'a> FirecrackerVm<'a, Configured> {
         let running = FirecrackerVm {
             cfg: self.cfg,
             inst: self.inst,
+            builder_reboot: self.builder_reboot,
             launch_service: Some(service.clone()),
             _state: PhantomData,
         };
@@ -360,6 +375,7 @@ impl<'a> FirecrackerVm<'a, Running> {
         Self {
             cfg,
             inst,
+            builder_reboot: false,
             launch_service: None,
             _state: PhantomData,
         }
@@ -793,6 +809,31 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn builder_reboot_argument_reaches_jailed_config_without_changing_user_boot_args() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let inst = Instance {
+            name: InstanceName::new("test").unwrap(),
+            index: InstanceIndex::new(0).unwrap(),
+            dir: root.path().to_path_buf(),
+            image: ImageName::new("default").unwrap(),
+            firecracker_control: crate::config::FirecrackerControlMode::Vsock,
+        };
+        let mut cfg = CoopConfig::default();
+        cfg.vm.boot_args = "console=ttyS0 reboot=cold".to_string();
+
+        let normal = FirecrackerVm::new(&cfg, &inst).jailed_config(&inst.vm_config_path());
+        let builder = FirecrackerVm::new_builder(&cfg, &inst).jailed_config(&inst.vm_config_path());
+
+        assert_eq!(normal.boot_source.boot_args, cfg.vm.boot_args);
+        assert_eq!(
+            builder.boot_source.boot_args,
+            "console=ttyS0 reboot=cold reboot=k"
+        );
+        assert_eq!(cfg.vm.boot_args, "console=ttyS0 reboot=cold");
     }
 
     #[test]
