@@ -19,6 +19,28 @@ import time
 PASSWORD = b"unit-only"
 
 
+def process_snapshot(pid):
+    def fields(process_id):
+        try:
+            lines = pathlib.Path(f"/proc/{process_id}/status").read_text().splitlines()
+            values = dict(line.split(":", 1) for line in lines if ":" in line)
+            state = {
+                key: values.get(key, "").strip()
+                for key in ("State", "Uid", "SigPnd", "SigBlk", "SigCgt")
+            }
+            state["wchan"] = pathlib.Path(f"/proc/{process_id}/wchan").read_text().strip()
+            return state
+        except FileNotFoundError:
+            return {"State": "exited"}
+
+    children_path = pathlib.Path(f"/proc/{pid}/task/{pid}/children")
+    try:
+        children = [int(value) for value in children_path.read_text().split()]
+    except FileNotFoundError:
+        children = []
+    return {"coop": fields(pid), "children": [fields(child) for child in children]}
+
+
 def run(*args, input_bytes=None):
     result = subprocess.run(
         args,
@@ -86,6 +108,7 @@ def invoke_coop(user, binary, config, cancel=False):
                     break
                 output.extend(chunk)
         if status is None:
+            print(f"cancel timeout state: {process_snapshot(pid)}", file=sys.stderr)
             raise AssertionError("coop did not finish after the sudo prompt")
         if not prompted:
             raise AssertionError("disposable sudo policy did not request a password")
