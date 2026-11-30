@@ -3018,6 +3018,7 @@ fn wait_builder_bootstrap(
         crate::signal::check_shutdown()?;
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
+            dump_builder_bootstrap_diagnostics(target, builder);
             bail!("Builder bootstrap did not complete within {timeout:?}");
         }
         let probe = builder_ssh_status(
@@ -3081,13 +3082,30 @@ fn dump_builder_bootstrap_diagnostics(target: &crate::backend::SshTarget, builde
             && !output.stdout.is_empty()
         {
             eprintln!(
-                "  Builder bootstrap guest status (bounded):\n{}",
+                "  Builder bootstrap guest status (bounded): {:?}",
                 String::from_utf8_lossy(&output.stdout)
             );
         }
     }
-    if let Ok(crate::firecracker_service::ServiceProbe::Active(service)) =
-        crate::firecracker_service::probe(builder)
+    let unit = match crate::firecracker_service::probe(builder) {
+        Ok(crate::firecracker_service::ServiceProbe::Active(service)) => {
+            Some(service.unit().to_owned())
+        }
+        _ => fs::read_link(builder.log_path())
+            .ok()
+            .and_then(|target| crate::firecracker_jail::checked_log_target(builder, &target).ok())
+            .and_then(|path| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .and_then(|id| id.rsplit_once('-').map(|(_, generation)| generation))
+                    .and_then(|generation| {
+                        crate::firecracker_service::unit_for_generation(builder, generation).ok()
+                    })
+            }),
+    };
+    if let Some(unit) = unit
         && let Ok(journalctl) = SetupTool::Journalctl.resolve()
         && let Ok(command) = SetupTool::Sudo.command()
         && let Ok(output) = command
@@ -3098,13 +3116,13 @@ fn dump_builder_bootstrap_diagnostics(target: &crate::backend::SshTarget, builde
                 "--quiet",
                 "--output=cat",
                 "--unit",
-                service.unit(),
+                &unit,
                 "--lines=30",
             ])
             .capture_bounded(Duration::from_secs(10), 8192)
         && !output.is_empty()
     {
-        eprintln!("  Builder bootstrap VMM console (bounded):\n{output}");
+        eprintln!("  Builder bootstrap VMM console (bounded): {output:?}");
     }
 }
 
