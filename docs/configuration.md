@@ -20,6 +20,14 @@ Run `coop validate` to surface errors and warnings before anything touches a VM.
 | `post_create` | string | unset | Global shell command run during VM creation, after workspace provisioning. Successful completion is recorded; failures retain the VM and block agent launch. See [Creation hooks](#creation-hooks). |
 | `post_start` | string | unset | Shell command run in the guest after every successful boot and workspace/mount provisioning, before any interactive `shell` / agent launch. Failure is logged at `WARN` and does not fail startup. Override per invocation with `coop up --post-start <cmd>` or `coop start --post-start <cmd>`. |
 
+On macOS, `coop setup` saves the image builder identity in the private
+`data_dir/lima-builder-id` file before it starts a builder VM. The ID is
+generated once per data directory and reused for later builds. A saved
+`lima.builder_id` value in an older TOML or JSON config is copied into this
+file on the next setup; after that, the data directory copy takes precedence.
+Coop does not edit the selected config file during setup.
+See [Lima builder recovery](backends.md#setup-process).
+
 ### Private host storage
 
 coop keeps `data_dir`, its image/instance/state directories, and each managed
@@ -31,10 +39,11 @@ child umask, reapplies disk modes after startup, and protects its coop instance 
 
 On Lima, coop rejects writable mounts that cover the effective `--config`
 file, `data_dir` (including file-backed secrets), or Lima control state. This
-applies to requested mounts and saved mount configuration, including Lima's
-global base, default, and override files. Choose a narrower project mount or move
-protected state to a host-only directory. If an older live mount exposed
-state, inspect or restore it and rotate exposed credentials before retrying.
+applies to requested mounts, Lima's global base, default, and override files,
+and saved project and builder specifications in the shared Lima home. Choose
+a narrower project mount or move protected state to a host-only directory. If
+an older live mount exposed state, inspect or restore it and rotate exposed
+credentials before retrying.
 Saved writable mount locations using Lima path templates and saved specifications
 with `base` imports are refused at boot because their effective host sources
 cannot be checked from the literal YAML. `coop stop`, instance `destroy`, `list`, and
