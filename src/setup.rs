@@ -43,6 +43,7 @@ const BUILDER_BOOTSTRAP_SCRIPT: &str = r"#!/bin/bash
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
+export DPKG_OPTIONS='--force-confnew'
 sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 sed -i 's|http://|https://|g' /etc/apt/sources.list 2>/dev/null || true
 for attempt in 1 2 3; do
@@ -50,7 +51,7 @@ for attempt in 1 2 3; do
     if [[ $attempt == 3 ]]; then exit 1; fi
     sleep 5
 done
-apt-get install -y -qq --no-install-recommends openssh-server
+apt-get install -y -qq -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/99-coop-builder.conf <<'EOF'
 PermitRootLogin prohibit-password
