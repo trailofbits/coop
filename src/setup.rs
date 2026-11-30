@@ -47,11 +47,11 @@ export DPKG_OPTIONS='--force-confnew'
 sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
 sed -i 's|http://|https://|g' /etc/apt/sources.list 2>/dev/null || true
 for attempt in 1 2 3; do
-    if apt-get update -qq; then break; fi
+    if apt-get update -qq -o Acquire::Retries=3; then break; fi
     if [[ $attempt == 3 ]]; then exit 1; fi
     sleep 5
 done
-apt-get install -y -qq -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
+apt-get install -y -qq -o Acquire::Retries=3 -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/99-coop-builder.conf <<'EOF'
 PermitRootLogin prohibit-password
@@ -1868,8 +1868,9 @@ fn compose_full_script(
 
     if let Some(pi) = post_install {
         s.push_str("\necho '  [guest] Running post-install script...'\n");
+        s.push_str("(\n");
         s.push_str(pi);
-        s.push('\n');
+        s.push_str("\n)\n");
     }
 
     s.push_str("\necho '  [guest] Writing version marker...'\n");
@@ -2996,22 +2997,53 @@ fn install_guest_packages_in_builder(
         if !status.success() {
             bail!("Sending recipe to builder exited with {status}");
         }
-        // Keep the original SSH session open through the listener repair. A
-        // post-install script may disable the socket or ssh.service, making a
-        // fresh connection impossible until both have been restarted.
-        let provision = RemoteCommand::new()
-            .literal("COOP_GUEST_IP=")
-            .arg(builder.guest_ip().to_string())
-            .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null && test -f /etc/coop-template && test -x /usr/local/libexec/coop-instance-network.sh && systemctl is-enabled --quiet coop-instance-network.service && rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
-            .arg(FIRECRACKER_VSOCK_SOCKET_UNIT)
-            .literal(" > /etc/systemd/system/coop-vsock-ssh.socket && printf %s ")
-            .arg(FIRECRACKER_VSOCK_SERVICE_UNIT)
-            .literal(" > /etc/systemd/system/coop-vsock-ssh.service && chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && systemctl daemon-reload && systemctl enable --now ssh.service coop-vsock-ssh.socket");
-        let status = builder_ssh_status(&target, provision, builder_remaining(started, deadline)?)
-            .context("Builder provisioning or listener repair command failed")?;
+        // The recipe runs in its own systemd unit. Stopping ssh.service in a
+        // post-install script kills its SSH session, but cannot kill this unit;
+        // the unit restores the listeners before the host probes its result.
+        let mut runner = tempfile::tempfile_in(&cfg.data_dir)
+            .context("Cannot create private builder runner input")?;
+        let hold_in_unit = std::env::var("COOP_TEST_BUILDER_HOLD_IN_UNIT").as_deref() == Ok("1");
+        runner.write_all(builder_provision_runner(hold_in_unit).as_bytes())?;
+        runner.seek(SeekFrom::Start(0))?;
+        let mut upload = target.ssh_command()?;
+        upload
+            .arg("--")
+            .arg(target.addr())
+            .arg("umask 077; cat > /root/.coop-builder-run.sh");
+        let status = crate::process_output::run_status_bounded_with_file(
+            &mut upload,
+            builder_remaining(started, deadline)?,
+            runner,
+        )
+        .context("Cannot send builder runner")?;
         if !status.success() {
-            bail!("Builder provisioning or listener repair exited with {status}");
+            bail!("Sending builder runner exited with {status}");
         }
+        let launch = RemoteCommand::new()
+            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=StandardOutput=journal --property=StandardError=journal -- /bin/bash /root/.coop-builder-run.sh ")
+            .arg(builder.guest_ip().to_string());
+        eprintln!("  Provisioning packages inside builder VM...");
+        let status = builder_ssh_status(
+            &target,
+            launch,
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Starting builder provisioning unit exited with {status}");
+        }
+        if hold_in_unit {
+            let status = builder_ssh_probe(
+                &target,
+                RemoteCommand::new()
+                    .literal("test -f /run/coop-builder-unit-hold-started && systemctl is-active --quiet coop-builder-provision.service"),
+                builder_remaining(started, deadline)?.min(Duration::from_secs(5)),
+            )?;
+            if !status.success() {
+                bail!("Builder test provisioning unit did not become active");
+            }
+            eprintln!("  Builder test hold inside provisioning unit");
+        }
+        wait_builder_provision(&target, &builder, builder_remaining(started, deadline)?)?;
 
         crate::guest::verify_required_binaries_for_agents(
             guest_user,
@@ -3038,6 +3070,7 @@ fn install_guest_packages_in_builder(
              rm -f /etc/systemd/system/coop-builder-bootstrap.service \
              /root/coop-builder-bootstrap.sh \
              /root/.coop-builder-recipe.sh \
+             /root/.coop-builder-run.sh \
              /etc/ssh/sshd_config.d/99-coop-builder.conf && \
              systemctl daemon-reload && \
              systemctl is-enabled --quiet coop-vsock-ssh.socket && sync",
@@ -3080,6 +3113,159 @@ fn builder_remaining(started: std::time::Instant, budget: Duration) -> Result<Du
         bail!("Builder deadline expired");
     }
     Ok(remaining)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_provision_runner(hold_in_unit: bool) -> String {
+    let mut script = String::from("#!/bin/bash\nset -u\nexport COOP_GUEST_IP=\"$1\"\n");
+    if hold_in_unit {
+        script.push_str("touch /run/coop-builder-unit-hold-started || exit 1\nsleep 300\n");
+    }
+    script.push_str(
+        "result=0\n\
+         if /bin/bash /root/.coop-builder-recipe.sh </dev/null; then\n\
+           if ! test -f /etc/coop-template || ! test -x /usr/local/libexec/coop-instance-network.sh \
+             || ! systemctl is-enabled --quiet coop-instance-network.service; then\n\
+             result=1\n\
+           fi\n\
+         else\n\
+           result=$?\n\
+           printf '%s\\n' \"$result\" > /run/coop-builder-recipe-failed || exit 1\n\
+         fi\n\
+         rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service || result=1\n\
+         cat > /etc/systemd/system/coop-vsock-ssh.socket <<'COOP_SOCKET_UNIT' || result=1\n",
+    );
+    script.push_str(FIRECRACKER_VSOCK_SOCKET_UNIT);
+    script.push_str("\nCOOP_SOCKET_UNIT\ncat > /etc/systemd/system/coop-vsock-ssh.service <<'COOP_SERVICE_UNIT' || result=1\n");
+    script.push_str(FIRECRACKER_VSOCK_SERVICE_UNIT);
+    script.push_str(
+        "\nCOOP_SERVICE_UNIT\n\
+         chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service || result=1\n\
+         systemctl daemon-reload || result=1\n\
+         systemctl enable --now ssh.service coop-vsock-ssh.socket || result=1\n\
+         if [[ $result -eq 0 ]]; then\n\
+           touch /run/coop-builder-provision-ready || exit 1\n\
+         else\n\
+           touch /run/coop-builder-provision-failed || exit 1\n\
+           exit \"$result\"\n\
+         fi\n",
+    );
+    script
+}
+
+#[cfg(target_os = "linux")]
+fn wait_builder_provision(
+    target: &crate::backend::SshTarget,
+    builder: &Instance,
+    timeout: Duration,
+) -> Result<()> {
+    use crate::remote_command::RemoteCommand;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let mut last_progress_interval = 0;
+    loop {
+        crate::signal::check_shutdown()?;
+        let progress_interval = started.elapsed().as_secs() / 30;
+        if progress_interval > last_progress_interval {
+            eprintln!(
+                "  Builder provisioning still running ({}s elapsed)",
+                started.elapsed().as_secs()
+            );
+            last_progress_interval = progress_interval;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            bail!("Builder provisioning did not complete within {timeout:?}");
+        }
+        let probe = builder_ssh_probe(
+            target,
+            RemoteCommand::new().literal("test -f /run/coop-builder-provision-ready && test \"$(systemctl show -P ActiveState coop-builder-provision.service)\" = inactive && test \"$(systemctl show -P Result coop-builder-provision.service)\" = success"),
+            remaining.min(Duration::from_secs(5)),
+        );
+        if probe.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero()
+            && builder_ssh_probe(
+                target,
+                RemoteCommand::new().literal("test -f /run/coop-builder-provision-failed"),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .is_ok_and(|status| status.success())
+        {
+            if let Some(code) = builder_recipe_exit_code(target) {
+                bail!("Builder recipe exited with status {code}");
+            }
+            bail!("Builder provisioning or listener repair failed in the guest");
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero()
+            && builder_ssh_probe(
+                target,
+                RemoteCommand::new()
+                    .literal("systemctl is-failed --quiet coop-builder-provision.service"),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .is_ok_and(|status| status.success())
+        {
+            bail!("Builder provisioning unit failed in the guest");
+        }
+        match crate::firecracker_service::probe(builder)? {
+            crate::firecracker_service::ServiceProbe::Active(_) => {}
+            crate::firecracker_service::ServiceProbe::None => {
+                bail!("Builder exited before provisioning completed")
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn builder_ssh_probe(
+    target: &crate::backend::SshTarget,
+    remote: crate::remote_command::RemoteCommand,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let mut command = target.ssh_command()?;
+    command
+        .arg("--")
+        .arg(target.addr())
+        .arg(remote.into_string());
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 0,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(timeout),
+        },
+    )?;
+    Ok(output.status)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_recipe_exit_code(target: &crate::backend::SshTarget) -> Option<u8> {
+    use crate::remote_command::RemoteCommand;
+
+    let mut command = target.ssh_command().ok()?;
+    command.arg("--").arg(target.addr()).arg(
+        RemoteCommand::new()
+            .literal("cat /run/coop-builder-recipe-failed")
+            .into_string(),
+    );
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 8,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(5)),
+        },
+    )
+    .ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -4331,8 +4517,39 @@ mod tests {
         let recipe = "recipe-end";
         let script = compose_full_script(recipe, "{}", Some("user-post"));
 
-        assert!(script.contains("user-post\n"));
+        assert!(script.contains("(\nuser-post\n)\n"));
         no_consecutive_concat(&script);
+    }
+
+    #[test]
+    fn post_install_exit_does_not_skip_finalization() {
+        let script = compose_full_script("printf recipe\n", "{}", Some("exit 0"));
+        let post_start = script
+            .find("echo '  [guest] Running post-install script...'")
+            .unwrap();
+        let marker = script
+            .find("echo '  [guest] Writing version marker")
+            .unwrap();
+        let shell = format!(
+            "set -e\n{}printf finalization-ran",
+            &script[post_start..marker]
+        );
+        let status = std::process::Command::new("bash")
+            .args(["-c", &shell])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.ends_with(b"finalization-ran"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_provision_runner_is_valid_shell() {
+        let status = std::process::Command::new("bash")
+            .args(["-n", "-c", &builder_provision_runner(false)])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

@@ -844,7 +844,10 @@ print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective
     else
         fail "image JSON records only Codex" "$HARNESS_ERR"
     fi
-    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]}" && coop images --json \
+    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]}" \
+        && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* \
+            || "$HARNESS_ERR" == *"Golden image '$image': up to date"* ]] \
+        && coop images --json \
         && printf '%s' "$HARNESS_OUT" | python3 -c '
 import json, sys
 images = json.load(sys.stdin)
@@ -877,7 +880,7 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         fi
         local guest_name addresses expected_ip
         guest_name=$(guest_exec hostname) || guest_name=""
-        expected_ip=$(guest_ip_of "$vm") || expected_ip=""
+        expected_ip=$(expected_ip_from_index "$vm") || expected_ip=""
         addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || addresses=""
         if [[ "$guest_name" == "coop-$vm" && -n "$expected_ip" \
             && "$addresses" == "$expected_ip/24" ]] \
@@ -886,6 +889,30 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         else
             fail "builder image applies instance IP and hostname inside the guest" \
                 "hostname=$guest_name, addresses=$addresses"
+        fi
+        local second_vm="${INSTANCE}-selective-two" second_ip second_addresses
+        mkdir -p "$tmpdir/selective-ws-two"
+        if coop up "$tmpdir/selective-ws-two" --name "$second_vm" --image "$image" --no-github --no-prompt; then
+            STARTED_INSTANCES+=("$second_vm")
+            GUEST_INSTANCE="$second_vm"
+            second_ip=$(expected_ip_from_index "$second_vm") || second_ip=""
+            second_addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || second_addresses=""
+            if [[ -n "$second_ip" && "$second_ip" != "$expected_ip" \
+                && "$second_addresses" == "$second_ip/24" \
+                && "$(guest_exec hostname)" == "coop-$second_vm" ]]; then
+                pass "two builder-image VMs use their distinct allocated IPs"
+            else
+                fail "two builder-image VMs use their distinct allocated IPs" \
+                    "expected=$second_ip, addresses=$second_addresses"
+            fi
+            if coop destroy "$second_vm"; then
+                pass "second builder-image VM cleanup"
+            else
+                fail "second builder-image VM cleanup" "$HARNESS_ERR"
+            fi
+            GUEST_INSTANCE="$vm"
+        else
+            fail "second builder-image VM boots" "$HARNESS_ERR"
         fi
     fi
     if guest_exec test -x /usr/local/bin/codex \
@@ -970,6 +997,18 @@ builder_artifacts_absent() {
         && [[ -z "$(systemctl --system --no-legend list-units --state=active 'coop-vmm-*' 2>/dev/null)" ]]
 }
 
+expected_ip_from_index() {
+    python3 - "$HOME/.coop/instances/$1/instance.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as state:
+    index = json.load(state)["index"]
+assert type(index) is int and 0 <= index <= 252
+print(f"172.16.0.{index + 2}")
+PY
+}
+
 wait_for_builder_pid() {
     local name="$1"
     for _ in {1..240}; do
@@ -981,9 +1020,10 @@ wait_for_builder_pid() {
 
 wait_for_builder_hold() {
     local name="$1" setup_pid="$2" output="$3"
+    local marker="${4:-Builder test hold after Firecracker start}"
     for _ in {1..240}; do
         if [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] \
-            && grep -q 'Builder test hold after Firecracker start' "$output" \
+            && grep -q "$marker" "$output" \
             && kill -0 "$setup_pid" 2>/dev/null; then
             return 0
         fi
@@ -1012,10 +1052,10 @@ test_builder_failure_recovery() {
     original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
     original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
 
-    printf '#!/bin/bash\necho COOP_BUILDER_EXPECTED_FAILURE\nexit 23\n' > "$tmpdir/builder-fail.sh"
+    printf '#!/bin/bash\nexit 23\n' > "$tmpdir/builder-fail.sh"
     if coop_fails setup -y --image "$image" --agent codex --rebuild \
         --post-install "$tmpdir/builder-fail.sh" \
-        && [[ "$HARNESS_OUT" == *COOP_BUILDER_EXPECTED_FAILURE* ]] \
+        && [[ "$HARNESS_ERR" == *"Builder recipe exited with status 23"* ]] \
         && builder_artifacts_absent "$name"; then
         pass "failed builder provisioner tears down VM and TAP"
     else
@@ -1028,23 +1068,45 @@ test_builder_failure_recovery() {
     fi
 
     printf '#!/bin/bash\nexit 0\n' > "$tmpdir/builder-early-exit.sh"
-    if coop_fails setup -y --image "$image" --agent codex --rebuild \
+    if coop setup -y --image "$image" --agent codex --rebuild \
         --post-install "$tmpdir/builder-early-exit.sh" \
-        && [[ "$HARNESS_ERR" == *"provisioning or listener repair exited"* ]] \
-        && builder_artifacts_absent "$name" \
-        && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
-        pass "early successful exit cannot publish an unfinalized builder image"
+        && [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" != "$original_inode" ]] \
+        && builder_artifacts_absent "$name"; then
+        pass "successful post-install exit still finalizes and publishes builder image"
     else
-        fail "early successful exit cannot publish an unfinalized builder image" "$HARNESS_ERR"
+        fail "successful post-install exit still finalizes and publishes builder image" "$HARNESS_ERR"
     fi
+    local exit_vm="${INSTANCE}-builder-exit"
+    if coop up "$tmpdir/selective-ws" --name "$exit_vm" --image "$image" --no-github --no-prompt; then
+        STARTED_INSTANCES+=("$exit_vm")
+        GUEST_INSTANCE="$exit_vm"
+        if guest_exec grep -q '"version"' /etc/coop-template \
+            && guest_exec systemctl is-enabled --quiet coop-instance-network.service \
+            && [[ "$(guest_exec hostname)" == "coop-$exit_vm" ]]; then
+            pass "post-install exit image boots with marker and instance network"
+        else
+            fail "post-install exit image boots with marker and instance network" "$(guest_stderr)"
+        fi
+        if coop destroy "$exit_vm"; then
+            pass "post-install exit image VM cleanup"
+        else
+            fail "post-install exit image VM cleanup" "$HARNESS_ERR"
+        fi
+        unset GUEST_INSTANCE
+    else
+        fail "post-install exit image boots" "$HARNESS_ERR"
+    fi
+    original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
+    original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
 
     local timeout_output="$tmpdir/builder-timeout.log" setup_pid timeout_status=0
-    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
-        --image "$image" --agent codex --rebuild --builder-timeout 90s \
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
+        --image "$image" --agent codex --rebuild --builder-timeout 120s \
         >"$timeout_output" 2>&1 &
     setup_pid=$!
     local saw_timeout_hold=0
-    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" && saw_timeout_hold=1
+    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" \
+        'Builder test hold inside provisioning unit' && saw_timeout_hold=1
     for _ in {1..150}; do
         kill -0 "$setup_pid" 2>/dev/null || break
         sleep 1
@@ -1054,7 +1116,7 @@ test_builder_failure_recovery() {
     fi
     wait "$setup_pid" 2>/dev/null || timeout_status=$?
     if [[ "$saw_timeout_hold" == 1 && "$timeout_status" -ne 0 ]] \
-        && grep -q 'Builder deadline expired during test hold' "$timeout_output" \
+        && grep -q 'Builder provisioning did not complete within' "$timeout_output" \
         && builder_artifacts_absent "$name" \
         && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
         pass "live builder timeout tears down VM and TAP"
