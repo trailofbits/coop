@@ -639,23 +639,6 @@ fn resolve_provenance(
 
 // ── Atomic self-replace ──────────────────────────────────────────────────────
 
-fn check_parent_writable(dir: &Path) -> Result<()> {
-    let probe = dir.join(format!(".coop-update-probe-{}", std::process::id()));
-    match fs::File::create(&probe) {
-        Ok(_) => {
-            if let Err(e) = fs::remove_file(&probe) {
-                tracing::debug!("Failed to remove probe file {}: {e}", probe.display());
-            }
-            Ok(())
-        }
-        Err(e) => bail!(
-            "Cannot write to {}: {e}.\n\
-             Try `sudo coop update` if coop is installed in a protected directory.",
-            dir.display()
-        ),
-    }
-}
-
 /// Atomically swap `new_binary` over `target`: stage a copy in the target's
 /// directory, chmod + fsync it, then `rename` it into place (atomic on the
 /// same filesystem, safe over a running binary on Unix).
@@ -663,25 +646,27 @@ fn atomic_replace(new_binary: &Path, target: &Path) -> Result<()> {
     let dir = target
         .parent()
         .context("Target executable has no parent directory")?;
-    check_parent_writable(dir)?;
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("Target executable has no file name")?;
-    let tmp = dir.join(format!(".{file_name}-update-{}", std::process::id()));
-    fs::copy(new_binary, &tmp)
-        .with_context(|| format!("Failed to stage update at {}", tmp.display()))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("Failed to chmod staged binary {}", tmp.display()))?;
-
-    fs::File::open(&tmp)
-        .with_context(|| format!("Failed to reopen staged binary {}", tmp.display()))?
+    let mut source = fs::File::open(new_binary)
+        .with_context(|| format!("Failed to open {}", new_binary.display()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir).with_context(|| {
+        format!(
+            "Cannot stage an update in {}. Check permissions on the installation directory.",
+            dir.display()
+        )
+    })?;
+    std::io::copy(&mut source, staged.as_file_mut()).context("Failed to copy staged binary")?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .context("Failed to chmod staged binary")?;
+    staged
+        .as_file()
         .sync_all()
-        .with_context(|| format!("Failed to fsync staged binary {}", tmp.display()))?;
-
-    fs::rename(&tmp, target)
-        .with_context(|| format!("Failed to swap {} over {}", tmp.display(), target.display()))?;
+        .context("Failed to fsync staged binary")?;
+    staged
+        .persist(target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Failed to replace {}", target.display()))?;
     Ok(())
 }
 
@@ -1923,6 +1908,20 @@ esac
         assert_eq!(release.assets.len(), 1);
         assert_eq!(release.assets[0].name, "x.tar.gz");
         assert_eq!(release.assets[0].url, "https://example.com/x.tar.gz");
+    }
+
+    #[test]
+    fn failed_binary_replacement_removes_staging_file() {
+        let extract = tempfile::tempdir().unwrap();
+        let source = extract.path().join("coop");
+        fs::write(&source, b"release").unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let target = install.path().join("coop");
+        fs::create_dir(&target).unwrap();
+
+        assert!(atomic_replace(&source, &target).is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(install.path()).unwrap().count(), 1);
     }
 
     #[test]
