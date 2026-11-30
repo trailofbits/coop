@@ -1568,7 +1568,7 @@ fn run_builder_vm(
     builder: &BuilderContext,
 ) -> Result<BakedLists> {
     eprintln!("  Starting builder VM and installing packages...");
-    check_writable_mounts_for_builder(cfg, &[], Some(&builder.name))?;
+    check_writable_mounts_at(cfg, &[], &lima_home()?)?;
     let mut command = builder.start_command()?;
     if let Some(timeout) = builder_timeout {
         command
@@ -2797,32 +2797,15 @@ pub(crate) fn check_writable_mounts(
     cfg: &CoopConfig,
     requested: &[crate::config::Mount],
 ) -> Result<()> {
-    let control = lima_home()?;
-    check_writable_mounts_with_state_at(cfg, requested, &control)
-}
-
-fn check_writable_mounts_with_state_at(
-    cfg: &CoopConfig,
-    requested: &[crate::config::Mount],
-    control: &Path,
-) -> Result<()> {
-    let builder_name = read_builder_id(cfg)?.as_ref().map(builder_name);
-    check_writable_mounts_at(cfg, requested, builder_name.as_deref(), control)
-}
-
-fn check_writable_mounts_for_builder(
-    cfg: &CoopConfig,
-    requested: &[crate::config::Mount],
-    builder_name: Option<&str>,
-) -> Result<()> {
-    let control = lima_home()?;
-    check_writable_mounts_at(cfg, requested, builder_name, &control)
+    // Keep guest startup fail-closed when this installation's builder state
+    // cannot be read. The mount scan itself uses the shared Lima namespace.
+    read_builder_id(cfg)?;
+    check_writable_mounts_at(cfg, requested, &lima_home()?)
 }
 
 fn check_writable_mounts_at(
     cfg: &CoopConfig,
     requested: &[crate::config::Mount],
-    builder_name: Option<&str>,
     control: &Path,
 ) -> Result<()> {
     let protected = protected_mount_paths(cfg, control)?;
@@ -2830,7 +2813,7 @@ fn check_writable_mounts_at(
         .iter()
         .map(|mount| check_mount_source(&mount.host_path, &protected))
         .collect::<Result<Vec<_>>>()?;
-    sources.extend(check_saved_mounts(control, &protected, builder_name)?);
+    sources.extend(check_saved_mounts(control, &protected)?);
     reject_overlapping_sources(&sources)
 }
 
@@ -2903,7 +2886,6 @@ struct WritableHostMount {
 fn check_saved_mounts(
     control: &Path,
     protected: &[(&str, PathBuf)],
-    builder_name: Option<&str>,
 ) -> Result<Vec<WritableHostMount>> {
     let mut sources = Vec::new();
     let global = control.join("_config");
@@ -2925,9 +2907,9 @@ fn check_saved_mounts(
             sources.extend(mount_sources_from_yaml(&yaml, protected, false)?);
         }
     }
-    // Inspect every coop-managed specification, including stopped VMs. A
-    // stopped VM must not be restarted with a mount that can expose state;
-    // an existing live exposure makes that state untrustworthy right now.
+    // Inspect project and builder specifications across the shared Lima
+    // home, including stopped VMs. A builder-shaped name is enough to
+    // inspect its mounts. Cleanup requires the recorded builder ID.
     let entries = match std::fs::read_dir(control) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(sources),
@@ -2935,7 +2917,12 @@ fn check_saved_mounts(
     };
     for entry in entries {
         let entry = entry.context("Cannot inspect Lima control directory entry")?;
-        if !is_coop_lima_name(&entry.file_name(), builder_name) {
+        let name = entry.file_name();
+        let is_builder = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(BUILDER_PREFIX))
+            .is_some_and(|id| LimaBuilderId::new(id).is_ok());
+        if !is_coop_lima_name(&name, None) && !is_builder {
             continue;
         }
         if !entry.file_type()?.is_dir() {
@@ -3527,32 +3514,44 @@ mod tests {
     }
 
     #[test]
-    fn first_build_mount_guard_checks_the_runtime_builder_name() {
+    fn saved_mount_guard_checks_builders_from_other_data_directories() {
         let root = crate::test_support::private_tempdir().unwrap();
         let control = root.path().join("lima");
         let data = root.path().join("data");
-        let name = "cb-0123456789abcdef0123456789abcdef";
-        let builder = control.join(name);
-        crate::fs_util::private_dir(&builder).unwrap();
-        fs::create_dir(&data).unwrap();
-        fs::write(
-            builder.join("lima.yaml"),
-            format!(
-                "mounts:\n- location: '{}'\n  writable: true\n",
-                data.display()
-            ),
-        )
-        .unwrap();
+        let data_dir = PrivateDir::create(&data).unwrap();
         let cfg = CoopConfig {
             data_dir: crate::config::ConfigPath::new(&data),
             ..CoopConfig::default()
         };
-        assert!(check_writable_mounts_at(&cfg, &[], None, &control).is_ok());
-        assert!(check_writable_mounts_at(&cfg, &[], Some(name), &control).is_err());
-        let id = LimaBuilderId::new("0123456789abcdef0123456789abcdef").unwrap();
-        let data_dir = PrivateDir::open_existing(&data).unwrap();
+        let id = LimaBuilderId::new("11111111111111111111111111111111").unwrap();
         save_builder_id(&cfg, &data_dir, &id).unwrap();
-        assert!(check_writable_mounts_with_state_at(&cfg, &[], &control).is_err());
+
+        // Unrelated cb-prefixed entries can have no saved Lima spec.
+        crate::fs_util::private_dir(&control.join("cb-unrelated")).unwrap();
+        check_writable_mounts_at(&cfg, &[], &control).unwrap();
+
+        for name in [
+            "cb-0123456789abcdef0123456789abcdef",
+            "cb-f5lxx1zz5pnorynqglhzmsp33",
+        ] {
+            let builder = control.join(name);
+            crate::fs_util::private_dir(&builder).unwrap();
+            let spec = builder.join("lima.yaml");
+            fs::write(
+                &spec,
+                format!(
+                    "mounts:\n- location: '{}'\n  writable: true\n",
+                    data.display()
+                ),
+            )
+            .unwrap();
+            assert!(
+                check_writable_mounts_at(&cfg, &[], &control).is_err(),
+                "{name}"
+            );
+            fs::write(spec, "mounts: []\n").unwrap();
+            check_writable_mounts_at(&cfg, &[], &control).unwrap();
+        }
     }
 
     #[test]
@@ -3566,7 +3565,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&project).unwrap();
         let protected = [("data", resolved_host_path(&data).unwrap())];
-        assert!(check_saved_mounts(&control, &protected, None).is_err());
+        assert!(check_saved_mounts(&control, &protected).is_err());
         fs::write(
             instance.join("lima.yaml"),
             format!(
@@ -3575,7 +3574,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let result = check_saved_mounts(&control, &protected, None);
+        let result = check_saved_mounts(&control, &protected);
         assert!(result.is_ok(), "{result:?}");
         fs::create_dir(project.join("inner")).unwrap();
         let alias = root.path().join("project-alias");
@@ -3589,7 +3588,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let sources = check_saved_mounts(&control, &protected, None).unwrap();
+        let sources = check_saved_mounts(&control, &protected).unwrap();
         assert!(reject_overlapping_sources(&sources).is_err());
         fs::write(
             instance.join("lima.yaml"),
@@ -3599,7 +3598,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(check_saved_mounts(&control, &protected, None).is_err());
+        assert!(check_saved_mounts(&control, &protected).is_err());
     }
 
     #[test]
@@ -3612,7 +3611,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let protected = [("data", resolved_host_path(&data).unwrap())];
         fs::write(global.join("default.yaml"), "mountType: virtiofs\n").unwrap();
-        assert!(check_saved_mounts(&control, &protected, None).is_ok());
+        assert!(check_saved_mounts(&control, &protected).is_ok());
         fs::write(
             global.join("override.yaml"),
             format!(
@@ -3621,7 +3620,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(check_saved_mounts(&control, &protected, None).is_err());
+        assert!(check_saved_mounts(&control, &protected).is_err());
     }
 
     #[test]
