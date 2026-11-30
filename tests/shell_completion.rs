@@ -1,5 +1,6 @@
 //! Check every dynamic adapter without requiring every shell interpreter.
 
+use std::fs;
 use std::process::Command;
 
 const SHELLS: [(&str, &str); 5] = [
@@ -55,6 +56,42 @@ fn completion_protocol_returns_live_candidates_for_every_shell() -> anyhow::Resu
                 "{shell}: expected {candidate:?}, got {candidates:?}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn grok_completion_excludes_stopped_instances() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let instance = home.path().join(".coop/instances/stopped-vm");
+    fs::create_dir_all(&instance)?;
+    fs::write(
+        instance.join("instance.json"),
+        r#"{"name":"stopped-vm","index":0}"#,
+    )?;
+    let lima_home = home.path().join(".lima");
+    fs::create_dir(&lima_home)?;
+
+    // Check an unfiltered command first so a missing fixture cannot pass.
+    for (command, expected) in [("stop", "stopped-vm"), ("grok", "")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_coop"))
+            .args(["--", "coop", command, "stopped-"])
+            .env("HOME", home.path())
+            .env("LIMA_HOME", &lima_home)
+            .env("COMPLETE", "bash")
+            .env("_CLAP_COMPLETE_INDEX", "2")
+            .env("_CLAP_IFS", "\n")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let candidates = String::from_utf8(output.stdout)?;
+        anyhow::ensure!(
+            candidates.trim() == expected,
+            "{command}: expected {expected:?}, got {candidates:?}"
+        );
     }
     Ok(())
 }
