@@ -83,6 +83,13 @@ pub(crate) fn pending_size(inst: &Instance) -> Result<Option<u64>> {
     Ok(Some(size))
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "shared API matches the fallible Linux marker read"
+    )
+)]
 pub(crate) fn is_pending(inst: &Instance) -> Result<bool> {
     #[cfg(target_os = "macos")]
     {
