@@ -783,10 +783,33 @@ mod tests {
             SCRIPT_GROK.contains("/.grok/bin/grok"),
             "Grok installer should verify ~/.grok/bin/grok",
         );
-        assert!(
-            !SCRIPT_GROK.contains("trap "),
-            "Grok installer must not replace the concatenated script's EXIT trap"
-        );
+    }
+
+    #[test]
+    fn agent_installers_clean_up_after_failure_and_preserve_outer_trap() {
+        for installer in [SCRIPT_CLAUDE_CODE, SCRIPT_GROK] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("outer-cleanup");
+            let script = format!(
+                r#"set -e
+mktemp() {{ command mktemp "$TMPDIR/installer.XXXXXX"; }}
+curl() {{ return 0; }}
+su() {{ return 42; }}
+trap 'touch "$MARKER"' EXIT
+{installer}"#
+            );
+            let status = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .env("GUEST_USER", "coop-installer-test")
+                .env("TMPDIR", dir.path())
+                .env("MARKER", &marker)
+                .status()
+                .unwrap();
+
+            assert_eq!(status.code(), Some(42));
+            assert!(marker.is_file());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

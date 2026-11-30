@@ -3,18 +3,14 @@ set -euo pipefail
 
 # Release preflight for coop.
 #
-# Runs every check that gates a release from one machine, mirroring the CI
-# jobs (fmt, clippy, test, deny, the lightweight integration scripts) so a
-# doomed tag is never pushed, and adds the checks CI does not perform:
+# Run the release checks before tagging:
 #   - committed Cargo.lock resolution and Cargo.toml / Cargo.lock /
 #     CHANGELOG / git-tag version agreement
 #   - release builds of all three target binaries (CI builds only the native
 #     target; a cross-compile break otherwise first surfaces on the tag, which
 #     burns the version under immutable releases)
 #   - formal verification (kani), and opt-in mutation testing and fuzzing
-#   - the cross-platform VM integration suite, driven over SSH the same way
-#     tests/run-integration.sh does (these need Firecracker/Lima hardware and
-#     cannot run in GitHub-hosted CI)
+#   - the cross-platform VM integration suite on Firecracker and Lima
 #
 # The full integration suite runs on THIS machine (one platform) plus one
 # remote host you specify for the other platform.
@@ -30,7 +26,8 @@ set -euo pipefail
 #   --fuzz               Build and briefly run every fuzz target (needs nightly).
 #   --install-targets    rustup target add any missing release targets (the
 #                        cross-linker tools must already be installed).
-#   --quick              Skip the slow gates: full integration, mutants, fuzz.
+#   --quick              Skip full VM integration. --mutants and --fuzz still run
+#                        when explicitly requested.
 #   -h, --help           Show this help.
 #
 # Environment:
@@ -224,10 +221,10 @@ run_fuzz() {
     warn "cargo-fuzz not installed — fuzzing skipped (cargo install cargo-fuzz --locked)"
     return 0
   fi
-  cargo +nightly fuzz build
+  cargo +nightly fuzz build || return 1
   local target
   for target in parse_repo_slug config_load; do
-    cargo +nightly fuzz run "$target" -- -max_total_time="${FUZZ_SECONDS:-30}"
+    cargo +nightly fuzz run "$target" -- -max_total_time="${FUZZ_SECONDS:-30}" || return 1
   done
 }
 

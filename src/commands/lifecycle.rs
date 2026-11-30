@@ -1342,6 +1342,19 @@ fn provision_first_boot(
     Ok(())
 }
 
+fn finish_restore_provisioning(inst: &config::Instance) -> Result<()> {
+    // The replacement image, bootstrap, and workspace are ready. A failing
+    // creation hook has its own retry state and leaves shell/exec available
+    // so the user can repair the guest before retrying.
+    if matches!(
+        crate::restore_intent::RestoreIntent::load(inst)?.map(|intent| intent.phase),
+        Some(crate::restore_intent::RestorePhase::ProvisioningPending)
+    ) {
+        crate::restore_intent::RestoreIntent::clear(inst)?;
+    }
+    Ok(())
+}
+
 /// Emit a warning for each live-mounted host directory that contains a
 /// `.git` entry. Git operations inside the guest (worktree creation,
 /// `prek install`, etc.) may write absolute `/workspace`-prefixed paths
@@ -1790,6 +1803,7 @@ fn creation_post_start(
     post_start_override: Option<&str>,
 ) -> Result<Option<String>> {
     crate::creation_hooks::set_preparation(inst, crate::creation_hooks::Preparation::Ready)?;
+    finish_restore_provisioning(inst)?;
     Ok(resume_creation(be, cfg, inst)?.post_start(post_start_override, cfg.post_start.as_deref()))
 }
 
@@ -2981,11 +2995,9 @@ fn reprovision_instance(
     )?;
 
     // Past this point the old disk is gone and there is nothing to roll back
-    // to, so every remaining step carries the same recovery advice: the
-    // instance survives, its guest is only partly provisioned, and re-running
-    // finishes the job. It also carries `previous_disk`, which only this
-    // process knows: nothing persists an instance's disk size, so a re-run
-    // measures the replacement image and skips the re-grow.
+    // to. Failures before creation preparation completes need disk-replacement
+    // recovery advice. It carries `previous_disk`, which only this process
+    // knows: a re-run measures the replacement image and skips the re-grow.
     let partial = || {
         reprovision_partial_message(
             &reprovisioned_name,
@@ -3038,14 +3050,33 @@ fn reprovision_instance(
         persisted_guest_env: &saved_guest_env,
     };
 
-    crate::restore_intent::with_provisioning_permit(&inst, || {
-        be.start_existing(cfg, &inst).with_context(partial)?;
-        provision_first_boot(be, cfg, &inst, &inputs, &payload).with_context(partial)
-    })?;
-    crate::restore_intent::RestoreIntent::clear(&inst).with_context(partial)?;
+    let provision_result = crate::restore_intent::with_provisioning_permit(&inst, || {
+        be.start_existing(cfg, &inst)?;
+        provision_first_boot(be, cfg, &inst, &inputs, &payload)
+    });
+    if let Err(error) = provision_result {
+        return Err(reprovision_error_with_recovery(&inst, error, partial));
+    }
 
     tracing::info!("Instance '{}' reprovisioned", inst.name);
     Ok(())
+}
+
+fn reprovision_error_with_recovery(
+    inst: &config::Instance,
+    error: anyhow::Error,
+    partial: impl FnOnce() -> String,
+) -> anyhow::Error {
+    // Only confirmed marker absence means the creation recipe alone is pending.
+    match crate::restore_intent::RestoreIntent::load(inst) {
+        Ok(None) => error,
+        Ok(Some(_)) => error.context(partial()),
+        Err(marker_error) => error
+            .context(format!(
+                "Failed to inspect restore intent: {marker_error:#}"
+            ))
+            .context(partial()),
+    }
 }
 
 fn preflight_reprovision_image(
@@ -5203,6 +5234,62 @@ mod tests {
         assert!(
             nonaligned.contains("coop resize myvm --size 2"),
             "{nonaligned}"
+        );
+    }
+
+    #[test]
+    fn reprovision_error_keeps_recovery_advice_unless_marker_is_absent() {
+        let tmp = crate::test_support::private_tempdir().expect("tempdir");
+        let cfg = cfg_with_data_dir(tmp.path().to_path_buf());
+        let inst = cfg
+            .allocate_instance(None, &super::config::default_image_name(), None)
+            .expect("instance");
+
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(!message.contains("retry restore"), "{message}");
+
+        std::fs::write(inst.dir.join("restore-intent.json"), b"invalid json")
+            .expect("corrupt marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("Failed to parse"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
+
+        let template = serde_json::from_value(serde_json::json!({
+            "version": super::setup::TEMPLATE_VERSION,
+            "created": "2026-01-01T00:00:00Z",
+            "install_script_hash": crate::sha256_hash::Sha256Hash::of("fixture"),
+            "profiles": [],
+            "extra_packages": [],
+            "post_install_hash": null,
+        }))
+        .expect("template");
+        crate::restore_intent::RestoreIntent {
+            image: super::config::default_image_name(),
+            template,
+            phase: crate::restore_intent::RestorePhase::ProvisioningPending,
+        }
+        .save(&inst)
+        .expect("pending marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
+        assert!(
+            !message.contains("Failed to inspect restore intent"),
+            "{message}"
         );
     }
 
