@@ -8,7 +8,7 @@ on:
       shard:
         description: Integration shard to run
         type: choice
-        options: [all, selective]
+        options: [all, selective, lifecycle]
         default: all
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.shard == 'selective' && '["selective"]' || '["lifecycle","workspace","config","features","selective"]') }}
+        shard: ${{ fromJSON(inputs.shard == 'selective' && '["selective"]' || inputs.shard == 'lifecycle' && '["lifecycle"]' || '["lifecycle","workspace","config","features","selective"]') }}
         os: [ubuntu-24.04, ubuntu-26.04]
     defaults:
       run:
