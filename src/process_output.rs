@@ -169,8 +169,8 @@ pub(crate) fn run_bounded(
 }
 
 /// Drain both output streams while retaining only their last bounded bytes.
-/// The child still runs to completion, so verbose diagnostics do not erase
-/// the exit status or their own useful tail.
+/// Oversized output alone does not terminate the child, so verbose diagnostics
+/// do not erase the exit status or their own useful tail.
 pub(crate) fn run_bounded_tail(
     command: &mut Command,
     policy: CapturePolicy,
@@ -340,11 +340,16 @@ fn drain_available_tail(
     limit: usize,
 ) -> std::io::Result<Drain> {
     let mut chunk = [0u8; 8192];
+    let mut drained = 0usize;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(Drain::Eof),
             Ok(read) => {
+                drained += read;
                 if limit == 0 {
+                    if drained >= 65_536 {
+                        return Ok(Drain::Pending);
+                    }
                     continue;
                 }
                 let remaining = limit - captured.len();
@@ -353,6 +358,9 @@ fn drain_available_tail(
                 for &byte in &chunk[appended..read] {
                     captured[*next] = byte;
                     *next = (*next + 1) % limit;
+                }
+                if drained >= 65_536 {
+                    return Ok(Drain::Pending);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -750,6 +758,22 @@ mod tests {
         let output = run_bounded_tail(&mut command, policy(12)).unwrap();
         assert_eq!(output.status.code(), Some(7));
         assert_eq!(output.stderr, b"fatal-detail");
+    }
+
+    #[test]
+    fn continuous_output_does_not_starve_the_deadline() {
+        let started = Instant::now();
+        let mut command = shell("yes diagnostic >&2");
+        let output = run_bounded_tail(
+            &mut command,
+            CapturePolicy {
+                stdout_max: 64,
+                stderr_max: 64,
+                completion: CompletionPolicy::Deadline(Duration::from_millis(30)),
+            },
+        );
+        assert!(matches!(output, Err(CaptureError::Timeout(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

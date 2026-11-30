@@ -19,7 +19,7 @@ const MARKER: &str = "disk-growth-pending";
 #[cfg(not(target_os = "macos"))]
 const GROW_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Distinguishes an attempted guest grow from other first-boot failures so a
+/// Distinguishes a pending growth gate from other first-boot failures so a
 /// newly allocated instance is never discarded after uncertain completion.
 #[cfg(not(target_os = "macos"))]
 #[derive(Debug, thiserror::Error)]
