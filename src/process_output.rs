@@ -790,15 +790,17 @@ mod tests {
             }
         }
 
-        let mut stream = ContinuouslyReadable(0);
-        let mut tail = Vec::new();
-        let mut next = 0;
-        assert_eq!(
-            drain_available_tail(&mut stream, &mut tail, &mut next, 64).unwrap(),
-            Drain::Pending
-        );
-        assert_eq!(stream.0, 8);
-        assert_eq!(tail, vec![b'x'; 64]);
+        for limit in [0, 64] {
+            let mut stream = ContinuouslyReadable(0);
+            let mut tail = Vec::new();
+            let mut next = 0;
+            assert_eq!(
+                drain_available_tail(&mut stream, &mut tail, &mut next, limit).unwrap(),
+                Drain::Pending
+            );
+            assert_eq!(stream.0, 8);
+            assert_eq!(tail, vec![b'x'; limit]);
+        }
     }
 
     #[test]
