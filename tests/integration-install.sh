@@ -335,7 +335,22 @@ else
 fi
 unset COOP_TEST_BUNDLE_FAIL
 
-echo "==> Test 4: checksum rejection preserves both binaries"
+echo "==> Test 4: checksum selection and rejection"
+cp "$FIXTURE/SHA256SUMS" "$TEST_ROOT/valid-checksum"
+printf '%064d  %s.backup\n' 0 "$TARBALL" >"$FIXTURE/SHA256SUMS"
+if run_installer >"$TEST_ROOT/missing-checksum.log" 2>&1; then
+    fail "missing archive checksum aborts installation" "installer exited 0"
+elif grep -Fq "Tarball $TARBALL not found in SHA256SUMS" "$TEST_ROOT/missing-checksum.log"; then
+    pass "checksum lookup requires the exact archive filename"
+else
+    fail "missing archive checksum identifies the missing filename" "$(tail -10 "$TEST_ROOT/missing-checksum.log")"
+fi
+cat "$TEST_ROOT/valid-checksum" >>"$FIXTURE/SHA256SUMS"
+if run_installer >"$TEST_ROOT/exact-checksum.log" 2>&1; then
+    pass "an unrelated archive checksum does not prevent installation"
+else
+    fail "install with the exact archive checksum" "$(tail -10 "$TEST_ROOT/exact-checksum.log")"
+fi
 printf '%s\n' 'keep-existing-install' >"$INSTALL_DIR/coop"
 printf '%s\n' 'keep-existing-proxy' >"$INSTALL_DIR/coop-proxy"
 printf '%064d  %s\n' 0 "$TARBALL" >"$FIXTURE/SHA256SUMS"

@@ -124,6 +124,7 @@ verify_checksum() {
     if [ "$actual" != "$expected" ]; then
         die "Checksum mismatch for $(basename "$file"): expected $expected, got $actual"
     fi
+    info "SHA-256 matches the published checksum."
 }
 
 verify_attestation() {
@@ -135,9 +136,7 @@ verify_attestation() {
     )
     if ! has gh; then
         info "Note: \`gh\` not installed — skipped cryptographic attestation verification."
-        info "The download was verified against the published \`SHA256SUMS\` checksum, which"
-        info "is the same assurance level as most \`curl | bash\` installers. For end-to-end"
-        info "Sigstore verification, install \`gh\` (https://cli.github.com) and re-run, or"
+        info "For Sigstore verification, install \`gh\` (https://cli.github.com) and re-run, or"
         info "verify manually: \`gh attestation verify <tarball> --repo ${REPO} \\"
         info "  --cert-identity https://github.com/${REPO}/${SIGNER_WORKFLOW}@refs/tags/${VERSION} \\"
         info "  --source-ref refs/tags/${VERSION} --deny-self-hosted-runners \\"
@@ -235,8 +234,9 @@ download_asset "$TARBALL" "${TMPDIR}/${TARBALL}"
 download_asset "SHA256SUMS" "${TMPDIR}/SHA256SUMS"
 
 info "Verifying checksum..."
-EXPECTED="$(grep "${TARBALL}" "${TMPDIR}/SHA256SUMS" | cut -d' ' -f1)"
+EXPECTED="$(awk -v archive="$TARBALL" 'NF == 2 && ($2 == archive || $2 == "*" archive) { print $1 }' "${TMPDIR}/SHA256SUMS")"
 [ -n "$EXPECTED" ] || die "Tarball ${TARBALL} not found in SHA256SUMS"
+[[ "$EXPECTED" =~ ^[[:xdigit:]]{64}$ ]] || die "Invalid or duplicate checksum for ${TARBALL}"
 verify_checksum "${TMPDIR}/${TARBALL}" "$EXPECTED"
 
 verify_attestation "${TMPDIR}/${TARBALL}" "$EXPECTED"
