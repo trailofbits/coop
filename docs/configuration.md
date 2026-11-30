@@ -485,7 +485,7 @@ coop setup --guest-user vscode
 
 The name is validated against the POSIX-portable pattern `[a-z_][a-z0-9_-]{0,31}`; `root` is rejected because coop assumes an unprivileged uid-1000 account.
 
-Coop records the username in the image’s `template-config.json` and reads it when connecting to instances created from that image. To use another account while keeping existing VMs accessible, build a separately named image with `coop setup --image vscode-dev --guest-user vscode` and select it when creating a new instance.
+The guest user is baked into each image at setup time and recorded in its `template-config.json`. New instances copy that setting into their saved metadata, which coop reads when connecting to them. To use another account while keeping existing VMs accessible, build a separately named image with `coop setup --image vscode-dev --guest-user vscode` and select it when creating a new instance.
 
 ## Guest PATH
 
