@@ -2610,8 +2610,33 @@ impl CoopConfig {
         self.data_dir.join("instances")
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn firecracker_builder_name(&self) -> Result<Option<InstanceName>> {
+        let path = self.data_dir.join("firecracker-builder-name");
+        let Some(saved) = crate::fs_util::read_optional_private(&path)? else {
+            return Ok(None);
+        };
+        let name = saved.trim_end_matches('\n');
+        let suffix = name
+            .strip_prefix("setup-")
+            .context("Invalid builder identity prefix")?;
+        if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("Invalid persisted Firecracker builder identity");
+        }
+        Ok(Some(InstanceName::new(name)?))
+    }
+
     /// List all existing instances, sorted by index.
     pub fn list_instances(&self) -> Result<Vec<Instance>> {
+        let mut instances = self.list_instances_including_builder()?;
+        #[cfg(target_os = "linux")]
+        if let Some(builder) = self.firecracker_builder_name()? {
+            instances.retain(|instance| instance.name != builder);
+        }
+        Ok(instances)
+    }
+
+    fn list_instances_including_builder(&self) -> Result<Vec<Instance>> {
         let dir = self.instances_dir();
         if !dir.exists() {
             return Ok(Vec::new());
@@ -2644,6 +2669,10 @@ impl CoopConfig {
     /// Resolve an instance by name, or auto-select if only one exists.
     pub fn resolve_instance(&self, name: Option<&InstanceName>) -> Result<Instance> {
         if let Some(name) = name {
+            #[cfg(target_os = "linux")]
+            if self.firecracker_builder_name()?.as_ref() == Some(name) {
+                bail!("'{name}' is a private image builder, not a user instance");
+            }
             // Fast path: `allocate_instance` writes each instance to
             // `instances_dir/<name>/`, so the metadata is one file read
             // away. Skipping the full directory walk avoids parsing every
@@ -2739,7 +2768,7 @@ impl CoopConfig {
             }
         }
 
-        let instances = self.list_instances()?;
+        let instances = self.list_instances_including_builder()?;
         let used_indices: HashSet<InstanceIndex> = instances.iter().map(|i| i.index).collect();
 
         // Start from highest + 1 (skipping if at the ceiling or already used),
@@ -3270,7 +3299,7 @@ impl Instance {
         }
     }
 
-    fn load(dir: &Path) -> Result<Self> {
+    pub(crate) fn load(dir: &Path) -> Result<Self> {
         crate::private_storage::prepare_directory(dir)?;
         let directory = crate::fs_util::PrivateDir::open_existing(dir)?;
         let meta_path = dir.join("instance.json");

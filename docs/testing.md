@@ -12,15 +12,16 @@ change the production code. Investigate failures before changing expectations,
 including compiler errors from private interface changes. Update tests to
 express the preserved behavior and verify they still detect a relevant regression.
 
-The `Firecracker integration` workflow runs the full suite across eight
-disposable GitHub-hosted x64 runners: four on Ubuntu 24.04 and four on
+The `Firecracker integration` workflow runs the full suite across ten
+disposable GitHub-hosted x64 runners: five on Ubuntu 24.04 and five on
 Ubuntu 26.04. It runs daily at 03:17 UTC on the default branch and on manual
 dispatch. Each runner executes
 `./tests/run-integration.sh --full --shard NAME`: `lifecycle` keeps the primary
 VM sequence together, `workspace` covers independent workspace phases,
 `config` covers configuration, alternate guest-user, proxy, and setup recovery,
-and `features` covers commit/restore plus independent profile, guest-file, and
-configuration-source phases. The `config`
+`features` covers commit/restore plus independent profile, guest-file, and
+configuration-source phases, and `selective` covers an image with only Codex
+selected. The `config`
 shard also passes `--require-proxy`. Matrix failures do not cancel other shards.
 It does not run automatically for pull requests or pushes.
 It enables
@@ -40,6 +41,12 @@ The runner logs `TIMING build:*` durations, and the suite logs `TIMING test:*`
 durations, so shard logs show which work is on the critical path.
 The KVM matrix sets `COOP_TEST_SKIP_BRIDGE=1` because regular CI runs that
 host-only gate. Unsharded full runs still include it.
+The `selective` shard alone sets `COOP_TEST_BUILDER_VM=1` to exercise the
+experimental Linux builder. Its post-install witness runs inside Firecracker,
+and the resulting Codex-only image boots as a project VM. Other shards use the
+default chroot path. This builder check does not cover failed provisioning,
+timeout or interruption cleanup, alternate guest users, or arbitrary profiles
+inside the builder; those remain required before making it the default.
 
 ## Cross-platform compile and lint checks
 

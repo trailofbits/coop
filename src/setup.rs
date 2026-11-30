@@ -197,6 +197,9 @@ pub enum ImageCapability {
     /// The published image has an executable guest resize2fs at the fixed
     /// path used by Firecracker's online root growth gate.
     FirecrackerOnlineExt4Growth,
+    /// Per-instance IP and hostname are applied inside the guest before
+    /// systemd-networkd starts; the host need not mount the copied disk.
+    FirecrackerGuestNetwork,
 }
 
 impl TemplateConfig {
@@ -487,7 +490,12 @@ pub fn create_instance(
         }
     }
 
-    patch_guest_network(inst)?;
+    if !TemplateConfig::load_for(cfg, &inst.image)?
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+    {
+        patch_guest_network(inst)?;
+    }
 
     Ok(())
 }
@@ -705,7 +713,12 @@ pub fn restore_instance_rootfs(cfg: &CoopConfig, inst: &Instance, image: &ImageN
 
     tracing::info!("Restoring instance '{}' from image '{image}'", inst.name);
     reflink_copy(&template, &rootfs)?;
-    patch_guest_network(inst)?;
+    if !TemplateConfig::load_for(cfg, image)?
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+    {
+        patch_guest_network(inst)?;
+    }
     Ok(())
 }
 
@@ -1435,10 +1448,18 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
-        capabilities: BTreeSet::from([
-            ImageCapability::FirecrackerVsockSsh,
-            ImageCapability::FirecrackerOnlineExt4Growth,
-        ]),
+        capabilities: if std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1") {
+            BTreeSet::from([
+                ImageCapability::FirecrackerVsockSsh,
+                ImageCapability::FirecrackerOnlineExt4Growth,
+                ImageCapability::FirecrackerGuestNetwork,
+            ])
+        } else {
+            BTreeSet::from([
+                ImageCapability::FirecrackerVsockSsh,
+                ImageCapability::FirecrackerOnlineExt4Growth,
+            ])
+        },
     };
 
     let result = build_template(cfg, opts, image, &recipe, &template_config, &staging);
@@ -2802,6 +2823,28 @@ fn create_ext4_image(cfg: &CoopConfig, output_path: &Path) -> Result<()> {
 /// Experimental builder path for issue #474. The old image is still staged;
 /// only this disposable instance's disk is ever booted or modified by guests.
 #[cfg(target_os = "linux")]
+fn ensure_firecracker_builder_name(cfg: &CoopConfig) -> Result<InstanceName> {
+    if let Some(name) = cfg.firecracker_builder_name()? {
+        return Ok(name);
+    }
+    crate::fs_util::private_dir(&cfg.data_dir)?;
+    for _ in 0..32 {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).context("Cannot generate builder identity")?;
+        let name = InstanceName::new(&format!("setup-{}", hex::encode(bytes)))?;
+        if fs::symlink_metadata(cfg.instances_dir().join(name.as_str())).is_ok() {
+            continue;
+        }
+        let record = cfg.data_dir.join("firecracker-builder-name");
+        crate::fs_util::atomic_write_with_mode(&record, &format!("{name}\n"), 0o600)?;
+        fs::File::open(&record)?.sync_all()?;
+        fs::File::open(&cfg.data_dir)?.sync_all()?;
+        return Ok(name);
+    }
+    bail!("Could not reserve an unused Firecracker builder identity")
+}
+
+#[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_lines,
     reason = "ordered builder lifecycle and cleanup"
@@ -2822,9 +2865,22 @@ fn install_guest_packages_in_builder(
     use std::num::{NonZeroU16, NonZeroU32};
     use std::time::Instant;
 
-    let builder_name = InstanceName::new("coop-setup-builder")?;
+    // One builder identity per installation lets a retry find an interrupted
+    // VMM, disk, and TAP before allocating another network identity.
+    let _builder_lock = crate::fs_util::lock_sibling(&cfg.data_dir.join("firecracker-builder"))?;
+    let builder_name = ensure_firecracker_builder_name(cfg)?;
+    let previous_dir = cfg.instances_dir().join(builder_name.as_str());
+    if fs::symlink_metadata(&previous_dir).is_ok() {
+        let previous = Instance::load(&previous_dir)
+            .context("Cannot recover interrupted Firecracker builder metadata")?;
+        if previous.name != builder_name || previous.dir != previous_dir {
+            bail!("Saved Firecracker builder identity does not match its instance directory");
+        }
+        cleanup_builder_vm(cfg, &previous)
+            .context("Cannot recover interrupted Firecracker builder")?;
+    }
     let (mut builder, _provisioning) =
-        cfg.allocate_for_provisioning(AllocationName::Generated(&builder_name), image)?;
+        cfg.allocate_for_provisioning(AllocationName::Explicit(&builder_name), image)?;
     builder.firecracker_control = FirecrackerControlMode::LegacyTcp;
     let deadline = builder_timeout.unwrap_or(SETUP_TOOL_DEADLINE);
     let started = Instant::now();
@@ -2891,17 +2947,21 @@ fn install_guest_packages_in_builder(
         if !status.success() {
             bail!("Sending recipe to builder exited with {status}");
         }
-        let status = builder_ssh_status(
-            &target,
-            RemoteCommand::new()
-                .literal("COOP_GUEST_IP=")
-                .arg(builder.guest_ip().to_string())
-                .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null"),
-            builder_remaining(started, deadline)?,
-        )
-        .context("Builder provisioning command failed")?;
+        // Keep the original SSH session open through the listener repair. A
+        // post-install script may disable the socket or ssh.service, making a
+        // fresh connection impossible until both have been restarted.
+        let provision = RemoteCommand::new()
+            .literal("COOP_GUEST_IP=")
+            .arg(builder.guest_ip().to_string())
+            .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null && rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
+            .arg(FIRECRACKER_VSOCK_SOCKET_UNIT)
+            .literal(" > /etc/systemd/system/coop-vsock-ssh.socket && printf %s ")
+            .arg(FIRECRACKER_VSOCK_SERVICE_UNIT)
+            .literal(" > /etc/systemd/system/coop-vsock-ssh.service && chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && systemctl daemon-reload && systemctl enable --now ssh.service coop-vsock-ssh.socket");
+        let status = builder_ssh_status(&target, provision, builder_remaining(started, deadline)?)
+            .context("Builder provisioning or listener repair command failed")?;
         if !status.success() {
-            bail!("Builder provisioning exited with {status}");
+            bail!("Builder provisioning or listener repair exited with {status}");
         }
 
         crate::guest::verify_required_binaries_for_agents(
@@ -2922,23 +2982,6 @@ fn install_guest_packages_in_builder(
             },
             String::new,
         )?;
-        // A post-install script may have changed the listener. Repair it while
-        // the builder is still reachable; the published image needs these
-        // canonical units for future coop up sessions.
-        let restore_vsock = RemoteCommand::new()
-            .literal("rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
-            .arg(FIRECRACKER_VSOCK_SOCKET_UNIT)
-            .literal(" > /etc/systemd/system/coop-vsock-ssh.socket && printf %s ")
-            .arg(FIRECRACKER_VSOCK_SERVICE_UNIT)
-            .literal(" > /etc/systemd/system/coop-vsock-ssh.service && chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && systemctl daemon-reload && systemctl enable --now coop-vsock-ssh.socket && systemctl is-active --quiet ssh.service");
-        let status = builder_ssh_status(
-            &target,
-            restore_vsock,
-            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
-        )?;
-        if !status.success() {
-            bail!("Builder vsock listener repair exited with {status}");
-        }
         let status = builder_ssh_status(
             &target,
             RemoteCommand::new().literal(
@@ -3157,6 +3200,7 @@ fn prepare_builder_image(builder: &Instance) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn cleanup_builder_vm(cfg: &CoopConfig, builder: &Instance) -> Result<()> {
+    let _cleanup = crate::signal::CleanupGuard::enter();
     match crate::firecracker_service::probe(builder)? {
         crate::firecracker_service::ServiceProbe::Active(service) => {
             crate::firecracker_service::stop(&service)?;
@@ -4021,6 +4065,31 @@ mod tests {
             std::fs::metadata(&template).unwrap().len(),
             crate::config::GIB_BYTES
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firecracker_builder_identity_is_stable_hidden_and_reserves_its_index() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let name = ensure_firecracker_builder_name(&cfg).unwrap();
+        assert_eq!(ensure_firecracker_builder_name(&cfg).unwrap(), name);
+        let image = ImageName::new("default").unwrap();
+        let (builder, lock) = cfg
+            .allocate_for_provisioning(crate::config::AllocationName::Explicit(&name), &image)
+            .unwrap();
+        assert!(cfg.list_instances().unwrap().is_empty());
+        assert!(cfg.resolve_instance(Some(&name)).is_err());
+        let ordinary = InstanceName::new("ordinary").unwrap();
+        let (instance, _lock) = cfg
+            .allocate_for_provisioning(crate::config::AllocationName::Explicit(&ordinary), &image)
+            .unwrap();
+        assert_ne!(builder.index, instance.index);
+        assert_eq!(cfg.list_instances().unwrap().len(), 1);
+        drop(lock);
     }
 
     #[cfg(target_os = "linux")]

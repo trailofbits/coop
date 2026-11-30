@@ -820,6 +820,7 @@ test -b /dev/vda
 test / -ef /proc/1/root
 grep -qw reboot=k /proc/cmdline
 printf 'firecracker-builder\n' > /etc/coop-builder-witness
+systemctl disable --now ssh.service coop-vsock-ssh.socket
 EOF
         setup_args=(--post-install "$tmpdir/builder-witness.sh")
     fi
@@ -872,6 +873,18 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
             pass "image provisioning ran inside the Firecracker guest"
         else
             fail "image provisioning ran inside the Firecracker guest" "$(guest_stderr)"
+        fi
+        local guest_name addresses expected_ip
+        guest_name=$(guest_exec hostname) || guest_name=""
+        expected_ip=$(guest_ip_of "$vm") || expected_ip=""
+        addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || addresses=""
+        if [[ "$guest_name" == "coop-$vm" && -n "$expected_ip" \
+            && "$addresses" == "$expected_ip/24" ]] \
+            && guest_exec test -f /etc/systemd/system/systemd-networkd.service.d/coop-instance.conf; then
+            pass "builder image applies instance IP and hostname inside the guest"
+        else
+            fail "builder image applies instance IP and hostname inside the guest" \
+                "hostname=$guest_name, addresses=$addresses"
         fi
     fi
     if guest_exec test -x /usr/local/bin/codex \

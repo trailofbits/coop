@@ -224,11 +224,17 @@ impl<'a> FirecrackerVm<'a, Configured> {
 
     fn effective_config(&self) -> FirecrackerConfig {
         let mut config = build_config(self.cfg, self.inst);
+        if !config.boot_source.boot_args.is_empty() {
+            config.boot_source.boot_args.push(' ');
+        }
+        let _ = write!(
+            config.boot_source.boot_args,
+            "coop.ip={} coop.hostname=coop-{}",
+            self.inst.guest_ip(),
+            self.inst.name
+        );
         if self.builder_reboot {
-            if !config.boot_source.boot_args.is_empty() {
-                config.boot_source.boot_args.push(' ');
-            }
-            config.boot_source.boot_args.push_str("reboot=k");
+            config.boot_source.boot_args.push_str(" reboot=k");
         }
         config
     }
@@ -825,10 +831,13 @@ mod tests {
         let normal = FirecrackerVm::new(&cfg, &inst).jailed_config(&inst.vm_config_path());
         let builder = FirecrackerVm::new_builder(&cfg, &inst).jailed_config(&inst.vm_config_path());
 
-        assert_eq!(normal.boot_source.boot_args, cfg.vm.boot_args);
+        assert_eq!(
+            normal.boot_source.boot_args,
+            "console=ttyS0 reboot=cold coop.ip=172.16.0.2 coop.hostname=coop-test"
+        );
         assert_eq!(
             builder.boot_source.boot_args,
-            "console=ttyS0 reboot=cold reboot=k"
+            "console=ttyS0 reboot=cold coop.ip=172.16.0.2 coop.hostname=coop-test reboot=k"
         );
         assert_eq!(cfg.vm.boot_args, "console=ttyS0 reboot=cold");
 
@@ -836,7 +845,7 @@ mod tests {
         let builder = FirecrackerVm::new_builder(&cfg, &inst).jailed_config(&inst.vm_config_path());
         assert_eq!(
             builder.boot_source.boot_args,
-            "console=ttyS0 reboot=k reboot=cold reboot=k"
+            "console=ttyS0 reboot=k reboot=cold coop.ip=172.16.0.2 coop.hostname=coop-test reboot=k"
         );
     }
 

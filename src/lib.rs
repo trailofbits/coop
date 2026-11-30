@@ -266,7 +266,7 @@ enum Commands {
         /// Extra apt packages to install (comma-separated; Linux/Firecracker only)
         #[arg(long, value_delimiter = ',')]
         extra_packages: Vec<String>,
-        /// Path to a post-install script to run in the chroot (Linux/Firecracker only)
+        /// Path to a post-install script to run during Linux image setup
         #[arg(long)]
         post_install: Option<String>,
         /// Template rootfs size in GiB: bare, G/g, or GiB (default: 8)

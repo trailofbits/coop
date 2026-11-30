@@ -174,7 +174,7 @@ coop setup [FLAGS]
 | `--agent <agent>` | Install `claude`, `codex`, or `grok` in the image (repeatable). New images default to all three; an existing image keeps its recorded set when omitted. Changing the set requires `--rebuild`. |
 | `--profile <list>` | Comma-separated install profiles: `python`, `node`, `c`, `fuzz`, `rust`, `go` |
 | `--extra-packages <list>` | Comma-separated extra apt packages to install (Linux/Firecracker only; Lima refuses this option) |
-| `--post-install <path>` | Path to a post-install script to run in the chroot (Linux/Firecracker only; Lima refuses this option) |
+| `--post-install <path>` | Path to a post-install script to run during Linux image provisioning (host chroot by default; experimental Firecracker builder with `COOP_TEST_BUILDER_VM=1`; Lima refuses this option) |
 | `--template-size <GiB>` | Template rootfs size in GiB (default: 8) |
 | `--image <name>` | Named image to build (default: `default`) |
 | `--guest-user <name>` | Guest username to bake into the image (default: `ubuntu`). |
