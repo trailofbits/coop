@@ -975,7 +975,11 @@ workspace setup leaves the instance in place with a partly provisioned guest.
 Re-running the command replaces the disk again and restarts provisioning; save
 any guest-only work before retrying. Once the workspace is ready, a failed
 creation hook leaves `shell` and `exec` available for repair. Retry the saved
-hook with `up` on the running VM or `start` after stopping it.
+hook with `coop up` on the running VM only when it uniquely matches the saved
+project and transport: use the recorded directory with `--mount` if it was
+mounted, or the recorded URL with `--git-repo` if it was cloned. If multiple VMs
+share that project, `up` rejects the match even with `--name`; use
+`coop stop <name>` followed by `coop start <name>` to retry the named VM.
 
 Compared with the neighbouring commands:
 

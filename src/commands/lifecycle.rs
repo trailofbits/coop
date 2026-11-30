@@ -2995,11 +2995,9 @@ fn reprovision_instance(
     )?;
 
     // Past this point the old disk is gone and there is nothing to roll back
-    // to, so every remaining step carries the same recovery advice: the
-    // instance survives, its guest is only partly provisioned, and re-running
-    // finishes the job. It also carries `previous_disk`, which only this
-    // process knows: nothing persists an instance's disk size, so a re-run
-    // measures the replacement image and skips the re-grow.
+    // to. Failures before creation preparation completes need disk-replacement
+    // recovery advice. It carries `previous_disk`, which only this process
+    // knows: a re-run measures the replacement image and skips the re-grow.
     let partial = || {
         reprovision_partial_message(
             &reprovisioned_name,
@@ -3057,17 +3055,28 @@ fn reprovision_instance(
         provision_first_boot(be, cfg, &inst, &inputs, &payload)
     });
     if let Err(error) = provision_result {
-        // Once the guest reaches its creation hook, the image contract is
-        // complete; only the creation recipe remains pending. Its own error
-        // already gives the correct repair and retry instructions.
-        if crate::restore_intent::RestoreIntent::load(&inst)?.is_none() {
-            return Err(error);
-        }
-        return Err(error).with_context(partial);
+        return Err(reprovision_error_with_recovery(&inst, error, partial));
     }
 
     tracing::info!("Instance '{}' reprovisioned", inst.name);
     Ok(())
+}
+
+fn reprovision_error_with_recovery(
+    inst: &config::Instance,
+    error: anyhow::Error,
+    partial: impl FnOnce() -> String,
+) -> anyhow::Error {
+    // Only confirmed marker absence means the creation recipe alone is pending.
+    match crate::restore_intent::RestoreIntent::load(inst) {
+        Ok(None) => error,
+        Ok(Some(_)) => error.context(partial()),
+        Err(marker_error) => error
+            .context(format!(
+                "Failed to inspect restore intent: {marker_error:#}"
+            ))
+            .context(partial()),
+    }
 }
 
 fn preflight_reprovision_image(
@@ -5226,6 +5235,34 @@ mod tests {
             nonaligned.contains("coop resize myvm --size 2"),
             "{nonaligned}"
         );
+    }
+
+    #[test]
+    fn reprovision_error_preserves_original_failure_when_marker_is_unreadable() {
+        let tmp = crate::test_support::private_tempdir().expect("tempdir");
+        let cfg = cfg_with_data_dir(tmp.path().to_path_buf());
+        let inst = cfg
+            .allocate_instance(None, &super::config::default_image_name(), None)
+            .expect("instance");
+
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(!message.contains("retry restore"), "{message}");
+
+        std::fs::write(inst.dir.join("restore-intent.json"), b"invalid json")
+            .expect("corrupt marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("Failed to parse"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
     }
 
     #[test]

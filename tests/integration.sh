@@ -9098,6 +9098,7 @@ test_creation_hooks_restore() {
     local inst_name=$1 source=$2 cfg=$3
     if coop_fails --config "$cfg" restore "$inst_name" --reprovision --no-agents -y &&
         [[ "$HARNESS_ERR" == *"global post_create failed"* ]] &&
+        [[ "$HARNESS_ERR" != *"--reprovision"* ]] &&
         guest_exec test -f /workspace/creation-input; then
         pass "reprovision resets creation progress and copies workspace before retrying saved hooks"
     else
