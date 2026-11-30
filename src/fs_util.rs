@@ -982,7 +982,7 @@ pub(crate) fn lock_existing_dir_bounded(path: &Path, timeout: Duration) -> Resul
             return Err(error).with_context(|| format!("Failed to lock {}", path.display()));
         }
         if start.elapsed() >= timeout {
-            bail!("Timed out waiting for installation lock {}", path.display());
+            bail!("Timed out waiting for directory lock {}", path.display());
         }
         std::thread::sleep(Duration::from_millis(50));
     }

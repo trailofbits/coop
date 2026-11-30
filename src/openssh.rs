@@ -152,7 +152,7 @@ pub(crate) fn literal_path(path: &Path, description: &str) -> Result<String> {
 
 pub(crate) fn config_path(path: &Path, description: &str) -> Result<String> {
     let path = literal_path(path, description)?;
-    if path.bytes().any(|byte| byte.is_ascii_whitespace()) || path.contains(['\\', '"']) {
+    if path.bytes().any(|byte| byte.is_ascii_whitespace()) || path.contains(['\\', '"', '\'']) {
         Ok(format!(
             "\"{}\"",
             path.replace('\\', "\\\\").replace('"', "\\\"")
@@ -895,6 +895,10 @@ mod tests {
         assert_eq!(
             config_path(Path::new("/tmp/key with space"), "identity path").unwrap(),
             "\"/tmp/key with space\""
+        );
+        assert_eq!(
+            config_path(Path::new("/tmp/user's/key"), "identity path").unwrap(),
+            "\"/tmp/user's/key\""
         );
         assert!(config_path(Path::new("/tmp/${HOME}/key"), "identity path").is_err());
 
