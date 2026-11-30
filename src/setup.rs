@@ -2929,19 +2929,6 @@ fn install_guest_packages_in_builder(
         let vm = crate::vm::FirecrackerVm::new_builder(cfg, &builder);
         vm.configure()?;
         let _running = vm.start()?;
-        if std::env::var("COOP_TEST_BUILDER_HOLD_AFTER_START").as_deref() == Ok("1") {
-            // The integration suite uses this checkpoint to exercise timeout,
-            // SIGTERM, and SIGKILL with a live VMM rather than a failed setup
-            // prerequisite. It is reachable only through the builder test gate.
-            eprintln!("  Builder test hold after Firecracker start");
-            loop {
-                crate::signal::check_shutdown()?;
-                if started.elapsed() >= deadline {
-                    bail!("Builder deadline expired during test hold");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
         // The bootstrap carries only a readiness probe and listener setup;
         // the potentially private recipe is sent after switching to vsock.
         let bootstrap_target = crate::backend::SshTarget::tcp(
@@ -3020,7 +3007,7 @@ fn install_guest_packages_in_builder(
             bail!("Sending builder runner exited with {status}");
         }
         let launch = RemoteCommand::new()
-            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=StandardOutput=journal --property=StandardError=journal -- /bin/bash /root/.coop-builder-run.sh ")
+            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=RemainAfterExit=yes --property=StandardOutput=journal --property=StandardError=journal -- /bin/bash /root/.coop-builder-run.sh ")
             .arg(builder.guest_ip().to_string());
         eprintln!("  Provisioning packages inside builder VM...");
         let status = builder_ssh_status(
@@ -3032,18 +3019,31 @@ fn install_guest_packages_in_builder(
             bail!("Starting builder provisioning unit exited with {status}");
         }
         if hold_in_unit {
-            let status = builder_ssh_probe(
-                &target,
-                RemoteCommand::new()
-                    .literal("test -f /run/coop-builder-unit-hold-started && systemctl is-active --quiet coop-builder-provision.service"),
-                builder_remaining(started, deadline)?.min(Duration::from_secs(5)),
-            )?;
-            if !status.success() {
-                bail!("Builder test provisioning unit did not become active");
+            let hold_started = Instant::now();
+            loop {
+                crate::signal::check_shutdown()?;
+                let hold_remaining = Duration::from_secs(10).saturating_sub(hold_started.elapsed());
+                if hold_remaining.is_zero() {
+                    bail!("Builder test provisioning unit did not reach its hold marker");
+                }
+                let status = builder_ssh_probe(
+                    &target,
+                    RemoteCommand::new().literal("test -f /run/coop-builder-unit-hold-started && systemctl is-active --quiet coop-builder-provision.service"),
+                    builder_remaining(started, deadline)?.min(hold_remaining).min(Duration::from_secs(2)),
+                );
+                if status.is_ok_and(|status| status.success()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
             eprintln!("  Builder test hold inside provisioning unit");
         }
-        wait_builder_provision(&target, &builder, builder_remaining(started, deadline)?)?;
+        let provision_timeout = if hold_in_unit {
+            builder_remaining(started, deadline)?.min(Duration::from_secs(10))
+        } else {
+            builder_remaining(started, deadline)?
+        };
+        wait_builder_provision(&target, &builder, provision_timeout)?;
 
         crate::guest::verify_required_binaries_for_agents(
             guest_user,
@@ -3066,7 +3066,8 @@ fn install_guest_packages_in_builder(
         let status = builder_ssh_status(
             &target,
             RemoteCommand::new().literal(
-                "systemctl disable coop-builder-bootstrap.service && \
+                "systemctl stop coop-builder-provision.service && \
+             systemctl disable coop-builder-bootstrap.service && \
              rm -f /etc/systemd/system/coop-builder-bootstrap.service \
              /root/coop-builder-bootstrap.sh \
              /root/.coop-builder-recipe.sh \
@@ -3178,9 +3179,11 @@ fn wait_builder_provision(
         if remaining.is_zero() {
             bail!("Builder provisioning did not complete within {timeout:?}");
         }
+        // RemainAfterExit keeps a successful transient unit loaded, so the
+        // ready file alone cannot make a still-running recipe publishable.
         let probe = builder_ssh_probe(
             target,
-            RemoteCommand::new().literal("test -f /run/coop-builder-provision-ready && test \"$(systemctl show -P ActiveState coop-builder-provision.service)\" = inactive && test \"$(systemctl show -P Result coop-builder-provision.service)\" = success"),
+            RemoteCommand::new().literal("test -f /run/coop-builder-provision-ready && test \"$(systemctl show -P ActiveState coop-builder-provision.service)\" = active && test \"$(systemctl show -P SubState coop-builder-provision.service)\" = exited && test \"$(systemctl show -P Result coop-builder-provision.service)\" = success"),
             remaining.min(Duration::from_secs(5)),
         );
         if probe.is_ok_and(|status| status.success()) {

@@ -1020,10 +1020,9 @@ wait_for_builder_pid() {
 
 wait_for_builder_hold() {
     local name="$1" setup_pid="$2" output="$3"
-    local marker="${4:-Builder test hold after Firecracker start}"
     for _ in {1..240}; do
         if [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] \
-            && grep -q "$marker" "$output" \
+            && grep -q 'Builder test hold inside provisioning unit' "$output" \
             && kill -0 "$setup_pid" 2>/dev/null; then
             return 0
         fi
@@ -1101,12 +1100,11 @@ test_builder_failure_recovery() {
 
     local timeout_output="$tmpdir/builder-timeout.log" setup_pid timeout_status=0
     COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
-        --image "$image" --agent codex --rebuild --builder-timeout 120s \
+        --image "$image" --agent codex --rebuild --builder-timeout 300s \
         >"$timeout_output" 2>&1 &
     setup_pid=$!
     local saw_timeout_hold=0
-    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" \
-        'Builder test hold inside provisioning unit' && saw_timeout_hold=1
+    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" && saw_timeout_hold=1
     for _ in {1..150}; do
         kill -0 "$setup_pid" 2>/dev/null || break
         sleep 1
@@ -1124,7 +1122,7 @@ test_builder_failure_recovery() {
         fail "live builder timeout tears down VM and TAP" "missing live hold, deadline error, or cleanup"
     fi
 
-    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
         --rebuild >"$tmpdir/builder-interrupt.log" 2>&1 &
     setup_pid=$!
     if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-interrupt.log" \
@@ -1152,7 +1150,7 @@ test_builder_failure_recovery() {
         fail "handled interruption reaches a running builder" "builder PID did not appear"
     fi
 
-    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
         --rebuild >"$tmpdir/builder-hard-kill.log" 2>&1 &
     setup_pid=$!
     if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-hard-kill.log" \
