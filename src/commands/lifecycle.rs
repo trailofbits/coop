@@ -5238,7 +5238,7 @@ mod tests {
     }
 
     #[test]
-    fn reprovision_error_preserves_original_failure_when_marker_is_unreadable() {
+    fn reprovision_error_keeps_recovery_advice_unless_marker_is_absent() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let cfg = cfg_with_data_dir(tmp.path().to_path_buf());
         let inst = cfg
@@ -5263,6 +5263,34 @@ mod tests {
         assert!(message.contains("boot failed"), "{message}");
         assert!(message.contains("Failed to parse"), "{message}");
         assert!(message.contains("retry restore --reprovision"), "{message}");
+
+        let template = serde_json::from_value(serde_json::json!({
+            "version": super::setup::TEMPLATE_VERSION,
+            "created": "2026-01-01T00:00:00Z",
+            "install_script_hash": crate::sha256_hash::Sha256Hash::of("fixture"),
+            "profiles": [],
+            "extra_packages": [],
+            "post_install_hash": null,
+        }))
+        .expect("template");
+        crate::restore_intent::RestoreIntent {
+            image: super::config::default_image_name(),
+            template,
+            phase: crate::restore_intent::RestorePhase::ProvisioningPending,
+        }
+        .save(&inst)
+        .expect("pending marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
+        assert!(
+            !message.contains("Failed to inspect restore intent"),
+            "{message}"
+        );
     }
 
     #[test]
