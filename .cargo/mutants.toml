@@ -15,7 +15,7 @@
 # coverage regression: parse_curl_status_body, parse_user_login (split from
 # probe_user_login), render_status (split from run_status), pick_backend,
 # doc_contains_literal_token, the SSH-config marker-block helpers
-# (remove_marker_blocks / remove_named_marker_block / remove_*_ssh_config_at,
+# (remove_ssh_blocks / edit_ssh_config / remove_*_ssh_config_at,
 # split from remove_all_ssh_config / remove_ssh_config), CmdToken::from_words's
 # cross-platform op/file arms, atomic_write_with_mode, and the editor strategy helpers
 # (vscode_strategies / zed_strategies / editor_strategies / install_hints /
@@ -258,7 +258,6 @@ exclude_re = [
   "\\bcopy_workspace\\b",
   "\\brsync_pull\\b",
   "\\bcheck_guest_dirty\\b",
-  "\\batomic_write\\b",
   "\\bwrite_ssh_config\\b",
   "\\brefresh_ssh_config_if_present\\b",
   "\\bupdate_ssh_config\\b",
@@ -271,7 +270,7 @@ exclude_re = [
   "WorkspaceState::try_load",
   # $HOME-resolving wrappers split out in #324; the read/clean/gated-write
   # logic lives in remove_all_ssh_config_at / remove_ssh_config_at (kept by
-  # the `_at` suffix defeating the `\b` boundary) and remove_named_marker_block.
+  # the `_at` suffix defeating the `\b` boundary) and remove_ssh_blocks.
   "\\bremove_all_ssh_config\\b",
   "\\bremove_ssh_config\\b",
 
