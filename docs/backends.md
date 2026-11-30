@@ -22,14 +22,15 @@ Coop resolves `limactl` through the shared host-tool validator and uses a fixed 
 
 `coop setup` builds a golden disk image that all instances clone from:
 
-1. Generates an ed25519 SSH key pair, stored in the coop data directory.
-2. Creates a temporary builder VM from an Ubuntu 24.04 cloud image. The Lima YAML template includes a cloud-init provision script.
-3. The provision script installs Docker, GitHub CLI, the coding agents selected for the image, and any profile packages, creates the guest user with SSH access, and enables services.
-4. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
-5. Stops the builder VM and extracts its disk as the golden image.
-6. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
+1. Generates a builder ID once per coop data directory, confirms the Lima name is unused, and saves it in `data_dir/lima-builder-id` before creating the VM. A saved ID in an older config is adopted instead.
+2. Generates an ed25519 SSH key pair, stored in the coop data directory.
+3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 24.04 cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script.
+4. The provision script installs Docker, GitHub CLI, the coding agents selected for the image, and any profile packages, creates the guest user with SSH access, and enables services.
+5. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
+6. Stops the builder VM and extracts its disk as the golden image.
+7. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
 
-The builder VM is deleted after extraction, whether the build succeeds or fails.
+Only one Lima image build runs at a time for a given Lima home. On first registration, coop checks both Lima's inventory and control directory for the generated name; it does not delete a VM under a newly registered name. Coop attempts to delete its builder after extraction or failure. A retry first deletes any VM with the saved builder name, then creates a new one; coop treats that recorded name as its own. If the recorded ID is lost (for example, after removing or changing `data_dir`), an interrupted builder under the old name needs manual cleanup. Older coop versions used `coop-builder`, which may also be a project VM, so this version leaves it alone. Inspect Lima's inventory and remove it manually only if it is a leftover builder.
 
 ### How instances work
 

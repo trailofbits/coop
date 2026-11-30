@@ -863,6 +863,67 @@ impl NetworkHostToolsConfig {
     }
 }
 
+/// Stable random identity for the Lima image builder in one coop data directory.
+/// New IDs use 32 lowercase hex digits. Saved 25-character IDs remain valid
+/// so setup can still find and clean up their builder VMs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LimaBuilderId(String);
+
+impl LimaBuilderId {
+    pub fn new(value: &str) -> Result<Self> {
+        let hex = value.len() == 32
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+        let legacy = value.len() == 25
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase());
+        if !hex && !legacy {
+            bail!("Lima builder ID must be 32 lowercase hex digits or a 25-character legacy ID");
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    pub fn generate() -> Result<Self> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).context("Cannot generate Lima builder identity")?;
+        Ok(Self(format!("{:032x}", u128::from_be_bytes(bytes))))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for LimaBuilderId {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(&value)
+    }
+}
+
+impl From<LimaBuilderId> for String {
+    fn from(value: LimaBuilderId) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct LimaConfig {
+    /// Read only for migration from configs written by older drafts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builder_id: Option<LimaBuilderId>,
+}
+
+impl LimaConfig {
+    fn is_empty(&self) -> bool {
+        self.builder_id.is_none()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CoopConfig {
     /// Effective CLI config path, retained for Lima mount preflight. This is
@@ -881,6 +942,10 @@ pub struct CoopConfig {
     pub vm: VmConfig,
     #[serde(default)]
     pub network: NetworkConfig,
+
+    /// Legacy builder identity, migrated to private data directory state by setup.
+    #[serde(default, skip_serializing_if = "LimaConfig::is_empty")]
+    pub lima: LimaConfig,
 
     /// Coop-managed OpenSSH client configuration.
     #[serde(default, skip_serializing_if = "SshConfig::is_empty")]
@@ -2821,6 +2886,7 @@ impl Default for CoopConfig {
             data_dir: default_data_dir(),
             vm: VmConfig::default(),
             network: NetworkConfig::default(),
+            lima: LimaConfig::default(),
             ssh: SshConfig::default(),
             ssh_port: default_ssh_port(),
             firecracker_bin: default_firecracker_bin(),
@@ -3788,6 +3854,20 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn lima_builder_id_hex_generation_and_legacy_read() {
+        let id = LimaBuilderId::generate().unwrap();
+        assert_eq!(id.as_str().len(), 32);
+        assert_eq!(LimaBuilderId::new(id.as_str()).unwrap(), id);
+        assert_eq!(LimaBuilderId::new(&String::from(id.clone())).unwrap(), id);
+        assert_eq!(
+            LimaBuilderId::new("f5lxx1zz5pnorynqglhzmsp33")
+                .unwrap()
+                .as_str(),
+            "f5lxx1zz5pnorynqglhzmsp33"
+        );
+    }
 
     fn test_config(tmp: &TempDir) -> CoopConfig {
         CoopConfig {
