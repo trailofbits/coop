@@ -4875,6 +4875,21 @@ test_resize_retry_firecracker() {
     fi
     if ! coop stop "$INSTANCE"; then
         fail "stop after no-op guest grow" "stderr=$HARNESS_ERR"
+        return
+    fi
+    local baseline_started_ms baseline_finished_ms baseline_ms
+    baseline_started_ms=$(date +%s%3N)
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "measure normal Firecracker boot after growth" "$HARNESS_ERR"
+        return
+    fi
+    baseline_finished_ms=$(date +%s%3N)
+    baseline_ms=$((baseline_finished_ms - baseline_started_ms))
+    echo "Firecracker normal boot: $baseline_ms ms"
+    echo "Firecracker real-grow added boot time: $((grow_finished_ms - grow_started_ms - baseline_ms)) ms"
+    echo "Firecracker no-op grow added boot time: $((noop_finished_ms - noop_started_ms - baseline_ms)) ms"
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after normal boot timing" "stderr=$HARNESS_ERR"
     fi
 }
 
