@@ -3025,8 +3025,20 @@ fn wait_builder_bootstrap(
             RemoteCommand::new().literal("test -f /run/coop-builder-ready"),
             remaining.min(Duration::from_secs(5)),
         );
-        if probe.is_ok_and(|status| status.success()) {
-            return Ok(());
+        if let Ok(status) = probe {
+            if status.success() {
+                return Ok(());
+            }
+            if builder_ssh_status(
+                target,
+                RemoteCommand::new()
+                    .literal("systemctl is-failed --quiet coop-builder-bootstrap.service"),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .is_ok_and(|status| status.success())
+            {
+                bail!("Builder bootstrap service failed before its ready marker was written");
+            }
         }
         match crate::firecracker_service::probe(builder)? {
             crate::firecracker_service::ServiceProbe::Active(_) => {}
