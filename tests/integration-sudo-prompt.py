@@ -6,6 +6,7 @@ import os
 import pathlib
 import pty
 import pwd
+import re
 import select
 import shutil
 import signal
@@ -17,6 +18,7 @@ import time
 
 
 PASSWORD = b"unit-only"
+SUDO_PROMPT = re.compile(rb"password(?:\s+for\s+[^:\r\n]*)?\s*:", re.IGNORECASE)
 
 
 def process_snapshot(pid):
@@ -87,7 +89,7 @@ def invoke_coop(user, binary, config, cancel=False):
                         raise
                     chunk = b""
                 output.extend(chunk)
-                if not prompted and b"password for" in output.lower():
+                if not prompted and SUDO_PROMPT.search(output):
                     prompt_at = time.monotonic()
                     deadline = prompt_at + (10 if cancel else 30)
                     if cancel:
@@ -116,6 +118,7 @@ def invoke_coop(user, binary, config, cancel=False):
             after_prompt = None if prompt_at is None else time.monotonic() - prompt_at
             print(
                 f"cancel timeout: elapsed={elapsed:.1f}s after_prompt={after_prompt} "
+                f"output_bytes={len(output)} has_password_word={b'password' in output.lower()} "
                 f"state={process_snapshot(pid)}",
                 file=sys.stderr,
             )
