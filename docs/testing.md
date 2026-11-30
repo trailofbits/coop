@@ -469,6 +469,11 @@ accepts exit code 1 (errors corrected), as defined by
 [e2fsprogs 1.47.0](https://github.com/tytso/e2fsprogs/blob/v1.47.0/e2fsck/e2fsck.8.in).
 Nonzero results from other disk tools, reboot-required results, error combinations,
 and signals remain failures.
+Linux CI also runs `tests/integration-sudo-prompt.py` with a disposable user
+whose sudo policy requires a password. It checks cancellation during the sudo
+prompt, terminal echo restoration, and that a subsequent `coop list` repairs a
+root-owned disk after password entry without echoing the password. The test
+removes the user and fixture afterward.
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.
@@ -531,11 +536,11 @@ parsing, or state composition:
 - `src/github_repo.rs`, `src/github_pat.rs`, `src/secret_store.rs` — slug
   parsing and secret routing
 - `src/fs_util.rs` — path manipulation helpers
-- `src/process_output.rs` — bounded concurrent stdout/stderr capture, timeout,
-  overflow, process-group cleanup, and direct-child reaping. Hermetic process
-  fixtures cover exact bounds, asymmetric pipe closure, ordinary descendants,
-  and a deliberately detached pipe holder, so this module remains fully in
-  mutation scope despite owning host IO.
+- `src/process_output.rs` — bounded concurrent stdout/stderr capture and pure
+  capture decisions remain in mutation scope. Hermetic process fixtures cover
+  exact bounds, asymmetric pipe closure, ordinary descendants, and a detached
+  pipe holder. The process and terminal adapters are excluded from mutation
+  scope and covered by process, PTY, and real-sudo integration tests.
 - `src/update_policy.rs` — updater source, tag, and release-asset identity
   policy (the shell-out orchestration remains in excluded `src/update.rs`)
 - `src/commands/` — pure input-compatibility guards, summary/message builders,

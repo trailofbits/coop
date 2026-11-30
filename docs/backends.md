@@ -237,6 +237,11 @@ The current Firecracker backend uses `sudo` for several operations:
 - Rootfs operations during setup (chroot, mount, filesystem tools)
 - Staging and removing root-owned jail directories; destroying instance data
 
+For setup and rootfs operations that prompt for a sudo password, run coop as a
+foreground terminal job. Coop rejects a background terminal job before sudo
+starts; without a controlling terminal, it requests noninteractive sudo and
+reports an authentication failure if a password is required.
+
 The managed binary pair remains in `/var/lib/coop/firecracker/v1.18.0/` after
 `coop destroy --all` or `coop uninstall`, because it may be shared by other
 users or installations. An administrator can remove it after all users have

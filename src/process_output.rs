@@ -1,6 +1,7 @@
 //! Bounded output capture for host subprocesses.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::io::Write as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
@@ -20,6 +21,118 @@ pub(crate) struct CapturePolicy {
 pub(crate) enum CompletionPolicy {
     Deadline(Duration),
     UntilExit,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LaunchMode {
+    Isolated,
+    ForegroundSudo,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TerminalState {
+    Foreground,
+    Background,
+    Absent,
+}
+
+pub(crate) fn terminal_state() -> io::Result<TerminalState> {
+    let tty = match OpenOptions::new().read(true).write(true).open("/dev/tty") {
+        Ok(tty) => tty,
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENXIO | libc::ENODEV | libc::ENOTTY | libc::ENOENT)
+            ) =>
+        {
+            return Ok(TerminalState::Absent);
+        }
+        Err(error) => return Err(error),
+    };
+    // SAFETY: tty is an open controlling-terminal descriptor.
+    let foreground = unsafe { libc::tcgetpgrp(tty.as_raw_fd()) };
+    if foreground < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: getpgrp has no preconditions.
+    Ok(if foreground == unsafe { libc::getpgrp() } {
+        TerminalState::Foreground
+    } else {
+        TerminalState::Background
+    })
+}
+
+struct TerminalRestore {
+    tty: File,
+    attributes: libc::termios,
+}
+
+impl TerminalRestore {
+    fn capture() -> Result<Self, CaptureError> {
+        let tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(CaptureError::Io)?;
+        // SAFETY: tcgetattr initializes the structure for a live tty descriptor.
+        let mut attributes = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut attributes) } < 0 {
+            return Err(CaptureError::Io(io::Error::last_os_error()));
+        }
+        Ok(Self { tty, attributes })
+    }
+}
+
+impl Drop for TerminalRestore {
+    fn drop(&mut self) {
+        // Avoid restoring a terminal that the invoking shell has already
+        // assigned to another job. Block SIGTTOU while checking and setting.
+        let mut mask = unsafe { std::mem::zeroed() };
+        let mut previous = unsafe { std::mem::zeroed() };
+        // SAFETY: both signal sets are initialized and local to this thread.
+        let blocked = unsafe {
+            libc::sigemptyset(&raw mut mask);
+            libc::sigaddset(&raw mut mask, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, &raw mut previous) == 0
+        };
+        if blocked {
+            // SAFETY: the saved fd remains open for the guard's lifetime.
+            let foreground = unsafe { libc::tcgetpgrp(self.tty.as_raw_fd()) };
+            // SAFETY: getpgrp has no preconditions; the termios came from this tty.
+            if foreground == unsafe { libc::getpgrp() }
+                && unsafe {
+                    libc::tcsetattr(
+                        self.tty.as_raw_fd(),
+                        libc::TCSANOW,
+                        &raw const self.attributes,
+                    )
+                } < 0
+            {
+                tracing::warn!(
+                    "Could not restore terminal settings: {}",
+                    io::Error::last_os_error()
+                );
+            }
+            // SAFETY: previous was filled by a successful pthread_sigmask call.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut())
+            };
+        } else {
+            tracing::warn!("Could not guard terminal restoration from SIGTTOU");
+        }
+    }
+}
+
+fn prepare_launch(
+    command: &mut Command,
+    mode: LaunchMode,
+) -> Result<Option<TerminalRestore>, CaptureError> {
+    if mode == LaunchMode::ForegroundSudo {
+        TerminalRestore::capture().map(Some)
+    } else {
+        command.process_group(0);
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
@@ -50,39 +163,61 @@ pub(crate) enum CaptureError {
 }
 
 /// Run a setup child with inherited output, closed or bounded input, and a
-/// process-group deadline. This keeps package and extraction progress visible.
+/// deadline. This keeps package and extraction progress visible.
 pub(crate) fn run_status_bounded(
     command: &mut Command,
     deadline: Duration,
     input: Option<&[u8]>,
 ) -> Result<ExitStatus, CaptureError> {
+    run_status_bounded_with_mode(command, deadline, input, LaunchMode::Isolated)
+}
+
+pub(crate) fn run_status_bounded_with_mode(
+    command: &mut Command,
+    deadline: Duration,
+    input: Option<&[u8]>,
+    mode: LaunchMode,
+) -> Result<ExitStatus, CaptureError> {
     let _signals = crate::signal::install_handlers();
-    run_status_bounded_with_shutdown(
+    run_status_bounded_with_shutdown_mode(
         command,
         deadline,
         input,
         None,
         crate::signal::shutdown_requested,
+        mode,
     )
 }
 
 /// Run a bounded command with an already-open input file. The child receives
 /// the descriptor, so privileged tools do not reopen a user-controlled path.
+#[cfg(test)]
 pub(crate) fn run_status_bounded_with_file(
     command: &mut Command,
     deadline: Duration,
     file: File,
 ) -> Result<ExitStatus, CaptureError> {
+    run_status_bounded_with_file_and_mode(command, deadline, file, LaunchMode::Isolated)
+}
+
+pub(crate) fn run_status_bounded_with_file_and_mode(
+    command: &mut Command,
+    deadline: Duration,
+    file: File,
+    mode: LaunchMode,
+) -> Result<ExitStatus, CaptureError> {
     let _signals = crate::signal::install_handlers();
-    run_status_bounded_with_shutdown(
+    run_status_bounded_with_shutdown_mode(
         command,
         deadline,
         None,
         Some(Stdio::from(file)),
         crate::signal::shutdown_requested,
+        mode,
     )
 }
 
+#[cfg(test)]
 fn run_status_bounded_with_shutdown(
     command: &mut Command,
     deadline: Duration,
@@ -90,10 +225,28 @@ fn run_status_bounded_with_shutdown(
     stdin: Option<Stdio>,
     shutdown_requested: impl Fn() -> bool,
 ) -> Result<ExitStatus, CaptureError> {
+    run_status_bounded_with_shutdown_mode(
+        command,
+        deadline,
+        input,
+        stdin,
+        shutdown_requested,
+        LaunchMode::Isolated,
+    )
+}
+
+fn run_status_bounded_with_shutdown_mode(
+    command: &mut Command,
+    deadline: Duration,
+    input: Option<&[u8]>,
+    stdin: Option<Stdio>,
+    shutdown_requested: impl Fn() -> bool,
+    mode: LaunchMode,
+) -> Result<ExitStatus, CaptureError> {
     if input.is_some_and(|bytes| bytes.len() > 4096) {
         return Err(CaptureError::InputLimit);
     }
-    command.process_group(0);
+    let _terminal = prepare_launch(command, mode)?;
     command.stdin(stdin.unwrap_or_else(|| {
         if input.is_some() {
             Stdio::piped()
@@ -109,14 +262,14 @@ fn run_status_bounded_with_shutdown(
     };
     if let Some(bytes) = input {
         let Some(mut stdin) = child.stdin.take() else {
-            kill_group(pid, &mut child);
+            kill_child(pid, &mut child, mode);
             let _ = child.wait();
             return Err(CaptureError::Io(std::io::Error::other(
                 "child stdin pipe was not created",
             )));
         };
         if let Err(error) = stdin.write_all(bytes) {
-            kill_group(pid, &mut child);
+            kill_child(pid, &mut child, mode);
             let _ = child.wait();
             return Err(CaptureError::Io(error));
         }
@@ -124,20 +277,20 @@ fn run_status_bounded_with_shutdown(
     let started = Instant::now();
     loop {
         if shutdown_requested() {
-            terminate_group(pid, &mut child);
+            terminate_child(pid, &mut child, mode);
             return Err(CaptureError::Interrupted);
         }
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
             Ok(None) => {}
             Err(error) => {
-                kill_group(pid, &mut child);
+                kill_child(pid, &mut child, mode);
                 let _ = child.wait();
                 return Err(CaptureError::Io(error));
             }
         }
         if started.elapsed() >= deadline {
-            terminate_group(pid, &mut child);
+            terminate_child(pid, &mut child, mode);
             return Err(CaptureError::Timeout(deadline));
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -155,16 +308,47 @@ fn terminate_group(pid: i32, child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+fn terminate_child(pid: i32, child: &mut std::process::Child, mode: LaunchMode) {
+    if mode == LaunchMode::Isolated {
+        terminate_group(pid, child);
+    } else {
+        // Ask sudo to stop its command. Relay behavior depends on sudo's
+        // monitor policy; the root-side timeout bounds any surviving command.
+        // Keep the direct child unreaped so its PID cannot be reused.
+        let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn kill_child(pid: i32, child: &mut std::process::Child, mode: LaunchMode) {
+    if mode == LaunchMode::Isolated {
+        kill_group(pid, child);
+    } else {
+        terminate_child(pid, child, mode);
+    }
+}
+
 pub(crate) fn run_bounded(
     command: &mut Command,
     policy: CapturePolicy,
 ) -> Result<BoundedOutput, CaptureError> {
+    run_bounded_with_mode(command, policy, LaunchMode::Isolated)
+}
+
+pub(crate) fn run_bounded_with_mode(
+    command: &mut Command,
+    policy: CapturePolicy,
+    mode: LaunchMode,
+) -> Result<BoundedOutput, CaptureError> {
     let _signals = crate::signal::install_handlers();
-    run_bounded_with_shutdown(
+    run_bounded_with_shutdown_mode(
         command,
         policy,
         StdoutMode::Head,
         crate::signal::shutdown_requested,
+        mode,
     )
 }
 
@@ -195,27 +379,42 @@ fn run_bounded_with_shutdown(
     stdout_mode: StdoutMode,
     shutdown_requested: impl Fn() -> bool,
 ) -> Result<BoundedOutput, CaptureError> {
-    let mut child = command
+    run_bounded_with_shutdown_mode(
+        command,
+        policy,
+        stdout_mode,
+        shutdown_requested,
+        LaunchMode::Isolated,
+    )
+}
+
+fn run_bounded_with_shutdown_mode(
+    command: &mut Command,
+    policy: CapturePolicy,
+    stdout_mode: StdoutMode,
+    shutdown_requested: impl Fn() -> bool,
+    mode: LaunchMode,
+) -> Result<BoundedOutput, CaptureError> {
+    let _terminal = prepare_launch(command, mode)?;
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .map_err(CaptureError::Spawn)?;
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(CaptureError::Spawn)?;
     let Ok(pid) = i32::try_from(child.id()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(CaptureError::InvalidPid);
     };
     let Some(mut stdout) = child.stdout.take() else {
-        kill_group(pid, &mut child);
+        kill_child(pid, &mut child, mode);
         let _ = child.wait();
         return Err(CaptureError::Io(std::io::Error::other(
             "child stdout pipe was not created",
         )));
     };
     let Some(mut stderr) = child.stderr.take() else {
-        kill_group(pid, &mut child);
+        kill_child(pid, &mut child, mode);
         drop(stdout);
         let _ = child.wait();
         return Err(CaptureError::Io(std::io::Error::other(
@@ -225,7 +424,7 @@ fn run_bounded_with_shutdown(
     if let Err(error) =
         set_nonblocking(stdout.as_raw_fd()).and_then(|()| set_nonblocking(stderr.as_raw_fd()))
     {
-        kill_group(pid, &mut child);
+        kill_child(pid, &mut child, mode);
         let _ = child.wait();
         return Err(CaptureError::Io(error));
     }
@@ -262,9 +461,8 @@ fn run_bounded_with_shutdown(
         if shutdown_requested() {
             break Some(CaptureError::Interrupted);
         }
-        // Do not reap the group leader while a detached descendant still
-        // holds a pipe open. Its unreaped PID pins the numeric group ID used
-        // for timeout and cancellation cleanup.
+        // Do not reap an isolated group leader while a detached descendant
+        // still holds a pipe open. Its PID pins the group ID for cleanup.
         if stdout_eof && stderr_eof {
             if status.is_none() {
                 match child.try_wait() {
@@ -285,7 +483,7 @@ fn run_bounded_with_shutdown(
     };
 
     if let Some(error) = failure {
-        kill_group(pid, &mut child);
+        kill_child(pid, &mut child, mode);
         drop(stdout);
         drop(stderr);
         let _ = child.wait();
@@ -418,6 +616,204 @@ fn kill_group(pid: i32, child: &mut std::process::Child) {
 #[expect(clippy::panic, clippy::unwrap_used, reason = "process fixtures")]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "isolated PTY process fixture exercises terminal input and echo"
+    )]
+    fn foreground_sudo_prompt_reads_terminal_without_echo() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+
+        fn read_until(master: &mut File, bytes: &[u8]) -> Vec<u8> {
+            let started = Instant::now();
+            let mut output = Vec::new();
+            while !output.windows(bytes.len()).any(|window| window == bytes) {
+                assert!(
+                    started.elapsed() < Duration::from_secs(8),
+                    "prompt timed out"
+                );
+                let mut poll = libc::pollfd {
+                    fd: master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert!(unsafe { libc::poll(&raw mut poll, 1, 100) } >= 0);
+                if poll.revents & libc::POLLIN != 0 {
+                    let mut buffer = [0; 1024];
+                    let count = master.read(&mut buffer).unwrap();
+                    assert!(count > 0, "terminal closed before expected output");
+                    output.extend_from_slice(&buffer[..count]);
+                }
+            }
+            output
+        }
+
+        const ROLE: &str = "COOP_TEST_FOREGROUND_SUDO_ROLE";
+        const NAME: &str =
+            "process_output::tests::foreground_sudo_prompt_reads_terminal_without_echo";
+        match std::env::var(ROLE).as_deref() {
+            Ok("prompt") => {
+                let mut tty = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .unwrap();
+                let mut attributes = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut attributes) },
+                    0
+                );
+                let mut hidden = attributes;
+                hidden.c_lflag &= !libc::ECHO;
+                assert_eq!(
+                    unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw const hidden) },
+                    0
+                );
+                tty.write_all(b"Password: ").unwrap();
+                let mut received = Vec::new();
+                loop {
+                    let mut byte = [0];
+                    tty.read_exact(&mut byte).unwrap();
+                    received.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    unsafe {
+                        libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw const attributes)
+                    },
+                    0
+                );
+                assert_eq!(received, b"unit-only\n");
+                tty.write_all(b"AUTH_OK\n").unwrap();
+                return;
+            }
+            Ok("runner") => {
+                let executable = std::env::current_exe().unwrap();
+                let background = Command::new(&executable)
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(ROLE, "background")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .status()
+                    .unwrap();
+                assert!(background.success());
+
+                let mut headless = Command::new(&executable);
+                headless
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(ROLE, "headless")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                unsafe {
+                    headless.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                assert!(headless.status().unwrap().success());
+
+                crate::cmd::Cmd::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(ROLE, "prompt")
+                    .foreground_sudo()
+                    .run_bounded(Duration::from_secs(2))
+                    .unwrap();
+                return;
+            }
+            Ok("background") => {
+                assert_eq!(terminal_state().unwrap(), TerminalState::Background);
+                let error = crate::cmd::Cmd::new("/usr/bin/sudo")
+                    .foreground_sudo()
+                    .bounded_command()
+                    .unwrap_err();
+                assert!(error.to_string().contains("background terminal job"));
+                return;
+            }
+            Ok("headless") => {
+                assert_eq!(terminal_state().unwrap(), TerminalState::Absent);
+                let (command, mode) = crate::cmd::Cmd::new("/usr/bin/sudo")
+                    .args(["--", "/bin/true"])
+                    .foreground_sudo()
+                    .bounded_command()
+                    .unwrap();
+                assert_eq!(mode, LaunchMode::Isolated);
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["-n", "--", "/bin/true"]
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
+        let mut before = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut before) },
+            0
+        );
+        assert_ne!(before.c_lflag & libc::ECHO, 0);
+
+        let executable = std::env::current_exe().unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", NAME, "--nocapture"])
+            .env(ROLE, "runner")
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()));
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+
+        let mut output = read_until(&mut master, b"Password: ");
+        master.write_all(b"unit-only\n").unwrap();
+        output.extend(read_until(&mut master, b"AUTH_OK"));
+        assert!(child.wait().unwrap().success());
+        assert!(
+            !output
+                .windows(b"unit-only".len())
+                .any(|bytes| bytes == b"unit-only")
+        );
+        let mut after = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), &raw mut after) },
+            0
+        );
+        assert_eq!(after.c_lflag, before.c_lflag);
+    }
 
     #[test]
     fn status_runner_distinguishes_exit_timeout_and_cancellation() {

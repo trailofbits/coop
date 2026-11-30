@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Exercise coop's root-owned disk repair with password-required sudo."""
+
+import errno
+import os
+import pathlib
+import pty
+import pwd
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+
+PASSWORD = b"unit-only"
+
+
+def run(*args, input_bytes=None):
+    result = subprocess.run(
+        args,
+        input=input_bytes,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"fixture command failed: {args[0]}")
+
+
+def invoke_coop(user, binary, config, cancel=False):
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir("/")
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+        environment = dict(
+            HOME=user.pw_dir,
+            USER=user.pw_name,
+            LOGNAME=user.pw_name,
+            LANG="C",
+            LC_ALL="C",
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        os.execve(str(binary), [str(binary), "--config", str(config), "list"], environment)
+
+    output = bytearray()
+    prompted = False
+    status = None
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([master], [], [], 0.1)
+            if readable:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    chunk = b""
+                output.extend(chunk)
+                if not prompted and b"password for" in output.lower():
+                    if cancel:
+                        # Signal coop alone so its bounded runner must stop sudo.
+                        os.kill(pid, signal.SIGTERM)
+                    else:
+                        os.write(master, PASSWORD + b"\n")
+                    prompted = True
+            observed = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if observed is not None:
+                status = observed
+                break
+        if status is not None:
+            while select.select([master], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                output.extend(chunk)
+        if status is None:
+            raise AssertionError("coop did not finish after the sudo prompt")
+        if not prompted:
+            raise AssertionError("disposable sudo policy did not request a password")
+        if PASSWORD in output:
+            raise AssertionError("sudo input was echoed to the terminal")
+        if not termios.tcgetattr(master)[3] & termios.ECHO:
+            raise AssertionError("terminal echo was not restored")
+        success = status.si_code == os.CLD_EXITED and status.si_status == 0
+        if cancel and success:
+            raise AssertionError("cancelled coop command exited successfully")
+        if not cancel and not success:
+            raise AssertionError("coop failed after password entry")
+    finally:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+        os.close(master)
+
+
+def main(binary):
+    if os.geteuid() != 0:
+        raise RuntimeError("integration-sudo-prompt.py requires root")
+
+    name = f"coopci{os.getpid()}"
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="coop-ci-sudo-"))
+    created_user = False
+    try:
+        run("useradd", "-m", "-s", "/bin/sh", name)
+        created_user = True
+        run("chpasswd", input_bytes=name.encode() + b":" + PASSWORD + b"\n")
+        run("usermod", "-aG", "sudo", name)
+        user = pwd.getpwnam(name)
+
+        scratch.chmod(0o755)
+        staged_binary = scratch / "coop"
+        shutil.copyfile(binary, staged_binary)
+        staged_binary.chmod(0o755)
+        data = scratch / "data"
+        image = data / "images" / "default"
+        image.mkdir(parents=True)
+        for directory in (data, data / "images", image):
+            directory.chmod(0o700)
+            os.chown(directory, user.pw_uid, user.pw_gid)
+        disk = image / "rootfs-template.ext4.new"
+        disk.write_bytes(b"disk fixture")
+        disk.chmod(0o666)
+        config = scratch / "config.toml"
+        config.write_text(f'data_dir = "{data}"\n[updates]\nmode = "off"\n')
+        config.chmod(0o644)
+
+        invoke_coop(user, staged_binary, config, cancel=True)
+        if disk.stat().st_mode & 0o777 != 0o666:
+            raise AssertionError("cancelled repair changed disk mode")
+        invoke_coop(user, staged_binary, config)
+        if disk.stat().st_mode & 0o777 != 0o600:
+            raise AssertionError("root-owned disk was not sealed")
+        print("password-required sudo repair: passed")
+    finally:
+        try:
+            if created_user:
+                run("userdel", "-r", name)
+        finally:
+            shutil.rmtree(scratch)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: integration-sudo-prompt.py <coop-binary>")
+    main(pathlib.Path(sys.argv[1]).resolve())

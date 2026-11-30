@@ -149,6 +149,14 @@ impl MigrationOutcome {
 
     fn apply(self, policy: MigrationPolicy) -> Result<()> {
         match (policy, self) {
+            (_, Self::Rejected(error))
+                if matches!(
+                    error.downcast_ref::<crate::process_output::CaptureError>(),
+                    Some(crate::process_output::CaptureError::Interrupted)
+                ) =>
+            {
+                Err(error).context("Managed storage repair interrupted")
+            }
             (MigrationPolicy::SharedCredentials, Self::Rejected(error)) => {
                 Err(error).context("Shared credential storage failed validation")
             }
@@ -576,6 +584,20 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        for policy in [
+            MigrationPolicy::Independent,
+            MigrationPolicy::SharedCredentials,
+        ] {
+            let interrupted = apply_migration_policy(
+                policy,
+                Err(
+                    anyhow::Error::new(crate::process_output::CaptureError::Interrupted)
+                        .context("Failed to run privileged repair"),
+                ),
+            )
+            .unwrap_err();
+            assert!(interrupted.to_string().contains("interrupted"));
+        }
     }
 
     #[test]
