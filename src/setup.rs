@@ -57,6 +57,7 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 EOF
 systemctl enable --now ssh.service
+systemctl enable --now coop-vsock-ssh.socket
 touch /run/coop-builder-ready
 ";
 
@@ -905,6 +906,18 @@ pub(crate) fn prepare_builder_rootfs_files(mount: &Path, ip: std::net::Ipv4Addr)
         &["etc", "systemd", "system"],
         "coop-builder-bootstrap.service",
         BUILDER_BOOTSTRAP_UNIT.as_bytes(),
+    )?;
+    replace_guest_file(
+        mount,
+        &["etc", "systemd", "system"],
+        "coop-vsock-ssh.socket",
+        FIRECRACKER_VSOCK_SOCKET_UNIT.as_bytes(),
+    )?;
+    replace_guest_file(
+        mount,
+        &["etc", "systemd", "system"],
+        "coop-vsock-ssh.service",
+        FIRECRACKER_VSOCK_SERVICE_UNIT.as_bytes(),
     )?;
     replace_guest_file(
         mount,
@@ -2789,6 +2802,10 @@ fn create_ext4_image(cfg: &CoopConfig, output_path: &Path) -> Result<()> {
 /// Experimental builder path for issue #474. The old image is still staged;
 /// only this disposable instance's disk is ever booted or modified by guests.
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered builder lifecycle and cleanup"
+)]
 fn install_guest_packages_in_builder(
     cfg: &CoopConfig,
     image: &ImageName,
@@ -2798,11 +2815,11 @@ fn install_guest_packages_in_builder(
     agents: &crate::agents::AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
-    use crate::backend::{Hostname, SshUser};
+    use crate::backend::SshUser;
     use crate::config::{AllocationName, FirecrackerControlMode};
     use crate::remote_command::RemoteCommand;
     use std::io::{Seek as _, SeekFrom};
-    use std::num::NonZeroU16;
+    use std::num::NonZeroU32;
     use std::time::Instant;
 
     if !cfg
@@ -2817,10 +2834,10 @@ fn install_guest_packages_in_builder(
     let (mut builder, _provisioning) =
         cfg.allocate_for_provisioning(AllocationName::Generated(&builder_name), image)?;
     builder.firecracker_control = FirecrackerControlMode::LegacyTcp;
-    builder.save()?;
     let deadline = builder_timeout.unwrap_or(SETUP_TOOL_DEADLINE);
     let started = Instant::now();
     let result = (|| -> Result<()> {
+        builder.save()?;
         eprintln!("  Starting temporary Firecracker builder VM...");
         reflink_copy(staging, &builder.rootfs_path())?;
         prepare_builder_image(&builder)?;
@@ -2829,33 +2846,43 @@ fn install_guest_packages_in_builder(
         let vm = crate::vm::FirecrackerVm::new(cfg, &builder);
         vm.configure()?;
         let _running = vm.start()?;
-        let target = crate::backend::SshTarget::tcp(
-            Hostname::from(builder.guest_ip()),
-            NonZeroU16::new(22).context("Fixed builder SSH port is zero")?,
+        let target = crate::backend::SshTarget::firecracker_vsock(
+            builder.vsock_path(),
+            NonZeroU32::new(22).context("Fixed builder SSH port is zero")?,
             SshUser::new("root")?,
             std::path::absolute(cfg.ssh_key_path())?,
             cfg.ssh.host_tools.clone(),
-        );
-        let boot_limit = deadline.min(Duration::from_secs(10 * 60));
-        target
-            .wait_until_ready(boot_limit)
-            .context("Builder bootstrap did not make SSH available")?;
+        )?;
+        let boot_limit = builder_remaining(started, deadline)?.min(Duration::from_secs(10 * 60));
         wait_builder_bootstrap(&target, &builder, boot_limit)?;
 
         let mut input = tempfile::tempfile_in(&cfg.data_dir)
             .context("Cannot create private builder recipe input")?;
         input.write_all(script.as_bytes())?;
         input.seek(SeekFrom::Start(0))?;
-        let remote = format!("COOP_GUEST_IP={} /bin/bash -s", builder.guest_ip());
-        let mut command = target.ssh_command()?;
-        command.arg("--").arg(target.addr()).arg(remote);
-        let remaining = deadline.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            bail!("Builder provisioning deadline expired before the recipe started");
+        let mut upload = target.ssh_command()?;
+        upload
+            .arg("--")
+            .arg(target.addr())
+            .arg("umask 077; cat > /root/.coop-builder-recipe.sh");
+        let status = crate::process_output::run_status_bounded_with_file(
+            &mut upload,
+            builder_remaining(started, deadline)?,
+            input,
+        )
+        .context("Cannot send recipe to builder")?;
+        if !status.success() {
+            bail!("Sending recipe to builder exited with {status}");
         }
-        let status =
-            crate::process_output::run_status_bounded_with_file(&mut command, remaining, input)
-                .context("Builder provisioning command failed")?;
+        let status = builder_ssh_status(
+            &target,
+            RemoteCommand::new()
+                .literal("COOP_GUEST_IP=")
+                .arg(builder.guest_ip().to_string())
+                .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null"),
+            builder_remaining(started, deadline)?,
+        )
+        .context("Builder provisioning command failed")?;
         if !status.success() {
             bail!("Builder provisioning exited with {status}");
         }
@@ -2864,20 +2891,63 @@ fn install_guest_packages_in_builder(
             guest_user,
             agents,
             "builder VM",
-            |path| target.exec_ok(RemoteCommand::new().literal("test -x ").arg(path)),
+            |path| {
+                let status = builder_ssh_status(
+                    &target,
+                    RemoteCommand::new().literal("test -x ").arg(path),
+                    builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+                )?;
+                match status.code() {
+                    Some(0) => Ok(true),
+                    Some(1) => Ok(false),
+                    _ => bail!("Builder binary probe failed with {status}"),
+                }
+            },
             String::new,
         )?;
-        target.exec(RemoteCommand::new().literal(
-            "systemctl disable coop-builder-bootstrap.service && \
+        // A post-install script may have changed the listener. Repair it while
+        // the builder is still reachable; the published image needs these
+        // canonical units for future coop up sessions.
+        let restore_vsock = RemoteCommand::new()
+            .literal("rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
+            .arg(FIRECRACKER_VSOCK_SOCKET_UNIT)
+            .literal(" > /etc/systemd/system/coop-vsock-ssh.socket && printf %s ")
+            .arg(FIRECRACKER_VSOCK_SERVICE_UNIT)
+            .literal(" > /etc/systemd/system/coop-vsock-ssh.service && chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && systemctl daemon-reload && systemctl enable --now coop-vsock-ssh.socket && systemctl is-active --quiet ssh.service");
+        let status = builder_ssh_status(
+            &target,
+            restore_vsock,
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Builder vsock listener repair exited with {status}");
+        }
+        let status = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal(
+                "systemctl disable coop-builder-bootstrap.service && \
              rm -f /etc/systemd/system/coop-builder-bootstrap.service \
              /root/coop-builder-bootstrap.sh \
+             /root/.coop-builder-recipe.sh \
              /etc/ssh/sshd_config.d/99-coop-builder.conf && \
              systemctl daemon-reload && \
              systemctl is-enabled --quiet coop-vsock-ssh.socket && sync",
-        ))?;
+            ),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Builder cleanup command exited with {status}");
+        }
         // With reboot=k, a guest reboot exits Firecracker on both architectures.
-        let _ = target.exec(RemoteCommand::new().literal("sync && systemctl reboot"));
-        if !crate::firecracker_service::wait_for_exit(&builder, Duration::from_secs(45))? {
+        let _ = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal("sync && systemctl reboot"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        );
+        if !crate::firecracker_service::wait_for_exit(
+            &builder,
+            builder_remaining(started, deadline)?.min(Duration::from_secs(45)),
+        )? {
             bail!("Builder did not exit after guest reboot");
         }
         reflink_copy(&builder.rootfs_path(), staging)?;
@@ -2895,6 +2965,30 @@ fn install_guest_packages_in_builder(
 }
 
 #[cfg(target_os = "linux")]
+fn builder_remaining(started: std::time::Instant, budget: Duration) -> Result<Duration> {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        bail!("Builder deadline expired");
+    }
+    Ok(remaining)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_ssh_status(
+    target: &crate::backend::SshTarget,
+    remote: crate::remote_command::RemoteCommand,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let mut command = target.ssh_command()?;
+    command
+        .arg("--")
+        .arg(target.addr())
+        .arg(remote.into_string());
+    crate::process_output::run_status_bounded(&mut command, timeout, None)
+        .context("Builder SSH command failed")
+}
+
+#[cfg(target_os = "linux")]
 fn wait_builder_bootstrap(
     target: &crate::backend::SshTarget,
     builder: &Instance,
@@ -2904,8 +2998,20 @@ fn wait_builder_bootstrap(
     use std::time::Instant;
 
     let started = Instant::now();
-    while !target.exec_ok(RemoteCommand::new().literal("test -f /run/coop-builder-ready"))? {
+    loop {
         crate::signal::check_shutdown()?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            bail!("Builder bootstrap did not complete within {timeout:?}");
+        }
+        let probe = builder_ssh_status(
+            target,
+            RemoteCommand::new().literal("test -f /run/coop-builder-ready"),
+            remaining.min(Duration::from_secs(5)),
+        );
+        if probe.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
         match crate::firecracker_service::probe(builder)? {
             crate::firecracker_service::ServiceProbe::Active(_) => {}
             crate::firecracker_service::ServiceProbe::None => {
@@ -2918,7 +3024,6 @@ fn wait_builder_bootstrap(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2945,16 +3050,31 @@ fn cleanup_builder_vm(cfg: &CoopConfig, builder: &Instance) -> Result<()> {
         crate::firecracker_service::ServiceProbe::None => {}
         crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
     }
-    crate::vm::cleanup_runtime_paths(builder)?;
-    crate::firecracker_jail::cleanup_stopped(builder)?;
-    crate::network::teardown_tap(&cfg.network, builder)?;
-    crate::privileged_disk::ensure_disk_unmounted(&builder.rootfs_path())?;
+    // Keep the registration and disk if any teardown step fails, so a later
+    // recovery attempt still has the network identity and paths to inspect.
+    let mut errors = Vec::new();
+    if let Err(error) = crate::vm::cleanup_runtime_paths(builder) {
+        errors.push(format!("runtime paths: {error:#}"));
+    }
+    if let Err(error) = crate::firecracker_jail::cleanup_stopped(builder) {
+        errors.push(format!("jail: {error:#}"));
+    }
+    if let Err(error) = crate::network::teardown_tap(&cfg.network, builder) {
+        errors.push(format!("network: {error:#}"));
+    }
+    if let Err(error) = crate::privileged_disk::ensure_disk_unmounted(&builder.rootfs_path()) {
+        errors.push(format!("disk mount: {error:#}"));
+    }
+    if !errors.is_empty() {
+        bail!("Builder teardown incomplete: {}", errors.join("; "));
+    }
+    crate::firecracker_jail::release_identity(builder)?;
     SetupTool::Rm
         .elevated()?
         .args(["-rf", "--"])
         .arg(&builder.dir)
         .run_bounded(SETUP_TOOL_DEADLINE)?;
-    crate::firecracker_jail::release_identity(builder)
+    Ok(())
 }
 
 /// Mount the template rootfs and run the install script in a chroot.
