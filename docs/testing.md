@@ -166,7 +166,7 @@ failure diagnostics and session cleanup, including mounted workspaces.
 For a focused run, use a disposable VM: this fixture stops and restarts it.
 
 ```sh
-python3 tests/integration-web-editor.py --binary target/debug/coop --name TEST_VM --config TEST_CONFIG
+python3 tests/integration-web-editor.py --binary target/debug/coop --name test-vm --config TEST_CONFIG
 ```
 
 Generated completion is checked without a VM by
@@ -700,7 +700,7 @@ fuzz run <target> <artifact-path>`.
 - `config_load` — `toml::from_str` into `coop::config::CoopConfig` then
   `validate`, fed `config.toml` text. Exercises the custom `Deserialize`/
   `visit_map` impls (`SubnetMask`, `HostInterface`, `PortForward`). Property:
-  never panics, only returns `Err`.
+  valid and invalid inputs both complete without panicking.
 
 ## Formal verification (kani)
 

@@ -5,6 +5,7 @@
 //! way lets fuzz targets and integration tests depend on `coop` directly
 //! (e.g. `coop::config::CoopConfig`) instead of `#[path]`-including modules.
 
+mod agents;
 mod backend;
 mod cmd;
 mod codex_token;
@@ -28,6 +29,7 @@ mod guest;
 mod guest_env_state;
 pub mod guest_files;
 mod host_tool;
+mod model_apply;
 mod model_state;
 mod naming;
 mod openssh;
@@ -41,6 +43,7 @@ mod process_output;
 mod proxy;
 mod proxy_state;
 mod remote_command;
+mod restore_intent;
 mod secret_store;
 mod sha256_hash;
 // Lima is an interactive CLI workflow — stderr output is intentional user communication.
@@ -67,6 +70,7 @@ mod setup;
 mod setup_tool;
 mod shell;
 mod ssh;
+pub use ssh::SshExit;
 #[cfg(test)]
 mod test_support;
 mod update;
@@ -86,12 +90,12 @@ use clap_complete::engine::ArgValueCandidates;
 
 use backend::VmBackend as _;
 use commands::{
-    AgentKind, AgentUpdateOpts, ProfileImageTarget, ProjectTransport, ReprovisionOpts, ResizeOpts,
-    RestoreMode, RestoreOpts, StartOpts, UninstallOpts, UpOpts, UpRuntimeOpts,
-    apply_runtime_guest_env, apply_vm_overrides, cmd_agent_update, cmd_commit, cmd_destroy,
-    cmd_exec, cmd_github, cmd_images, cmd_init, cmd_list, cmd_model, cmd_network, cmd_profiles,
-    cmd_proxy, cmd_resize, cmd_restore, cmd_shell, cmd_start, cmd_status, cmd_stop, cmd_uninstall,
-    cmd_up, cmd_validate, codex_launch_args, grok_launch_args, open_agent_session,
+    Agent, AgentKind, AgentSelection, ProfileImageTarget, ProjectTransport, ReprovisionOpts,
+    ResizeOpts, RestoreMode, RestoreOpts, StartOpts, UninstallOpts, UpOpts, UpRuntimeOpts,
+    apply_runtime_guest_env, apply_vm_overrides, cmd_agent_status, cmd_agent_update, cmd_commit,
+    cmd_destroy, cmd_exec, cmd_github, cmd_images, cmd_init, cmd_list, cmd_model, cmd_network,
+    cmd_profiles, cmd_proxy, cmd_resize, cmd_restore, cmd_shell, cmd_start, cmd_status, cmd_stop,
+    cmd_uninstall, cmd_up, cmd_validate, codex_launch_args, grok_launch_args, open_agent_session,
     preflight_start_target, prepend_binary, resolve_running,
 };
 
@@ -238,6 +242,9 @@ enum Commands {
         /// Force rebuild of template rootfs
         #[arg(long)]
         rebuild: bool,
+        /// Coding agents to install (repeatable; default: all on new images).
+        #[arg(long = "agent", value_enum)]
+        agent: Vec<agents::AgentId>,
         /// Install profiles (comma-separated: python,node,c,fuzz,rust,go)
         #[arg(
             long,
@@ -382,8 +389,8 @@ enum Commands {
             add = ArgValueCandidates::new(completions::instance_candidates),
         )]
         name: Option<config::InstanceName>,
-        /// Also remove template, kernel, and Firecracker binary
-        #[arg(long)]
+        /// Destroy every instance and remove shared images, SSH keys, and backend data
+        #[arg(long, conflicts_with = "name")]
         all: bool,
     },
     /// List instances by name, state, and network mode
@@ -719,7 +726,7 @@ scripts after upgrading coop. Alternatively, generate them on shell startup:
 enum AgentAction {
     /// Update coding agent(s) to the latest version inside the VM.
     ///
-    /// With no agent flag, Claude Code, Codex, and Grok Build are updated.
+    /// With no --agent selector, every agent included in the VM image is updated.
     /// The VM must be running.
     Update {
         /// Instance name (required if multiple instances exist)
@@ -728,21 +735,24 @@ enum AgentAction {
             add = ArgValueCandidates::new(completions::running_instance_candidates),
         )]
         name: Option<config::InstanceName>,
-        /// Update Claude Code (default: update every agent)
-        #[arg(long)]
-        claude: bool,
-        /// Update Codex (default: update every agent)
-        #[arg(long)]
-        codex: bool,
-        /// Update Grok Build (default: update every agent)
-        #[arg(long)]
-        grok: bool,
-        /// Only report installed vs. latest versions — change nothing
-        #[arg(long)]
-        check: bool,
-        /// Skip the confirmation prompt
-        #[arg(short = 'y', long)]
-        yes: bool,
+        /// Agent to update (repeatable; default: every agent in the VM image)
+        #[arg(long, value_enum)]
+        agent: Vec<Agent>,
+    },
+    /// Report installed and latest coding-agent versions without changing them.
+    ///
+    /// With no --agent selector, every agent included in the VM image is reported.
+    /// The VM must be running.
+    Status {
+        /// Instance name (required if multiple instances exist)
+        #[arg(
+            value_parser = config::InstanceName::new,
+            add = ArgValueCandidates::new(completions::running_instance_candidates),
+        )]
+        name: Option<config::InstanceName>,
+        /// Agent to report (repeatable; default: every agent in the VM image)
+        #[arg(long, value_enum)]
+        agent: Vec<Agent>,
     },
 }
 
@@ -1128,7 +1138,7 @@ pub fn run() -> Result<()> {
             post_start,
             guest_env: _,
         } => {
-            cfg.validate_and_warn()?;
+            cfg.validate_host_only_and_warn()?;
             let transport = match (copy, mount) {
                 (_, true) => ProjectTransport::Mount,
                 (_, false) => ProjectTransport::Copy,
@@ -1175,6 +1185,7 @@ pub fn run() -> Result<()> {
             vcpus,
             mem,
             rebuild,
+            agent,
             profile,
             extra_packages,
             post_install,
@@ -1183,25 +1194,29 @@ pub fn run() -> Result<()> {
             guest_user,
             builder_timeout,
         } => {
-            cfg.validate_and_warn()?;
             apply_vm_overrides(&mut cfg, vcpus, mem, template_size)?;
             // Resolve profile names once at the CLI boundary.
             let resolved_profiles = guest::resolve_profiles(&profile, &cfg.profiles)?;
             let resolved_guest_user = guest_user.unwrap_or_default();
             let _guard = signal::install_handlers();
-            be.setup(
-                &cfg,
-                &setup::SetupOptions {
-                    skip_confirm: yes,
-                    rebuild,
-                    profiles: resolved_profiles,
-                    extra_packages,
-                    post_install: post_install.map(PathBuf::from),
-                    image,
-                    guest_user: resolved_guest_user,
-                    builder_timeout,
+            let setup_options = setup::SetupOptions {
+                skip_confirm: yes,
+                rebuild,
+                agents: if agent.is_empty() {
+                    None
+                } else {
+                    Some(agents::AgentSet::new(agent)?)
                 },
-            )
+                profiles: resolved_profiles,
+                extra_packages,
+                post_install: post_install.map(PathBuf::from),
+                image,
+                guest_user: resolved_guest_user,
+                builder_timeout,
+            };
+            let effective_agents = setup::preflight_setup_agent_selection(&cfg, &setup_options)?;
+            cfg.validate_and_warn_for_agents(&effective_agents)?;
+            be.setup(&cfg, &setup_options)
         }
         Commands::Start {
             name,
@@ -1213,7 +1228,7 @@ pub fn run() -> Result<()> {
             guest_env: _,
             forward_port: forward_ports,
         } => {
-            cfg.validate_and_warn()?;
+            cfg.validate_host_only_and_warn()?;
             if raw_args_use_deprecated_no_claude(&raw_args) {
                 tracing::warn!(
                     "--no-claude is deprecated and will be removed in a future release; use --no-agents"
@@ -1315,25 +1330,11 @@ pub fn run() -> Result<()> {
             no_agents,
         ),
         Commands::Agent {
-            action:
-                AgentAction::Update {
-                    name,
-                    claude,
-                    codex,
-                    grok,
-                    check,
-                    yes,
-                },
-        } => cmd_agent_update(
-            &be,
-            &cfg,
-            name.as_ref(),
-            &AgentUpdateOpts {
-                selection: commands::AgentSelection::from_flags(claude, codex, grok),
-                check,
-                yes,
-            },
-        ),
+            action: AgentAction::Update { name, agent },
+        } => cmd_agent_update(&be, &cfg, name.as_ref(), &AgentSelection::new(agent)),
+        Commands::Agent {
+            action: AgentAction::Status { name, agent },
+        } => cmd_agent_status(&be, &cfg, name.as_ref(), &AgentSelection::new(agent)),
         Commands::Model { name, action } => {
             cmd_model(&be, &cfg, name.as_ref(), action.map(Into::into))
         }
@@ -1568,6 +1569,33 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("expected parse failure"),
         }
+    }
+
+    #[test]
+    fn destroy_all_conflicts_with_a_named_instance() {
+        for args in [
+            ["destroy", "example", "--all"],
+            ["destroy", "--all", "example"],
+        ] {
+            assert_eq!(
+                parse_err(&args).kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(matches!(
+            parse(&["destroy", "--all"]).command,
+            super::Commands::Destroy {
+                name: None,
+                all: true
+            }
+        ));
+        assert!(matches!(
+            parse(&["destroy", "example"]).command,
+            super::Commands::Destroy {
+                name: Some(_),
+                all: false
+            }
+        ));
     }
 
     #[test]
@@ -1864,18 +1892,12 @@ mod tests {
     }
 
     #[test]
-    fn agent_update_parses_name_and_flags() {
-        let cli = parse(&["agent", "update", "myvm", "--codex", "--check"]);
+    fn agent_update_parses_name_and_repeatable_selector() {
+        let cli = parse(&[
+            "agent", "update", "myvm", "--agent", "codex", "--agent", "claude",
+        ]);
         let super::Commands::Agent {
-            action:
-                super::AgentAction::Update {
-                    name,
-                    claude,
-                    codex,
-                    grok,
-                    check,
-                    yes,
-                },
+            action: super::AgentAction::Update { name, agent },
         } = cli.command
         else {
             panic!("expected Agent::Update variant");
@@ -1884,44 +1906,56 @@ mod tests {
             name.as_ref().map(super::config::InstanceName::as_str),
             Some("myvm")
         );
-        assert!(!claude);
-        assert!(codex);
-        assert!(!grok);
-        assert!(check);
-        assert!(!yes);
+        assert_eq!(agent, vec![super::Agent::Codex, super::Agent::Claude]);
     }
 
     #[test]
-    fn agent_update_defaults_are_all_false() {
+    fn agent_update_defaults_to_empty_selector() {
         let cli = parse(&["agent", "update"]);
         let super::Commands::Agent {
-            action:
-                super::AgentAction::Update {
-                    name,
-                    claude,
-                    codex,
-                    grok,
-                    check,
-                    yes,
-                },
+            action: super::AgentAction::Update { name, agent },
         } = cli.command
         else {
             panic!("expected Agent::Update variant");
         };
         assert!(name.is_none());
-        assert!(!claude && !codex && !grok && !check && !yes);
+        assert!(agent.is_empty());
     }
 
     #[test]
-    fn agent_update_yes_short_flag_parses() {
-        let cli = parse(&["agent", "update", "-y"]);
+    fn agent_status_parses_name_and_selector() {
+        let cli = parse(&["agent", "status", "myvm", "--agent", "grok"]);
         let super::Commands::Agent {
-            action: super::AgentAction::Update { yes, .. },
+            action: super::AgentAction::Status { name, agent },
         } = cli.command
         else {
-            panic!("expected Agent::Update variant");
+            panic!("expected Agent::Status variant");
         };
-        assert!(yes);
+        assert_eq!(
+            name.as_ref().map(super::config::InstanceName::as_str),
+            Some("myvm")
+        );
+        assert_eq!(agent, vec![super::Agent::Grok]);
+    }
+
+    #[test]
+    fn agent_update_rejects_removed_flags() {
+        for flag in ["--claude", "--codex", "--grok", "--check", "--yes", "-y"] {
+            let err = parse_err(&["agent", "update", flag]);
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_commands_reject_unknown_selector() {
+        for action in ["update", "status"] {
+            let err = parse_err(&["agent", action, "--agent", "unknown"]);
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{action}");
+        }
     }
 
     #[test]
@@ -2719,15 +2753,10 @@ mod tests {
     }
 
     #[test]
-    fn up_accepts_leading_underscore_instance_name() {
-        let cli = parse(&["up", "--name", "_worker"]);
-        let super::Commands::Up { name, .. } = cli.command else {
-            panic!("expected Up variant");
-        };
-        assert_eq!(
-            name.as_ref().map(super::config::InstanceName::as_str),
-            Some("_worker")
-        );
+    fn up_rejects_leading_underscore_instance_name() {
+        let err = parse_err(&["up", "--name", "_worker"]);
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("invalid character '_'"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ mod profiles;
 mod proxy;
 
 pub(crate) use admin::{UninstallOpts, cmd_init, cmd_uninstall, cmd_validate};
-pub(crate) use agent::{AgentSelection, AgentUpdateOpts, cmd_agent_update};
+pub(crate) use agent::{Agent, AgentSelection, cmd_agent_status, cmd_agent_update};
 pub(crate) use github::cmd_github;
 pub(crate) use lifecycle::{
     AgentKind, ProfileImageTarget, ProjectTransport, ReprovisionOpts, ResizeOpts, RestoreMode,
@@ -61,7 +61,6 @@ fn purge_all_data(be: &backend::PlatformBackend, cfg: &config::CoopConfig) -> Re
         if let Ok(target) = be.ssh_target(cfg, inst) {
             port_forward::teardown_ssh_forwards(inst, &target);
         }
-        crate::proxy::stop(inst);
         be.destroy_instance(cfg, inst)?;
         workspace::remove_ssh_config(inst)?;
     }

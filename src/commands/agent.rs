@@ -1,10 +1,10 @@
-//! `coop agent update` — refresh the coding-agent binaries inside a running VM.
+//! `coop agent update` / `status` — maintain coding agents inside a running VM.
 //!
 //! The three agents are installed "latest at build time" during `coop setup`, so
 //! they go stale in long-running VMs and in VMs created from an old image.
-//! This command updates them in place against a *running* instance, without
-//! rebuilding the golden image (`coop setup --rebuild` remains the path for
-//! refreshing the image itself).
+//! `agent update` refreshes them in place against a *running* instance without
+//! rebuilding the golden image; `agent status` only reports their versions.
+//! `coop setup --rebuild` remains the path for refreshing the image itself.
 //!
 //! The agents differ in how they update, and the difference is encoded in
 //! [`UpdateStrategy`] so no caller can run the wrong one:
@@ -13,66 +13,40 @@
 //!   installer wrapper ([`guest::SCRIPT_CODEX`]) with `COOP_FORCE_INSTALL=1`
 //!   to refresh the package or migrate an older direct-binary installation.
 //!   The guest user can also run `codex update` directly.
-//! - **Claude Code** lives in the guest user's `~/.local/bin` and already
-//!   auto-updates in the background. `coop agent update --claude` just runs
-//!   `claude update` synchronously as the guest user — a convenience, not a
-//!   fix.
-//! - **Grok Build** lives in the guest user's `~/.grok/bin` and already
-//!   auto-updates in the background. `coop agent update --grok` runs
-//!   `grok update` synchronously as the guest user.
+//! - **Claude Code** lives in the guest user's `~/.local/bin`.
+//!   `coop agent update --agent claude` runs `claude update` as the guest user.
+//! - **Grok Build** lives in the guest user's `~/.grok/bin`.
+//!   `coop agent update --agent grok` runs `grok update` as the guest user.
+//!
+//! Both tools support automatic updates, but coop does not inspect their
+//! settings or verify that a background update succeeded.
 
 use std::io::Write as _;
 
 use anyhow::{Context, Result, bail};
 use semver::Version;
 
+pub(crate) use crate::agents::AgentId as Agent;
 use crate::backend::{self, SshSession};
 use crate::paths::GuestPath;
 use crate::remote_command::RemoteCommand;
-use crate::{config, guest, prompt, update};
+use crate::{config, guest, update};
 
 use super::{prepare_session_from_target, resolve_running};
-
-/// Options for `coop agent update`, parsed from the CLI flags.
-pub(crate) struct AgentUpdateOpts {
-    pub selection: AgentSelection,
-    pub check: bool,
-    pub yes: bool,
-}
 
 /// The `openai/codex` release feed coop compares the guest binary against.
 const CODEX_REPO: &str = "openai/codex";
 
 // ── Domain types ──────────────────────────────────────────────
 
-/// A coding agent coop can update inside the guest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Agent {
-    Claude,
-    Codex,
-    Grok,
-}
-
-impl Agent {
-    /// Human-facing label used in prompts, reports, and errors.
-    fn display(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-            Self::Grok => "Grok Build",
-        }
-    }
-
-    /// How this agent's binary is refreshed inside the guest. The
-    /// root-vs-user asymmetry lives here so a caller can't run Claude's
-    /// or Grok's self-update as root or Codex's reinstall without sudo.
-    fn strategy(self) -> UpdateStrategy {
-        match self {
-            Self::Claude | Self::Grok => UpdateStrategy::SelfUpdate,
-            Self::Codex => UpdateStrategy::ReinstallAsRoot {
-                script: guest::SCRIPT_CODEX,
-            },
-        }
+/// Keep update mechanics local to maintenance; image capabilities share only
+/// the agent identity, never a guest command string.
+fn strategy(agent: Agent) -> UpdateStrategy {
+    match agent {
+        Agent::Claude | Agent::Grok => UpdateStrategy::SelfUpdate,
+        Agent::Codex => UpdateStrategy::ReinstallAsRoot {
+            script: guest::SCRIPT_CODEX,
+        },
     }
 }
 
@@ -85,35 +59,49 @@ enum UpdateStrategy {
     SelfUpdate,
 }
 
-/// Which agents a single `coop agent update` invocation targets. No
+/// Which agents a single `coop agent` invocation targets. No
 /// construction can represent "update nothing", so [`agents`](Self::agents)
 /// is always non-empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentSelection {
-    agents: &'static [Agent],
+    agents: Vec<Agent>,
+    explicit: bool,
 }
 
 impl AgentSelection {
-    /// Map the CLI booleans to a selection. Selection is additive: no
-    /// flag, or every flag, means every agent.
-    pub(crate) fn from_flags(claude: bool, codex: bool, grok: bool) -> Self {
-        Self {
-            agents: match (claude, codex, grok) {
-                (false, false, false) | (true, true, true) => {
-                    &[Agent::Claude, Agent::Codex, Agent::Grok]
-                }
-                (true, false, false) => &[Agent::Claude],
-                (false, true, false) => &[Agent::Codex],
-                (false, false, true) => &[Agent::Grok],
-                (true, true, false) => &[Agent::Claude, Agent::Codex],
-                (true, false, true) => &[Agent::Claude, Agent::Grok],
-                (false, true, true) => &[Agent::Codex, Agent::Grok],
-            },
+    /// Build a canonical non-empty selection. An omitted `--agent` is narrowed
+    /// to the VM image by `for_instance`; repeated selectors are deduplicated.
+    pub(crate) fn new(mut agents: Vec<Agent>) -> Self {
+        let explicit = !agents.is_empty();
+        if agents.is_empty() {
+            agents.extend(Agent::ALL);
         }
+        agents.sort_unstable();
+        agents.dedup();
+        Self { agents, explicit }
     }
 
-    fn agents(self) -> &'static [Agent] {
-        self.agents
+    fn agents(&self) -> &[Agent] {
+        &self.agents
+    }
+
+    fn for_instance(&self, inst: &config::Instance) -> Result<Self> {
+        let installed = inst.agents()?;
+        if !self.explicit {
+            return Ok(Self::new(installed.iter().collect()));
+        }
+        for agent in &self.agents {
+            if !installed.contains(*agent) {
+                bail!(
+                    "Image '{}' for VM '{}' does not include {}; choose an installed agent or restore from an image built with `--agent {}`",
+                    inst.image,
+                    inst.name,
+                    agent.display(),
+                    agent.name()
+                );
+            }
+        }
+        Ok(self.clone())
     }
 }
 
@@ -169,19 +157,18 @@ enum UpdateOutcome {
     },
 }
 
-/// Version-comparison result for `--check`, never a sentinel.
+/// Version-comparison result for the status report, never a sentinel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckStatus {
     UpToDate,
     UpdateAvailable,
-    /// Claude Code and Grok Build update themselves in the background —
-    /// coop does not track a "latest" for them.
-    AutoUpdates,
+    /// Coop does not look up a latest release for Claude Code or Grok Build.
+    LatestNotChecked,
     /// Installed or latest version could not be determined.
     Unknown,
 }
 
-/// One row of the `--check` report.
+/// One row of the status report.
 struct CheckRow {
     agent: Agent,
     installed: Option<AgentVersion>,
@@ -195,43 +182,34 @@ pub(crate) fn cmd_agent_update(
     be: &backend::PlatformBackend,
     cfg: &config::CoopConfig,
     name: Option<&config::InstanceName>,
-    opts: &AgentUpdateOpts,
+    selection: &AgentSelection,
 ) -> Result<()> {
-    // Resolve the running instance once (a stopped/missing one errors here
-    // with the shared "not running" guidance), then build the SSH session
-    // from it — this mirrors `open_ssh_session` but keeps the instance name
-    // for the confirmation prompt and messages without a second lookup.
-    let running = resolve_running(be, cfg, name)?;
-    let inst_name = running.instance().name.to_string();
-    let (inst, target) = running.into_parts();
-    let session = prepare_session_from_target(cfg, &inst, target)?;
-
-    if opts.check {
-        return run_check(&session, opts.selection);
-    }
-
-    if !opts.yes
-        && !prompt::confirm(&format!(
-            "Update {} in '{inst_name}' to the latest version?",
-            selection_phrase(opts.selection),
-        ))?
-    {
-        tracing::info!("Update cancelled");
-        return Ok(());
-    }
-
-    run_updates(&session, opts.selection)
+    let (session, selection) = agent_session(be, cfg, name, selection)?;
+    run_updates(&session, &selection)
 }
 
-/// Comma/and-joined agent names for the confirmation prompt.
-fn selection_phrase(selection: AgentSelection) -> String {
-    let labels: Vec<&str> = selection.agents().iter().map(|a| a.display()).collect();
-    match labels.as_slice() {
-        [] => unreachable!("AgentSelection is never empty"),
-        [one] => (*one).to_string(),
-        [a, b] => format!("{a} and {b}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
-    }
+pub(crate) fn cmd_agent_status(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    name: Option<&config::InstanceName>,
+    selection: &AgentSelection,
+) -> Result<()> {
+    let (session, selection) = agent_session(be, cfg, name, selection)?;
+    run_check(&session, &selection)
+}
+
+/// Resolve the running instance once (a stopped/missing one errors with the
+/// shared "not running" guidance), then prepare its SSH session.
+fn agent_session(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    name: Option<&config::InstanceName>,
+    selection: &AgentSelection,
+) -> Result<(SshSession, AgentSelection)> {
+    let running = resolve_running(be, cfg, name)?;
+    let selection = selection.for_instance(running.instance())?;
+    let (inst, target) = running.into_parts();
+    Ok((prepare_session_from_target(cfg, &inst, target)?, selection))
 }
 
 // ── Update path ───────────────────────────────────────────────
@@ -239,20 +217,13 @@ fn selection_phrase(selection: AgentSelection) -> String {
 /// Update every selected agent, printing each result. Continues past a
 /// per-agent failure and returns an error only after all have run, so a
 /// multi-agent update reports every outcome even when one fails.
-fn run_updates(session: &SshSession, selection: AgentSelection) -> Result<()> {
+fn run_updates(session: &SshSession, selection: &AgentSelection) -> Result<()> {
     let out = &mut std::io::stdout();
     let mut failed = false;
     for &agent in selection.agents() {
         match update_one(session, agent) {
             Ok(outcome) => {
                 writeln!(out, "{}", outcome_line(agent, &outcome))?;
-                if matches!(agent, Agent::Claude | Agent::Grok) {
-                    writeln!(
-                        out,
-                        "  note: {} also auto-updates in the background.",
-                        agent.display()
-                    )?;
-                }
             }
             Err(e) => {
                 failed = true;
@@ -269,7 +240,7 @@ fn run_updates(session: &SshSession, selection: AgentSelection) -> Result<()> {
 /// Update a single agent and verify the result by re-reading its version.
 fn update_one(session: &SshSession, agent: Agent) -> Result<UpdateOutcome> {
     let before = capture_version(session, agent);
-    match agent.strategy() {
+    match strategy(agent) {
         UpdateStrategy::ReinstallAsRoot { script } => reinstall_as_root(session, script)
             .with_context(|| format!("failed to reinstall {}", agent.display()))?,
         UpdateStrategy::SelfUpdate => {
@@ -317,11 +288,11 @@ fn self_update(session: &SshSession, agent: Agent) -> Result<()> {
         .exec(RemoteCommand::new().arg(bin).literal(" update"))
 }
 
-// ── Check path ────────────────────────────────────────────────
+// ── Status path ───────────────────────────────────────────────
 
 /// Report installed-vs-latest versions for the selected agents. Mutates
 /// nothing; degrades to `Unknown` when a version can't be determined.
-fn run_check(session: &SshSession, selection: AgentSelection) -> Result<()> {
+fn run_check(session: &SshSession, selection: &AgentSelection) -> Result<()> {
     let rows: Vec<CheckRow> = selection
         .agents()
         .iter()
@@ -351,7 +322,7 @@ fn check_row(session: &SshSession, agent: Agent) -> CheckRow {
 }
 
 /// Best-effort lookup of the newest Codex release tag. Network failures
-/// degrade to `None` (reported as `Unknown`) rather than aborting the check.
+/// degrade to `None` (reported as `Unknown`) rather than aborting the status report.
 fn codex_latest() -> Option<AgentVersion> {
     match update::latest_release_tag(CODEX_REPO) {
         Ok(tag) => AgentVersion::parse(&tag).ok(),
@@ -369,7 +340,7 @@ fn check_status(
     latest: Option<&AgentVersion>,
 ) -> CheckStatus {
     match agent {
-        Agent::Claude | Agent::Grok => CheckStatus::AutoUpdates,
+        Agent::Claude | Agent::Grok => CheckStatus::LatestNotChecked,
         Agent::Codex => match (installed, latest) {
             (Some(i), Some(l)) if i < l => CheckStatus::UpdateAvailable,
             (Some(_), Some(_)) => CheckStatus::UpToDate,
@@ -397,7 +368,7 @@ fn outcome_line(agent: Agent, outcome: &UpdateOutcome) -> String {
     }
 }
 
-/// Build the `--check` report lines: one aligned row per agent.
+/// Build the `agent status` report lines: one aligned row per agent.
 fn check_report(rows: &[CheckRow]) -> Vec<String> {
     rows.iter().map(check_line).collect()
 }
@@ -416,13 +387,10 @@ fn check_line(row: &CheckRow) -> String {
                 .map_or_else(|| "?".to_string(), AgentVersion::to_string);
             (
                 format!("{installed} → {latest}"),
-                "update available — run: coop agent update --codex".to_string(),
+                "update available — run: coop agent update --agent codex".to_string(),
             )
         }
-        CheckStatus::AutoUpdates => (
-            installed,
-            "up to date (auto-updates in background)".to_string(),
-        ),
+        CheckStatus::LatestNotChecked => (installed, "latest version not checked".to_string()),
         CheckStatus::Unknown => (installed, "could not determine latest version".to_string()),
     };
     let label = row.agent.display();
@@ -462,79 +430,81 @@ mod tests {
     // ── selection ──────────────────────────────────────────────
 
     #[test]
-    fn from_flags_maps_every_combination() {
+    fn empty_selection_defaults_to_every_agent() {
         assert_eq!(
-            AgentSelection::from_flags(true, false, false).agents(),
-            &[Agent::Claude]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(false, true, false).agents(),
-            &[Agent::Codex]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(false, false, true).agents(),
-            &[Agent::Grok]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(false, false, false).agents(),
+            AgentSelection::new(Vec::new()).agents(),
             &[Agent::Claude, Agent::Codex, Agent::Grok]
         );
+    }
+
+    #[test]
+    fn selection_is_sorted_and_deduplicated() {
         assert_eq!(
-            AgentSelection::from_flags(true, true, true).agents(),
-            &[Agent::Claude, Agent::Codex, Agent::Grok]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(true, true, false).agents(),
-            &[Agent::Claude, Agent::Codex]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(true, false, true).agents(),
-            &[Agent::Claude, Agent::Grok]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(false, true, true).agents(),
+            AgentSelection::new(vec![Agent::Grok, Agent::Codex, Agent::Grok]).agents(),
             &[Agent::Codex, Agent::Grok]
         );
     }
 
     #[test]
-    fn agents_is_never_empty_and_pairs_list_two() {
-        assert!(
-            !AgentSelection::from_flags(false, false, false)
-                .agents()
-                .is_empty()
-        );
+    fn explicit_single_selection_is_preserved() {
         assert_eq!(
-            AgentSelection::from_flags(true, false, false).agents(),
+            AgentSelection::new(vec![Agent::Claude]).agents(),
             &[Agent::Claude]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(false, true, false).agents(),
-            &[Agent::Codex]
-        );
-        assert_eq!(
-            AgentSelection::from_flags(true, true, false).agents().len(),
-            2
         );
     }
 
     #[test]
-    fn selection_phrase_joins_with_and() {
+    fn instance_selection_defaults_to_image_and_rejects_absent_agent() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let inst = config::Instance {
+            name: config::InstanceName::new("codex-only").unwrap(),
+            index: config::InstanceIndex::new(0).unwrap(),
+            dir: root.path().to_path_buf(),
+            image: config::ImageName::new("codex-only").unwrap(),
+            firecracker_control: config::FirecrackerControlMode::Vsock,
+        };
+        inst.save().unwrap();
         assert_eq!(
-            selection_phrase(AgentSelection::from_flags(true, false, false)),
-            "Claude Code"
+            AgentSelection::new(Vec::new())
+                .for_instance(&inst)
+                .unwrap()
+                .agents(),
+            &Agent::ALL
+        );
+
+        let mut template: crate::setup::TemplateConfig =
+            serde_json::from_value(serde_json::json!({
+                "version": crate::setup::TEMPLATE_VERSION,
+                "created": "2026-01-01T00:00:00Z",
+                "install_script_hash": crate::sha256_hash::Sha256Hash::of("fixture"),
+                "profiles": [],
+                "extra_packages": [],
+                "post_install_hash": null,
+            }))
+            .unwrap();
+        template.agents = crate::agents::AgentSet::new(vec![Agent::Codex]).unwrap();
+        inst.set_source_template(template).unwrap();
+
+        assert_eq!(
+            AgentSelection::new(Vec::new())
+                .for_instance(&inst)
+                .unwrap()
+                .agents(),
+            &[Agent::Codex]
         );
         assert_eq!(
-            selection_phrase(AgentSelection::from_flags(false, true, false)),
-            "Codex"
+            AgentSelection::new(vec![Agent::Codex])
+                .for_instance(&inst)
+                .unwrap()
+                .agents(),
+            &[Agent::Codex]
         );
-        assert_eq!(
-            selection_phrase(AgentSelection::from_flags(true, true, false)),
-            "Claude Code and Codex"
-        );
-        assert_eq!(
-            selection_phrase(AgentSelection::from_flags(false, false, false)),
-            "Claude Code, Codex, and Grok Build"
+        assert!(
+            AgentSelection::new(vec![Agent::Claude])
+                .for_instance(&inst)
+                .unwrap_err()
+                .to_string()
+                .contains("does not include Claude Code")
         );
     }
 
@@ -580,18 +550,18 @@ mod tests {
     // ── check classification ───────────────────────────────────
 
     #[test]
-    fn claude_always_reports_auto_updates() {
+    fn claude_latest_is_not_checked() {
         assert_eq!(
             check_status(Agent::Claude, Some(&ver("1.2.3")), None),
-            CheckStatus::AutoUpdates
+            CheckStatus::LatestNotChecked
         );
     }
 
     #[test]
-    fn grok_reports_auto_updates() {
+    fn grok_latest_is_not_checked() {
         assert_eq!(
             check_status(Agent::Grok, Some(&ver("1.0.24")), None),
-            CheckStatus::AutoUpdates
+            CheckStatus::LatestNotChecked
         );
     }
 
@@ -639,7 +609,7 @@ mod tests {
         };
         let line = check_line(&row);
         assert!(line.contains("0.4.1 → 0.5.0"), "{line}");
-        assert!(line.contains("coop agent update --codex"), "{line}");
+        assert!(line.contains("coop agent update --agent codex"), "{line}");
     }
 
     #[test]
@@ -657,31 +627,35 @@ mod tests {
     }
 
     #[test]
-    fn check_line_auto_updates_notes_background() {
+    fn check_line_claude_does_not_claim_auto_update() {
         let row = CheckRow {
             agent: Agent::Claude,
             installed: Some(ver("1.2.3")),
             latest: None,
-            status: CheckStatus::AutoUpdates,
+            status: CheckStatus::LatestNotChecked,
         };
         let line = check_line(&row);
         assert!(line.contains("Claude Code"), "{line}");
         assert!(line.contains("1.2.3"), "{line}");
-        assert!(line.contains("auto-updates in background"), "{line}");
+        assert!(line.contains("latest version not checked"), "{line}");
+        assert!(!line.contains("auto-update"), "{line}");
+        assert!(!line.contains("up to date"), "{line}");
     }
 
     #[test]
-    fn check_line_auto_updates_names_grok_build() {
+    fn check_line_grok_does_not_claim_auto_update() {
         let row = CheckRow {
             agent: Agent::Grok,
             installed: Some(ver("1.0.24")),
             latest: None,
-            status: CheckStatus::AutoUpdates,
+            status: CheckStatus::LatestNotChecked,
         };
         let line = check_line(&row);
         assert!(line.contains("Grok Build"), "{line}");
         assert!(line.contains("1.0.24"), "{line}");
-        assert!(line.contains("auto-updates in background"), "{line}");
+        assert!(line.contains("latest version not checked"), "{line}");
+        assert!(!line.contains("auto-update"), "{line}");
+        assert!(!line.contains("up to date"), "{line}");
     }
 
     #[test]
@@ -704,7 +678,7 @@ mod tests {
                 agent: Agent::Claude,
                 installed: Some(ver("1.2.3")),
                 latest: None,
-                status: CheckStatus::AutoUpdates,
+                status: CheckStatus::LatestNotChecked,
             },
             CheckRow {
                 agent: Agent::Codex,
@@ -716,7 +690,7 @@ mod tests {
                 agent: Agent::Grok,
                 installed: Some(ver("1.0.24")),
                 latest: None,
-                status: CheckStatus::AutoUpdates,
+                status: CheckStatus::LatestNotChecked,
             },
         ];
         let lines = check_report(&rows);
@@ -762,11 +736,11 @@ mod tests {
     #[test]
     fn strategy_matches_agent_asymmetry() {
         assert!(matches!(
-            Agent::Codex.strategy(),
+            strategy(Agent::Codex),
             UpdateStrategy::ReinstallAsRoot { .. }
         ));
         assert!(matches!(
-            Agent::Claude.strategy(),
+            strategy(Agent::Claude),
             UpdateStrategy::SelfUpdate
         ));
     }

@@ -62,8 +62,7 @@ coop/
 │   └── commands/           # one module per command domain (see below)
 ├── coop-proxy/             # separate binary crate: credential injection, policy, TLS, jail
 ├── scripts/guest/          # guest-image provisioning scripts (embedded at build)
-├── guest/init.sh           # guest first-boot init
-├── tests/                  # integration test scripts (see AGENTS.md "Before committing")
+├── tests/                  # integration test scripts (see docs/testing.md)
 ├── fuzz/                   # cargo-fuzz targets (own workspace)
 └── docs/                   # this tree
 ```
@@ -150,8 +149,8 @@ shared SSH consumer continues through the same vsock target.
 An instance operation lock is held from the stopped-state probe through disk
 resize, commit, or restore. Start, stop, and destroy acquire the same bounded
 lock. Its file is a sibling of the instance directory, so directory removal
-does not replace the lock inode. Allocation releases its directory lock before
-any instance operation lock is acquired.
+does not replace the lock inode. Allocation reserves the new name’s provisioning lock without waiting before
+publishing the instance. It releases its directory lock before boot.
 
 ## Command dispatch
 
@@ -173,7 +172,7 @@ any instance operation lock is acquired.
 
 The `commands/` submodules own the domains: `lifecycle.rs` (up/start/shell/
 exec/stop/destroy/status/list/resize/commit/restore),
-`profiles.rs` (+ images), `agent.rs` (`coop agent update`),
+`profiles.rs` (+ images), `agent.rs` (`coop agent update` / `status`),
 `model.rs` (`coop model`), `proxy.rs` (`coop proxy`), `github.rs`,
 `admin.rs` (init/validate/uninstall), and `json.rs` (machine-readable `--json` output types). `commands/mod.rs`
 re-exports the dispatch surface and holds cross-domain helpers
@@ -203,7 +202,7 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    allowlisted config files and a managed `settings.json`, and on first boot
    install the *delta* of marketplaces/plugins/MCP servers not already baked
    into the golden image.
-6. **Workspace** — `--workspace` copies via rsync; `--git-repo` clones inside
+6. **Workspace** — `coop up DIR` copies via rsync by default; `--git-repo` clones inside
    the guest; mounts are live on Lima and rsync'd on Firecracker. Persist
    `WorkspaceState`.
 7. **Creation hooks** — select a recipe before first boot and persist it in
