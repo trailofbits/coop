@@ -844,7 +844,7 @@ print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective
     else
         fail "image JSON records only Codex" "$HARNESS_ERR"
     fi
-    if coop setup -y --image "$image" "${setup_args[@]}" && coop images --json \
+    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]}" && coop images --json \
         && printf '%s' "$HARNESS_OUT" | python3 -c '
 import json, sys
 images = json.load(sys.stdin)
@@ -881,7 +881,7 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || addresses=""
         if [[ "$guest_name" == "coop-$vm" && -n "$expected_ip" \
             && "$addresses" == "$expected_ip/24" ]] \
-            && guest_exec test -f /etc/systemd/system/systemd-networkd.service.d/coop-instance.conf; then
+            && guest_exec systemctl is-enabled --quiet coop-instance-network.service; then
             pass "builder image applies instance IP and hostname inside the guest"
         else
             fail "builder image applies instance IP and hostname inside the guest" \
@@ -898,7 +898,12 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
     fi
     if [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]] \
         && [[ "$(guest_exec id -un)" == vscode ]] \
-        && guest_exec python3 --version >/dev/null; then
+        && guest_exec dpkg-query -W python3-pip python3-venv >/dev/null \
+        && python3 - "$HOME/.coop/images/$image/template-config.json" <<'PY'
+import json, sys
+assert "python" in json.load(open(sys.argv[1]))["profiles"]
+PY
+    then
         pass "builder image preserves alternate user and Python profile"
     elif [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]]; then
         fail "builder image preserves alternate user and Python profile" "$(guest_stderr)"
@@ -974,6 +979,26 @@ wait_for_builder_pid() {
     return 1
 }
 
+wait_for_builder_hold() {
+    local name="$1" setup_pid="$2" output="$3"
+    for _ in {1..240}; do
+        if [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] \
+            && grep -q 'Builder test hold after Firecracker start' "$output" \
+            && kill -0 "$setup_pid" 2>/dev/null; then
+            return 0
+        fi
+        kill -0 "$setup_pid" 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
+}
+
+published_image_unchanged() {
+    local image_dir="$1" inode="$2" config_hash="$3"
+    [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" == "$inode" \
+        && "$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)" == "$config_hash" ]]
+}
+
 test_builder_failure_recovery() {
     [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]] || return 0
     echo ""
@@ -987,33 +1012,61 @@ test_builder_failure_recovery() {
     original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
     original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
 
-    printf '#!/bin/bash\nexit 23\n' > "$tmpdir/builder-fail.sh"
+    printf '#!/bin/bash\necho COOP_BUILDER_EXPECTED_FAILURE\nexit 23\n' > "$tmpdir/builder-fail.sh"
     if coop_fails setup -y --image "$image" --agent codex --rebuild \
         --post-install "$tmpdir/builder-fail.sh" \
+        && [[ "$HARNESS_OUT" == *COOP_BUILDER_EXPECTED_FAILURE* ]] \
         && builder_artifacts_absent "$name"; then
         pass "failed builder provisioner tears down VM and TAP"
     else
         fail "failed builder provisioner tears down VM and TAP" "$HARNESS_ERR"
     fi
-    if [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" == "$original_inode" \
-        && "$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)" == "$original_config" ]]; then
+    if published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
         pass "failed builder leaves published image and metadata intact"
     else
         fail "failed builder leaves published image and metadata intact"
     fi
 
-    if coop_fails setup -y --image "$image" --agent codex --rebuild --builder-timeout 1s \
-        && builder_artifacts_absent "$name"; then
-        pass "builder timeout tears down VM and TAP"
+    printf '#!/bin/bash\nexit 0\n' > "$tmpdir/builder-early-exit.sh"
+    if coop_fails setup -y --image "$image" --agent codex --rebuild \
+        --post-install "$tmpdir/builder-early-exit.sh" \
+        && [[ "$HARNESS_ERR" == *"provisioning or listener repair exited"* ]] \
+        && builder_artifacts_absent "$name" \
+        && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+        pass "early successful exit cannot publish an unfinalized builder image"
     else
-        fail "builder timeout tears down VM and TAP" "$HARNESS_ERR"
+        fail "early successful exit cannot publish an unfinalized builder image" "$HARNESS_ERR"
     fi
 
-    "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+    local timeout_output="$tmpdir/builder-timeout.log" setup_pid timeout_status=0
+    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
+        --image "$image" --agent codex --rebuild --builder-timeout 90s \
+        >"$timeout_output" 2>&1 &
+    setup_pid=$!
+    local saw_timeout_hold=0
+    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" && saw_timeout_hold=1
+    for _ in {1..150}; do
+        kill -0 "$setup_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$setup_pid" 2>/dev/null; then
+        kill -KILL "$setup_pid" 2>/dev/null || true
+    fi
+    wait "$setup_pid" 2>/dev/null || timeout_status=$?
+    if [[ "$saw_timeout_hold" == 1 && "$timeout_status" -ne 0 ]] \
+        && grep -q 'Builder deadline expired during test hold' "$timeout_output" \
+        && builder_artifacts_absent "$name" \
+        && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+        pass "live builder timeout tears down VM and TAP"
+    else
+        fail "live builder timeout tears down VM and TAP" "missing live hold, deadline error, or cleanup"
+    fi
+
+    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
         --rebuild >"$tmpdir/builder-interrupt.log" 2>&1 &
-    local setup_pid=$!
-    if wait_for_builder_pid "$name"; then
-        kill -TERM "$setup_pid" 2>/dev/null || true
+    setup_pid=$!
+    if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-interrupt.log" \
+        && kill -TERM "$setup_pid" 2>/dev/null; then
         for _ in {1..120}; do
             kill -0 "$setup_pid" 2>/dev/null || break
             sleep 1
@@ -1023,7 +1076,10 @@ test_builder_failure_recovery() {
         fi
         local interrupted_status=0
         wait "$setup_pid" 2>/dev/null || interrupted_status=$?
-        if [[ "$interrupted_status" -ne 0 ]] && builder_artifacts_absent "$name"; then
+        if [[ "$interrupted_status" -ne 0 ]] \
+            && grep -q 'Interrupted by signal' "$tmpdir/builder-interrupt.log" \
+            && builder_artifacts_absent "$name" \
+            && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
             pass "handled interruption tears down builder"
         else
             fail "handled interruption tears down builder" "builder artifacts remain"
@@ -1034,14 +1090,15 @@ test_builder_failure_recovery() {
         fail "handled interruption reaches a running builder" "builder PID did not appear"
     fi
 
-    "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+    COOP_TEST_BUILDER_HOLD_AFTER_START=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
         --rebuild >"$tmpdir/builder-hard-kill.log" 2>&1 &
     setup_pid=$!
-    if wait_for_builder_pid "$name"; then
-        kill -KILL "$setup_pid" 2>/dev/null || true
+    if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-hard-kill.log" \
+        && kill -KILL "$setup_pid" 2>/dev/null; then
         wait "$setup_pid" 2>/dev/null || true
         if coop_fails setup -y --image "$image" --agent codex --rebuild --builder-timeout 1s \
-            && builder_artifacts_absent "$name"; then
+            && builder_artifacts_absent "$name" \
+            && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
             pass "retry reclaims hard-interrupted builder before allocating a new one"
         else
             fail "retry reclaims hard-interrupted builder before allocating a new one" "$HARNESS_ERR"

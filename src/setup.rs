@@ -2920,11 +2920,27 @@ fn install_guest_packages_in_builder(
         eprintln!("  Starting temporary Firecracker builder VM...");
         reflink_copy(staging, &builder.rootfs_path())?;
         prepare_builder_image(&builder)?;
-        crate::network::setup_tap(&cfg.network, &builder)?;
+        let network_deadline = started
+            .checked_add(deadline)
+            .context("Builder deadline exceeds monotonic clock range")?;
+        crate::network::setup_builder_tap(&cfg.network, &builder, network_deadline)?;
 
         let vm = crate::vm::FirecrackerVm::new_builder(cfg, &builder);
         vm.configure()?;
         let _running = vm.start()?;
+        if std::env::var("COOP_TEST_BUILDER_HOLD_AFTER_START").as_deref() == Ok("1") {
+            // The integration suite uses this checkpoint to exercise timeout,
+            // SIGTERM, and SIGKILL with a live VMM rather than a failed setup
+            // prerequisite. It is reachable only through the builder test gate.
+            eprintln!("  Builder test hold after Firecracker start");
+            loop {
+                crate::signal::check_shutdown()?;
+                if started.elapsed() >= deadline {
+                    bail!("Builder deadline expired during test hold");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         // The bootstrap carries only a readiness probe and listener setup;
         // the potentially private recipe is sent after switching to vsock.
         let bootstrap_target = crate::backend::SshTarget::tcp(
@@ -2986,7 +3002,7 @@ fn install_guest_packages_in_builder(
         let provision = RemoteCommand::new()
             .literal("COOP_GUEST_IP=")
             .arg(builder.guest_ip().to_string())
-            .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null && rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
+            .literal(" /bin/bash /root/.coop-builder-recipe.sh </dev/null && test -f /etc/coop-template && test -x /usr/local/libexec/coop-instance-network.sh && systemctl is-enabled --quiet coop-instance-network.service && rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service && printf %s ")
             .arg(FIRECRACKER_VSOCK_SOCKET_UNIT)
             .literal(" > /etc/systemd/system/coop-vsock-ssh.socket && printf %s ")
             .arg(FIRECRACKER_VSOCK_SERVICE_UNIT)
