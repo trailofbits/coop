@@ -3108,21 +3108,34 @@ fn dump_builder_bootstrap_diagnostics(target: &crate::backend::SshTarget, builde
     if let Some(unit) = unit
         && let Ok(journalctl) = SetupTool::Journalctl.resolve()
         && let Ok(command) = SetupTool::Sudo.command()
-        && let Ok(output) = command
-            .arg("--")
-            .arg(journalctl.launch_path())
-            .args([
-                "--no-pager",
-                "--quiet",
-                "--output=cat",
-                "--unit",
-                &unit,
-                "--lines=30",
-            ])
-            .capture_bounded(Duration::from_secs(10), 8192)
-        && !output.is_empty()
+        && let Ok(output) = crate::process_output::run_bounded_tail(
+            &mut command
+                .arg("--")
+                .arg(journalctl.launch_path())
+                .args([
+                    "--no-pager",
+                    "--quiet",
+                    "--output=cat",
+                    "--unit",
+                    &unit,
+                    "--lines=30",
+                ])
+                .build(),
+            crate::process_output::CapturePolicy {
+                stdout_max: 8192,
+                stderr_max: 1024,
+                completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(
+                    10,
+                )),
+            },
+        )
+        && output.status.success()
+        && !output.stdout.is_empty()
     {
-        eprintln!("  Builder bootstrap VMM console (bounded): {output:?}");
+        eprintln!(
+            "  Builder bootstrap VMM console (bounded): {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }
 
