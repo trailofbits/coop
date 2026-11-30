@@ -3029,13 +3029,15 @@ fn wait_builder_bootstrap(
             if status.success() {
                 return Ok(());
             }
-            if builder_ssh_status(
-                target,
-                RemoteCommand::new()
-                    .literal("systemctl is-failed --quiet coop-builder-bootstrap.service"),
-                remaining.min(Duration::from_secs(5)),
-            )
-            .is_ok_and(|status| status.success())
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if !remaining.is_zero()
+                && builder_ssh_status(
+                    target,
+                    RemoteCommand::new()
+                        .literal("systemctl is-failed --quiet coop-builder-bootstrap.service"),
+                    remaining.min(Duration::from_secs(5)),
+                )
+                .is_ok_and(|status| status.success())
             {
                 bail!("Builder bootstrap service failed before its ready marker was written");
             }
