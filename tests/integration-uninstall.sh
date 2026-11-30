@@ -128,8 +128,10 @@ Host github.com
 EOF
 }
 
-# Fresh copy of the binary at $TMPDIR/bin/coop for each test that removes it.
+# Replace the disposable binary even when the previous test preserved it.
+# Policy builds are read-only, so cp cannot overwrite an existing copy.
 fresh_binary() {
+    rm -f "$TMPDIR/bin/coop"
     cp "$STABLE_BIN" "$TMPDIR/bin/coop"
 }
 
