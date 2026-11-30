@@ -3007,7 +3007,7 @@ fn install_guest_packages_in_builder(
             bail!("Sending builder runner exited with {status}");
         }
         let launch = RemoteCommand::new()
-            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=RemainAfterExit=yes --property=StandardOutput=journal --property=StandardError=journal -- /bin/bash /root/.coop-builder-run.sh ")
+            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=RemainAfterExit=yes --property=StandardOutput=null --property=StandardError=null -- /bin/bash /root/.coop-builder-run.sh ")
             .arg(builder.guest_ip().to_string());
         eprintln!("  Provisioning packages inside builder VM...");
         let status = builder_ssh_status(

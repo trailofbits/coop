@@ -1051,10 +1051,14 @@ test_builder_failure_recovery() {
     original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
     original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
 
-    printf '#!/bin/bash\nexit 23\n' > "$tmpdir/builder-fail.sh"
+    printf '#!/bin/bash\necho COOP_BUILDER_OUTPUT_CANARY\necho COOP_BUILDER_ERROR_CANARY >&2\nexit 23\n' > "$tmpdir/builder-fail.sh"
     if coop_fails setup -y --image "$image" --agent codex --rebuild \
         --post-install "$tmpdir/builder-fail.sh" \
         && [[ "$HARNESS_ERR" == *"Builder recipe exited with status 23"* ]] \
+        && [[ "$HARNESS_ERR" != *COOP_BUILDER_OUTPUT_CANARY* \
+            && "$HARNESS_ERR" != *COOP_BUILDER_ERROR_CANARY* \
+            && "$HARNESS_OUT" != *COOP_BUILDER_OUTPUT_CANARY* \
+            && "$HARNESS_OUT" != *COOP_BUILDER_ERROR_CANARY* ]] \
         && builder_artifacts_absent "$name"; then
         pass "failed builder provisioner tears down VM and TAP"
     else

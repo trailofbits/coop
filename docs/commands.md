@@ -180,6 +180,10 @@ coop setup [FLAGS]
 | `--guest-user <name>` | Guest username to bake into the image (default: `ubuntu`). |
 | `--builder-timeout <duration>` | Duration to wait for setup image build commands before timing out. Accepts seconds by default, or `s`, `m`, and `h` suffixes. |
 
+The Linux `--post-install` script runs in its own shell. Its filesystem changes
+remain in the image, while its shell variables, working directory, and `exit 0`
+do not skip the final image marker and cleanup. A nonzero exit fails the build.
+
 Setup confirmations default to no. Empty input, end-of-file, and non-terminal
 stdin decline the action; pass `--yes` for an intentional non-interactive run.
 
