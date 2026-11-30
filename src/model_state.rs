@@ -350,6 +350,16 @@ mod tests {
     // ── ModelState persistence ───────────────────────────────
 
     #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = fake_instance(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.model_state_path()).unwrap();
+
+        let error = ModelState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("default model state"));
+    }
+
+    #[test]
     fn save_and_load_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let inst = fake_instance(tmp.path().to_path_buf());

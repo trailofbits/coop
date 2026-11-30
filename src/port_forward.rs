@@ -39,14 +39,8 @@ impl ForwardsState {
     pub fn save(&self, inst: &Instance) -> Result<()> {
         let path = inst.forwards_state_path();
         if self.forwards.is_empty() {
-            // Don't litter the instance dir with empty state.
-            if let Err(e) = crate::fs_util::remove_private_if_exists(&path) {
-                tracing::debug!(
-                    "Failed to remove empty forwards state {} (non-fatal): {e}",
-                    path.display()
-                );
-            }
-            return Ok(());
+            return crate::fs_util::remove_private_if_exists(&path)
+                .context("Failed to remove forwards.json");
         }
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize forwards state")?;
@@ -344,6 +338,16 @@ mod tests {
             host: NonZeroU16::new(host).expect("test inputs are non-zero"),
             label: None,
         }
+    }
+
+    #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = fixture_instance(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.forwards_state_path()).unwrap();
+
+        let error = ForwardsState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("forwards.json"));
     }
 
     #[test]

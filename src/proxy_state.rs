@@ -72,15 +72,8 @@ impl ProxyState {
     pub fn save(&self, inst: &Instance) -> Result<()> {
         let path = inst.proxy_state_path();
         if self.is_default() {
-            // A missing file already encodes "no override"; don't leave a
-            // stale snapshot behind.
-            if let Err(e) = crate::fs_util::remove_private_if_exists(&path) {
-                tracing::debug!(
-                    "Failed to remove default proxy state {} (non-fatal): {e}",
-                    path.display()
-                );
-            }
-            return Ok(());
+            return crate::fs_util::remove_private_if_exists(&path)
+                .context("Failed to remove proxy.json");
         }
         let json = serde_json::to_string_pretty(self).context("Failed to serialize proxy state")?;
         // 0o600: an override may carry a literal (BYO) credential, and even a
@@ -144,6 +137,16 @@ mod tests {
             credential: Secret::new(cred.to_string()),
             auth,
         }
+    }
+
+    #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = inst(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.proxy_state_path()).unwrap();
+
+        let error = ProxyState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("proxy.json"));
     }
 
     #[test]
