@@ -279,10 +279,12 @@ For host-side diagnosis and repair, use a Linux host with `e2fsprogs` installed:
    ```
 
    Exit status 0 found no errors. A nonzero status needs investigation; `-n`
-   is diagnostic only. If repair is appropriate, run `sudo e2fsck -p
+   is diagnostic only. If repair is appropriate, run `sudo e2fsck -fp
    "$working"`, record its exit status, and stop on bit 4 (uncorrected errors)
    or bit 8 and above (operational failure). Bits 1 and 2 mean corrections and
    a requested reboot. Do not use `-y` for unattended repair.
+   `-f` forces a full check even when the superblock says the filesystem is
+   clean; a latent inode inconsistency can otherwise be skipped.
 4. Run `sudo e2fsck -fn "$working"` again and require exit status 0 before
    promoting. With the lock still held and the VM still stopped, run
    `sudo mv -f -- "$working" "$disk"`. This rename is atomic because the

@@ -101,11 +101,12 @@ sudo -n "$coop_bin" __disk-op copy "$data_dir" "$sparse_source" "$sparse_target"
 sudo -n cmp "$sparse_source" "$sparse_target"
 [[ $(stat -c %b "$sparse_target") -lt 2048 ]]
 [[ ! -e $data_dir/instances/sparse/.coop-disk-copy.tmp ]]
-# Exercise a sparse 8 GiB rootfs file without allocating its full length.
-sudo -n "$coop_bin" __disk-op format "$data_dir" "$sparse_target" >/dev/null
-sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$sparse_target" 8
-[[ $(stat -c %s "$sparse_target") == 8589934592 ]]
-[[ $(stat -c %b "$sparse_target") -lt 1048576 ]]
+# Exercise a sparse 8 GiB ext4 file without allocating its full length.
+sparse_eight="$data_dir/images/sparse/rootfs-template.ext4.new"
+sudo -n "$coop_bin" __disk-op copy "$data_dir" "$stage" "$sparse_eight"
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$sparse_eight" 8
+[[ $(stat -c %s "$sparse_eight") == 8589934592 ]]
+[[ $(stat -c %b "$sparse_eight") -lt 1048576 ]]
 
 # Rebuild with ordinary guest directories and exercise all chroot mounts twice.
 rm "$data_dir/squashfs-root/proc"
@@ -180,7 +181,7 @@ fi
 # intact until a read-only recheck passes.
 repair="$data_dir/instances/test/rootfs.ext4.repair"
 sudo -n cp --reflink=auto --sparse=always -p -- "$instance" "$repair"
-if sudo -n e2fsck -p "$repair" >/dev/null 2>&1; then
+if sudo -n e2fsck -fp "$repair" >/dev/null 2>&1; then
     repair_status=0
 else
     repair_status=$?

@@ -465,7 +465,7 @@ removes the fixed chroot child mounts before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
 checks that the inconsistent inode remains unrepaired with growth pending.
-The probe repairs a separate copy with `e2fsck -p`, rechecks it, and promotes
+The probe repairs a separate copy with `e2fsck -fp`, rechecks it, and promotes
 that copy; it does not boot a guest. It also checks a no-op pending retry and
 rejects a shrink hidden by whole-GiB rounding. The probe's copy repair accepts
 exit bits 1 and 2, provided no failure bits are set. The privileged helper's
