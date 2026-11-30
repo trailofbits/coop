@@ -1476,6 +1476,7 @@ fn build_golden_image(
         grok_plugins: baked.grok_plugins,
         guest_user: guest_user.clone(),
         capabilities: std::collections::BTreeSet::new(),
+        origin: crate::setup::ImageOrigin::Built,
     };
     template_config.save_for(cfg, image)?;
 
@@ -3916,6 +3917,7 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: user.clone(),
             capabilities: std::collections::BTreeSet::new(),
+            origin: crate::setup::ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
         assert!(!needs_rebuild(&cfg, &image, &[], &user));
@@ -5067,6 +5069,7 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: std::collections::BTreeSet::new(),
+            origin: crate::setup::ImageOrigin::Built,
         };
         commit_disk(&cfg, &inst, &image, &metadata).unwrap();
         let copied = fs::metadata(cfg.lima_base_path(&image)).unwrap();

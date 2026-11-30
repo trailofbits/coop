@@ -857,6 +857,19 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
     else
         fail "omitted setup selector preserves Codex-only image" "$HARNESS_ERR"
     fi
+    if [[ "${COOP_TEST_BUILDER_VM:-0}" == 1 ]]; then
+        local published_dir="$HOME/.coop/images/$image" published_inode published_config
+        published_inode=$(stat -c %i "$published_dir/rootfs-template.ext4")
+        published_config=$(sha256sum "$published_dir/template-config.json" | cut -d' ' -f1)
+        if COOP_TEST_BUILDER_VM=0 coop_fails setup -y --image "$image" --guest-user vscode "${setup_args[@]}" \
+            && [[ "$HARNESS_ERR" == *"different Linux provisioning mode"* \
+                && "$HARNESS_ERR" == *"--rebuild"* ]] \
+            && published_image_unchanged "$published_dir" "$published_inode" "$published_config"; then
+            pass "switching builder images to chroot requires explicit rebuild"
+        else
+            fail "switching builder images to chroot requires explicit rebuild" "$HARNESS_ERR"
+        fi
+    fi
     if coop_fails setup -y --image "$image" --agent claude \
         && [[ "$HARNESS_ERR" == *"--rebuild"* ]]; then
         pass "selection change requires explicit rebuild"
@@ -5441,6 +5454,18 @@ test_commit_restore() {
     else
         fail "commit exits 0" "exit code: $?; stderr: $HARNESS_ERR"
         return
+    fi
+    if python3 - "$HOME/.coop/images/$snap/template-config.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as config:
+    assert json.load(config)["origin"] == "committed"
+PY
+    then
+        pass "committed image records its origin"
+    else
+        fail "committed image records its origin" "template metadata lacks committed origin"
     fi
 
     # The committed image is an ordinary image — `coop images` lists it.

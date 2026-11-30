@@ -183,6 +183,11 @@ coop setup [FLAGS]
 The Linux `--post-install` script runs in its own shell. Its filesystem changes
 remain in the image, while its shell variables, working directory, and `exit 0`
 do not skip the final image marker and cleanup. A nonzero exit fails the build.
+An existing Linux base image needs explicit `--rebuild` to switch between the
+host chroot and experimental builder. On Linux, a committed checkpoint also
+needs `--rebuild` when setup inputs change, because replacing it would discard
+guest changes. Older Linux images whose origin is unknown need the same
+explicit choice when stale.
 
 Setup confirmations default to no. Empty input, end-of-file, and non-terminal
 stdin decline the action; pass `--yes` for an intentional non-interactive run.

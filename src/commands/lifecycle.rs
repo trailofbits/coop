@@ -2936,6 +2936,7 @@ pub(crate) fn cmd_commit(
     })?;
 
     template_config.created = setup::utc_timestamp();
+    template_config.origin = setup::ImageOrigin::Committed;
     template_config.capabilities.clear();
     be.prepare_committed_image_metadata(&mut template_config);
     if let Err(error) = be.commit_disk(cfg, &stopped, image, &template_config) {

@@ -167,6 +167,19 @@ pub struct TemplateConfig {
     /// Missing on older images, which must conservatively mean unsupported.
     #[serde(default)]
     pub capabilities: BTreeSet<ImageCapability>,
+    /// Whether the disk came from setup or was saved from a project VM.
+    /// Older records have unknown provenance and must not be rebuilt implicitly.
+    #[serde(default)]
+    pub origin: ImageOrigin,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageOrigin {
+    #[default]
+    Unknown,
+    Built,
+    Committed,
 }
 
 const FIRECRACKER_VSOCK_SOCKET_UNIT: &str = "[Unit]\n\
@@ -1366,6 +1379,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     if !opts.rebuild {
         validate_image_publication(cfg, image)?;
     }
+    let builder_mode = std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1");
     let agents = resolve_image_agents(
         cfg,
         image,
@@ -1373,28 +1387,12 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         opts.agents.as_ref(),
         opts.rebuild,
     )?;
-    // A legacy checkpoint must not be replaced implicitly, even when its
-    // recipe hashes differ from today's setup inputs.
-    if template.exists()
-        && !opts.rebuild
-        && let Ok(existing) = TemplateConfig::load_for(cfg, image)
-        && !existing
-            .capabilities
-            .contains(&ImageCapability::FirecrackerVsockSsh)
-    {
-        bail!(
-            "Image '{image}' lacks the Firecracker vsock SSH listener. A base image can be \
-             rebuilt with `coop setup --image {image} --rebuild`; rebuilding a committed \
-             checkpoint discards its contents"
-        );
-    }
     let (profiles, extra_packages) = resolve_template_config(cfg, opts)?;
     report_skipped_claude_profile_plugins(image, &profiles, &agents);
 
     // Compose the install recipe and compute its hashes.
     let recipe_script =
         compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
-    let builder_mode = std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1");
     let script_hash = if builder_mode {
         Sha256Hash::of(format!("{recipe_script}{SCRIPT_BUILDER_NETWORK}"))
     } else {
@@ -1410,9 +1408,19 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         post_install_content: post_install_content.as_deref(),
     };
 
-    // Check existing template — rebuild automatically if stale
+    // Check existing template before replacing any saved guest changes.
     if template.exists() && !opts.rebuild {
-        if !needs_rebuild(cfg, image, recipe.script_hash, recipe.post_install_hash) {
+        let rebuild = match TemplateConfig::load_for(cfg, image) {
+            Ok(existing) => existing_image_needs_rebuild(
+                &existing,
+                image,
+                builder_mode,
+                recipe.script_hash,
+                recipe.post_install_hash,
+            )?,
+            Err(_) => true,
+        };
+        if !rebuild {
             step("Template rootfs: up to date");
             return Ok(());
         }
@@ -1454,6 +1462,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
+        origin: ImageOrigin::Built,
         capabilities: if builder_mode {
             BTreeSet::from([
                 ImageCapability::FirecrackerVsockSsh,
@@ -1484,6 +1493,53 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
 }
 
 #[cfg(target_os = "linux")]
+fn existing_image_needs_rebuild(
+    existing: &TemplateConfig,
+    image: &ImageName,
+    builder_mode: bool,
+    current_hash: Sha256Hash,
+    current_post_hash: Option<Sha256Hash>,
+) -> Result<bool> {
+    if !existing
+        .capabilities
+        .contains(&ImageCapability::FirecrackerVsockSsh)
+    {
+        bail!(
+            "Image '{image}' lacks the Firecracker vsock SSH listener. A base image can be \
+             rebuilt with `coop setup --image {image} --rebuild`; rebuilding a committed \
+             checkpoint discards its contents"
+        );
+    }
+    if !template_config_needs_rebuild(existing, current_hash, current_post_hash) {
+        return Ok(false);
+    }
+    match existing.origin {
+        ImageOrigin::Built => {}
+        ImageOrigin::Committed => bail!(
+            "Image '{image}' is a committed checkpoint. Its setup inputs changed; \
+             rebuilding it would discard guest changes. Pass `--rebuild` to replace it explicitly"
+        ),
+        ImageOrigin::Unknown => bail!(
+            "Image '{image}' predates image-origin tracking and may contain a committed \
+             checkpoint. Its setup inputs changed; pass `--rebuild` to replace it explicitly"
+        ),
+    }
+    if existing
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+        != builder_mode
+    {
+        bail!(
+            "Image '{image}' was built with a different Linux provisioning mode. \
+             Switching between the host chroot and experimental Firecracker builder \
+             requires `coop setup --image {image} --rebuild`; rebuilding a committed \
+             checkpoint discards its contents"
+        );
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
 fn publish_template(
     cfg: &CoopConfig,
     image: &ImageName,
@@ -1503,23 +1559,6 @@ fn publish_template(
 
 fn profile_names(profiles: &[ProfileDef]) -> Vec<String> {
     profiles.iter().map(|p| p.name.clone()).collect()
-}
-
-/// Returns `true` if the template needs rebuilding.
-///
-/// A rebuild is needed when metadata is missing, recipe inputs changed, or an
-/// image predates the required Firecracker control-plane capability.
-fn needs_rebuild(
-    cfg: &CoopConfig,
-    image: &ImageName,
-    current_hash: Sha256Hash,
-    current_post_hash: Option<Sha256Hash>,
-) -> bool {
-    let Ok(existing) = TemplateConfig::load_for(cfg, image) else {
-        tracing::info!("Template config missing — treating template as stale");
-        return true;
-    };
-    template_config_needs_rebuild(&existing, current_hash, current_post_hash)
 }
 
 fn template_config_needs_rebuild(
@@ -3032,6 +3071,14 @@ fn install_guest_packages_in_builder(
                     builder_remaining(started, deadline)?.min(hold_remaining).min(Duration::from_secs(2)),
                 );
                 if status.is_ok_and(|status| status.success()) {
+                    let output_policy = builder_ssh_probe(
+                        &target,
+                        RemoteCommand::new().literal("test \"$(systemctl show -P StandardOutput coop-builder-provision.service)\" = null && test \"$(systemctl show -P StandardError coop-builder-provision.service)\" = null"),
+                        builder_remaining(started, deadline)?.min(Duration::from_secs(2)),
+                    )?;
+                    if !output_policy.success() {
+                        bail!("Builder provisioning unit output policy changed");
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -4232,6 +4279,7 @@ mod tests {
         assert!(tc.grok_marketplaces.is_empty());
         assert!(tc.grok_plugins.is_empty());
         assert!(tc.capabilities.is_empty());
+        assert_eq!(tc.origin, ImageOrigin::Unknown);
         assert!(
             template_config_needs_rebuild(&tc, tc.install_script_hash, tc.post_install_hash),
             "matching legacy hashes must not bypass the missing capability"
@@ -4365,9 +4413,10 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: BTreeSet::from([ImageCapability::FirecrackerVsockSsh]),
+            origin: ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
-        assert!(!needs_rebuild(&cfg, &image, hash, None));
+        assert!(!template_config_needs_rebuild(&metadata, hash, None));
 
         let disk = cfg.template_path_for(&image);
         let staging = disk.with_extension("ext4.new");
@@ -4443,6 +4492,83 @@ mod tests {
             "{error}"
         );
         assert_eq!(std::fs::read(&disk).unwrap(), b"committed checkpoint");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plain_setup_preserves_builder_checkpoint_when_capability_was_cleared_on_commit() {
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let mut opts = setup_options(&[], None);
+        opts.image = ImageName::new("builder-checkpoint").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&opts.image)).unwrap();
+        let disk = cfg.template_path_for(&opts.image);
+        std::fs::write(&disk, b"committed builder disk").unwrap();
+        let (profiles, packages) = resolve_template_config(&cfg, &opts).unwrap();
+        let recipe = compose_recipe(&profiles, &packages, &opts.guest_user);
+        let mut metadata: TemplateConfig = serde_json::from_str(
+            r#"{"version":2,"created":"2026-01-01T00:00:00Z","install_script_hash":"0000000000000000000000000000000000000000000000000000000000000000","profiles":[],"extra_packages":[],"post_install_hash":null}"#,
+        )
+        .unwrap();
+        metadata.install_script_hash = Sha256Hash::of(format!("{recipe}{SCRIPT_BUILDER_NETWORK}"));
+        assert_ne!(metadata.install_script_hash, Sha256Hash::of(&recipe));
+        metadata.origin = ImageOrigin::Committed;
+        metadata.capabilities = BTreeSet::from([ImageCapability::FirecrackerVsockSsh]);
+        assert!(
+            !existing_image_needs_rebuild(
+                &metadata,
+                &opts.image,
+                true,
+                metadata.install_script_hash,
+                None,
+            )
+            .unwrap(),
+            "an unchanged committed builder image must remain usable"
+        );
+        let mut built_image = metadata.clone();
+        built_image.origin = ImageOrigin::Built;
+        let error = existing_image_needs_rebuild(
+            &built_image,
+            &opts.image,
+            true,
+            Sha256Hash::of(&recipe),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("different Linux provisioning mode"),
+            "{error}"
+        );
+        metadata.save_for(&cfg, &opts.image).unwrap();
+
+        let error = build_or_check_template(&cfg, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("committed checkpoint"), "{error}");
+        assert!(error.contains("--rebuild"), "{error}");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"committed builder disk");
+
+        // A checkpoint saved before origin tracking has the same capability
+        // shape after commit. Missing provenance must fail closed on staleness.
+        let mut legacy = serde_json::to_value(&metadata).unwrap();
+        legacy.as_object_mut().unwrap().remove("origin");
+        std::fs::write(
+            cfg.template_config_path_for(&opts.image),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let error = build_or_check_template(&cfg, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("predates image-origin tracking"), "{error}");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"committed builder disk");
     }
 
     #[test]
