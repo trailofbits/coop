@@ -57,7 +57,6 @@ PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 EOF
 systemctl enable --now ssh.service
-systemctl enable --now coop-vsock-ssh.socket
 touch /run/coop-builder-ready
 ";
 
@@ -2815,11 +2814,11 @@ fn install_guest_packages_in_builder(
     agents: &crate::agents::AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
-    use crate::backend::SshUser;
+    use crate::backend::{Hostname, SshUser};
     use crate::config::{AllocationName, FirecrackerControlMode};
     use crate::remote_command::RemoteCommand;
     use std::io::{Seek as _, SeekFrom};
-    use std::num::NonZeroU32;
+    use std::num::{NonZeroU16, NonZeroU32};
     use std::time::Instant;
 
     let builder_name = InstanceName::new("coop-setup-builder")?;
@@ -2838,6 +2837,25 @@ fn install_guest_packages_in_builder(
         let vm = crate::vm::FirecrackerVm::new_builder(cfg, &builder);
         vm.configure()?;
         let _running = vm.start()?;
+        // The bootstrap carries only a readiness probe and listener setup;
+        // the potentially private recipe is sent after switching to vsock.
+        let bootstrap_target = crate::backend::SshTarget::tcp(
+            Hostname::from(builder.guest_ip()),
+            NonZeroU16::new(22).context("Fixed builder SSH port is zero")?,
+            SshUser::new("root")?,
+            std::path::absolute(cfg.ssh_key_path())?,
+            cfg.ssh.host_tools.clone(),
+        );
+        let boot_limit = builder_remaining(started, deadline)?.min(Duration::from_secs(10 * 60));
+        wait_builder_bootstrap(&bootstrap_target, &builder, boot_limit)?;
+        let status = builder_ssh_status(
+            &bootstrap_target,
+            RemoteCommand::new().literal("systemctl enable --now coop-vsock-ssh.socket"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Builder vsock socket activation exited with {status}");
+        }
         let target = crate::backend::SshTarget::firecracker_vsock(
             builder.vsock_path(),
             NonZeroU32::new(22).context("Fixed builder SSH port is zero")?,
@@ -2845,8 +2863,14 @@ fn install_guest_packages_in_builder(
             std::path::absolute(cfg.ssh_key_path())?,
             cfg.ssh.host_tools.clone(),
         )?;
-        let boot_limit = builder_remaining(started, deadline)?.min(Duration::from_secs(10 * 60));
-        wait_builder_bootstrap(&target, &builder, boot_limit)?;
+        let status = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal("true"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(15)),
+        )?;
+        if !status.success() {
+            bail!("Builder vsock SSH probe exited with {status}");
+        }
 
         let mut input = tempfile::tempfile_in(&cfg.data_dir)
             .context("Cannot create private builder recipe input")?;
