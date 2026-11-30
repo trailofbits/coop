@@ -77,12 +77,13 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
             '[[package]]\nname = "coop"\nversion = "9.8.7"\n'
             f'[[package]]\nname = "coop-proxy"\nversion = "{proxy}"\n')
 
-    def run_preflight(self, fail='', quick=True, remote=None, extra_env=None):
+    def run_preflight(self, fail='', quick=True, remote=None, extra_env=None, extra_args=()):
         args = ['bash', str(self.root / 'scripts/preflight-release.sh')]
         if quick:
             args.append('--quick')
         if remote:
             args.extend(['--remote', remote])
+        args.extend(extra_args)
         env = {**os.environ, 'PATH': str(self.root / 'bin'),
                'PREFLIGHT_CALLS': str(self.log), 'PREFLIGHT_FAIL': fail}
         for name in ('CC_x86_64_unknown_linux_musl',
@@ -183,6 +184,16 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
         result = self.run_preflight(fail='cargo test --workspace')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('FAIL: Unit tests', result.stdout)
+
+    def test_fuzz_reports_build_and_first_target_failure(self):
+        self.executable('bin/cargo-fuzz', '#!/bin/bash\nexit 0\n')
+        for stage in ('build', 'run parse_repo_slug -- -max_total_time=30'):
+            with self.subTest(stage=stage):
+                result = self.run_preflight(
+                    fail='cargo +nightly fuzz ' + stage, extra_args=('--fuzz',),
+                    extra_env={'FUZZ_SECONDS': '30'})
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('FAIL: Fuzzing', result.stdout)
 
     def test_installed_musl_target_without_cross_toolchain_fails_before_build(self):
         (self.root / 'bin/aarch64-linux-musl-gcc').unlink()
