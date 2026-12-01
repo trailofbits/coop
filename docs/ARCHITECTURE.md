@@ -221,6 +221,10 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    with an SSH session prepared after bootstrap to include newly created proxy
    capability tokens. Hook command failures are warned, not fatal.
 
+A resize restart reuses the saved forwards and recorded agent boot choice. It
+skips guest-file installation and creation or post-start hooks; those remain
+part of ordinary `coop up` and `coop start` provisioning.
+
 Config, secrets, and workspace all cross the host→guest boundary here; the
 security-relevant details of each crossing are in
 [`trust-model.md`](trust-model.md).

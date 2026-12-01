@@ -16,9 +16,9 @@ Run `coop validate` to surface errors and warnings before anything touches a VM.
 | `ssh_port` | integer | `22` | SSH port for the legacy Firecracker TCP transport. Must be > 0. The opt-in vsock listener proxies fixed guest port 22; Lima uses its dynamically assigned host port. |
 | `firecracker_bin` | string (path) | `/var/lib/coop/firecracker/v1.18.0/firecracker` | Managed root-owned Firecracker path. Linux validation, setup, and launch require this exact path; setup and launch verify the matching jailer. Remove an old or custom override and run `coop setup`. Ignored on macOS (Lima backend). |
 | `github` | string or table | unset (treated as `"off"`) | GitHub authentication strategy. See [GitHub auth](#github-auth). |
-| `guest_files` | array of tables | empty | Explicit files or directories copied before agent bootstrap on every boot. See [Guest files](#guest-files). |
+| `guest_files` | array of tables | empty | Explicit files or directories copied before agent bootstrap on `coop up`, `coop start`, and `restore --reprovision`. A resize restart keeps the files already on the guest. See [Guest files](#guest-files). |
 | `post_create` | string | unset | Global shell command run during VM creation, after workspace provisioning. Successful completion is recorded; failures retain the VM and block agent launch. See [Creation hooks](#creation-hooks). |
-| `post_start` | string | unset | Shell command run in the guest after every successful boot and workspace/mount provisioning, before any interactive `shell` / agent launch. Failure is logged at `WARN` and does not fail startup. Override per invocation with `coop up --post-start <cmd>` or `coop start --post-start <cmd>`. |
+| `post_start` | string | unset | Shell command run in the guest after successful `coop up`, `coop start`, and `restore --reprovision` provisioning, before interactive `shell` / agent launch. A resize maintenance boot skips it. Failure is logged at `WARN` and does not fail startup. Override per invocation with `coop up --post-start <cmd>` or `coop start --post-start <cmd>`. |
 
 On macOS, `coop setup` saves the image builder identity in the private
 `data_dir/lima-builder-id` file before it starts a builder VM. The ID is

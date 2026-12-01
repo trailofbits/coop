@@ -960,23 +960,27 @@ fn restart_instance(
         cfg,
         stopped,
         opts,
-        RestartPatPrompt::Allow,
+        RestartPurpose::Normal,
     )?);
     Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RestartPatPrompt {
-    Allow,
-    Skip,
+enum RestartPurpose {
+    Normal,
+    Resize,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "normal and maintenance restarts share one lock-sensitive boot and forward sequence"
+)]
 fn restart_confirmed_instance(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
     stopped: backend::StoppedInstance,
     opts: &StartOpts<'_>,
-    pat_prompt_mode: RestartPatPrompt,
+    purpose: RestartPurpose,
 ) -> Result<backend::InstanceOperationGuard> {
     let mut inst = stopped.instance().clone();
     tracing::info!("Restarting stopped instance '{}'", inst.name);
@@ -988,7 +992,7 @@ fn restart_confirmed_instance(
     // restarts without a prompt, so it retains the lock across disk mutation
     // and boot. The provisioning lock serializes ordinary coop starts while
     // an interactive restart re-acquires its stopped proof.
-    let mut stopped = if pat_prompt_mode == RestartPatPrompt::Skip {
+    let mut stopped = if purpose == RestartPurpose::Resize {
         stopped
     } else {
         drop(stopped);
@@ -1040,13 +1044,19 @@ fn restart_confirmed_instance(
         cfg.guest_env.insert(key.clone(), value.clone());
     }
 
-    let files = crate::guest_files::StagedFiles::prepare(
-        &cfg.guest_files,
-        &backend::persisted_instance_guest_user(cfg, &inst)?,
-        &[],
-    )?;
+    let files = if purpose == RestartPurpose::Normal {
+        Some(crate::guest_files::StagedFiles::prepare(
+            &cfg.guest_files,
+            &backend::persisted_instance_guest_user(cfg, &inst)?,
+            &[],
+        )?)
+    } else {
+        None
+    };
     crate::github_assignment::select(cfg, &inst)?;
-    crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
+    if purpose == RestartPurpose::Normal {
+        crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
+    }
     let operation = be.start_confirmed_stopped(cfg, stopped)?;
 
     signal::check_shutdown()?;
@@ -1076,7 +1086,9 @@ fn restart_confirmed_instance(
     }
     .save(&inst)?;
 
-    files.install(&target)?;
+    if let Some(files) = files {
+        files.install(&target)?;
+    }
     bootstrap_on_boot(
         be,
         cfg,
@@ -1086,6 +1098,15 @@ fn restart_confirmed_instance(
         backend::BootMode::Restart,
         true,
     )?;
+    if purpose == RestartPurpose::Resize {
+        anyhow::ensure!(
+            be.as_running(cfg, inst.clone())?.is_some(),
+            "Instance '{}' stopped during resize restart; the disk change remains recorded",
+            inst.name
+        );
+        tracing::info!("Instance '{}' restarted after resize", inst.name);
+        return Ok(operation);
+    }
     // User-supplied creation and post-start hooks are intentionally outside
     // the lifecycle lock: they are unbounded guest commands, and holding the
     // lock would prevent a concurrent stop/destroy from recovering a hung
@@ -2315,7 +2336,7 @@ pub(crate) fn cmd_network(
 
     let operation = if restart_after_change {
         let opts = network_restart_options(&changed.name, config_path, no_agents);
-        match restart_confirmed_instance(be, cfg, stopped, &opts, RestartPatPrompt::Allow) {
+        match restart_confirmed_instance(be, cfg, stopped, &opts, RestartPurpose::Normal) {
             Ok(operation) => Some(operation),
             Err(start_error) => {
                 let cleanup = cmd_stop(be, cfg, &changed);
@@ -2754,6 +2775,7 @@ pub(crate) fn cmd_resize(
     // here; no half-applied instance can result from a bad value. (The CLI
     // ArgGroup guarantees at least one of size/mem/vcpus is present.)
     let inst = cfg.resolve_instance(opts.name)?;
+    crate::restore_intent::ensure_contract_ready(&inst)?;
     if let Some(disk_size) = opts.disk {
         let current = current_disk_bytes(be, &inst)?;
         let size = disk_size.resolve_from_bytes(current)?;
@@ -2824,7 +2846,7 @@ pub(crate) fn cmd_resize(
         if restart {
             let stopped = operation.into_stopped(resized_inst.clone());
             let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
-            restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
+            restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
                 .with_context(|| {
                 format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
             })?;
@@ -2833,7 +2855,7 @@ pub(crate) fn cmd_resize(
         }
     } else if restart {
         let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
-        restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
+        restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
             .with_context(|| {
             format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
         })?;

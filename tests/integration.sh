@@ -4960,6 +4960,22 @@ test_resize_disk_start() {
             fail "read running VM boot ID before rejected shrink" "stderr=$(guest_stderr)"
             return
         fi
+        local restore_marker="$HOME/.coop/instances/$INSTANCE/restore-intent.json"
+        (umask 077; printf 'invalid restore intent\n' >"$restore_marker")
+        local restore_guard_error=""
+        if coop_fails resize "$INSTANCE" --size +1G; then
+            restore_guard_error=$HARNESS_ERR
+        fi
+        rm -- "$restore_marker"
+        if [[ "$restore_guard_error" == *"Failed to parse"* ]] &&
+            boot_id_after=$(guest_exec cat /proc/sys/kernel/random/boot_id) &&
+            [[ "$boot_id_before" == "$boot_id_after" ]]; then
+            pass "incomplete restore blocks resize before stopping a running VM"
+        else
+            fail "incomplete restore blocks resize before stopping a running VM" \
+                "stderr=$restore_guard_error guest=$(guest_stderr)"
+            return
+        fi
         if coop_fails resize "$INSTANCE" --size 1G &&
             [[ "$HARNESS_ERR" == *"Shrinking is not supported"* ]] &&
             coop status "$INSTANCE" --json &&
@@ -4977,17 +4993,29 @@ test_resize_disk_start() {
             fail "read ext4 capacity before running resize" "stderr=$(guest_stderr)"
             return
         fi
-        if coop resize "$INSTANCE" --size +1G &&
+        local maintenance_cfg="$tmpdir/resize-maintenance.toml"
+        local maintenance_file="$tmpdir/resize-maintenance-source"
+        printf 'maintenance-file\n' >"$maintenance_file"
+        printf 'post_start = "touch /tmp/coop-resize-hook-ran"\n' >"$maintenance_cfg"
+        cat "$SUITE_CONFIG" >>"$maintenance_cfg"
+        cat >>"$maintenance_cfg" <<EOF
+[[guest_files]]
+source = "$maintenance_file"
+destination = "~/coop-resize-maintenance-file"
+EOF
+        if coop --config "$maintenance_cfg" resize "$INSTANCE" --size +1G &&
             coop status "$INSTANCE" --json &&
             [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
             [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]] &&
             guest_fs_after=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') &&
             [[ "$guest_fs_after" -gt "$guest_fs_before" ]] &&
             [[ $(cat "$boot_state" 2>/dev/null) == disabled ]] &&
+            guest_exec sh -c 'test ! -e /tmp/coop-resize-hook-ran &&
+                test ! -e ~/coop-resize-maintenance-file' &&
             guest_exec sh -c 'test "$(cat ~/coop-resize-sentinel)" = running-resize'; then
-            pass "running Firecracker resize restarts with ext4 grown and data preserved"
+            pass "running Firecracker resize grows ext4 without rerunning files or hooks"
         else
-            fail "running Firecracker resize restarts with ext4 grown and data preserved" \
+            fail "running Firecracker resize grows ext4 without rerunning files or hooks" \
                 "status=$HARNESS_OUT stderr=$HARNESS_ERR guest=$(guest_stderr)"
             return
         fi
@@ -6087,14 +6115,15 @@ test_up_larger_firecracker_disk() {
         return
     }
 
-    local workspace="$tmpdir/up-growth-workspace" instance="up-growth-disk"
-    mkdir -p "$workspace"
+    local workspace instance
+    workspace=$(mktemp -d "$tmpdir/up-growth-XXXXXX")
+    instance=${workspace##*/}
     echo "growth-data" >"$workspace/keep.txt"
+    STARTED_INSTANCES+=("$instance")
     if ! coop up "$workspace" --name "$instance" --disk "${target_gib}GiB" --no-agents; then
         fail "coop up --disk completes guest growth" "$HARNESS_ERR"
         return
     fi
-    STARTED_INSTANCES+=("$instance")
     GUEST_INSTANCE="$instance"
     guest_fs_bytes=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') || {
         fail "inspect up --disk ext4 size" "$(guest_stderr)"
