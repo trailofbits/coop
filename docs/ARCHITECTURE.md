@@ -235,13 +235,14 @@ their character classes), so `validate()` only checks *environmental* facts
 (paths exist, binaries are present). Secrets are stored indirected as `cmd:`
 retrieval commands and resolved at VM-start by `resolve_cmd_value`.
 
-Per-instance runtime state is a set of JSON sidecar files under the instance
-dir: `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
+Per-instance runtime state lives in private sidecar files under the instance
+dir. JSON files include `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
 `guest_env.json`, `model.json`, `proxy.json`,
 `creation.json` (selected creation recipe, completion, and deferred
-startup hook; mode `0600`), Firecracker's durable `disk-growth-pending` intent,
-plus
-the Firecracker `.pid`/`.socket`/`.log`/vsock files.
+startup hook). The durable `agent-boot-state` file (mode `0600`) records whether
+the current boot completed agent bootstrap; missing legacy state is treated as
+disabled for an automatic resize restart. Firecracker also keeps a durable
+`disk-growth-pending` intent and `.pid`/`.socket`/`.log`/vsock files.
 Allocation refuses an occupied instance path. If any instance directory has
 unreadable metadata, allocation stops because its network index cannot be
 trusted; existing healthy instances remain available through normal lookup.

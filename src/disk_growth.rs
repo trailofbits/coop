@@ -155,10 +155,9 @@ fn complete_pending(
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
             bail!(
-                "guest grow exited with {}: {} {}",
+                "guest grow exited with {}: {}",
                 output.status,
-                stdout.trim(),
-                stderr.trim()
+                grow_failure_reason(&stderr)
             );
         }
         let before = capacity(&stdout, "COOP_GROW_BEFORE=")?;
@@ -176,12 +175,36 @@ fn complete_pending(
         Ok(())
     })();
     result.with_context(|| format!(
-        "Disk growth is still pending for '{}'. The VM may be running. Inspect `coop status {}` and `coop logs {}`; for offline diagnosis and repair see docs/backends.md. Stop the VM before retrying growth or checking its image",
-        inst.name, inst.name, inst.name,
+        "Disk growth is still pending for '{}'. The VM may be running. Inspect `coop status {}` and `coop logs {}`; if running, use `coop shell {}` to inspect the guest. For offline diagnosis and repair see docs/backends.md. Stop the VM before retrying growth or checking its image",
+        inst.name, inst.name, inst.name, inst.name,
     ))?;
     clear(inst).context("Guest growth succeeded but disk growth intent could not be cleared")?;
     tracing::info!("Guest ext4 growth completed for '{}'", inst.name);
     Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn grow_failure_reason(stderr: &str) -> &'static str {
+    // Guest output is untrusted. Only fixed diagnostics emitted by our script
+    // may enter a host error; arbitrary resize2fs output stays in the guest.
+    for line in stderr.lines().map(str::trim) {
+        match line {
+            "resize2fs is missing; install e2fsprogs in this guest before retrying" => {
+                return "resize2fs is missing; install e2fsprogs in this guest before retrying";
+            }
+            "/dev/vda is not a block device" => return "/dev/vda is not a block device",
+            "root is not mounted as ext4" => return "root is not mounted as ext4",
+            "root is not mounted from /dev/vda" => return "root is not mounted from /dev/vda",
+            "root filesystem is read-only" => return "root filesystem is read-only",
+            _ if line.starts_with("guest drive size ")
+                && line.contains(" does not match expected size ") =>
+            {
+                return "guest drive size does not match the pending image size";
+            }
+            _ => {}
+        }
+    }
+    "inspect the guest in a recovery shell; resize2fs or a prerequisite failed"
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -196,7 +219,7 @@ fn capacity(output: &str, prefix: &str) -> Result<u64> {
 #[cfg(all(test, not(target_os = "macos")))]
 #[expect(clippy::unwrap_used, reason = "test fixture and assertions")]
 mod tests {
-    use super::{capacity, clear, is_pending, mark_pending, pending_size};
+    use super::{capacity, clear, grow_failure_reason, is_pending, mark_pending, pending_size};
     use crate::config::{FirecrackerControlMode, ImageName, Instance, InstanceIndex, InstanceName};
 
     #[test]
@@ -254,5 +277,30 @@ mod tests {
         );
         assert!(capacity("COOP_GROW_AFTER=unknown\n", "COOP_GROW_AFTER=").is_err());
         assert!(capacity("noise\n", "COOP_GROW_AFTER=").is_err());
+    }
+
+    #[test]
+    fn grow_error_uses_only_fixed_diagnostics() {
+        for reason in [
+            "resize2fs is missing; install e2fsprogs in this guest before retrying",
+            "/dev/vda is not a block device",
+            "root is not mounted as ext4",
+            "root is not mounted from /dev/vda",
+            "root filesystem is read-only",
+        ] {
+            assert_eq!(grow_failure_reason(&format!("{reason}\n")), reason);
+        }
+        assert_eq!(
+            grow_failure_reason("\x1b]0;host-title\x07SECRET\n"),
+            "inspect the guest in a recovery shell; resize2fs or a prerequisite failed"
+        );
+        assert_eq!(
+            grow_failure_reason("guest drive size 123 does not match expected size 456"),
+            "guest drive size does not match the pending image size"
+        );
+        assert_eq!(
+            grow_failure_reason("guest drive size 123\x1b[0m"),
+            "inspect the guest in a recovery shell; resize2fs or a prerequisite failed"
+        );
     }
 }

@@ -264,7 +264,6 @@ impl PrivateDir {
 
     /// Persist a small recovery record before an associated disk mutation.
     /// Both the file and the directory entry must survive a host crash.
-    #[cfg(not(target_os = "macos"))]
     pub fn write_atomic_durable(&self, name: &OsStr, content: &[u8]) -> Result<()> {
         let mut source = content;
         self.atomic_with_writer(name, 0o600, |temporary| {

@@ -1343,6 +1343,7 @@ fn start_firecracker_with_cleanup(
     inst: &Instance,
     vm: crate::vm::FirecrackerVm<'_, crate::vm::Configured>,
 ) -> Result<()> {
+    crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
     let result = vm
         .start()
         .and_then(|running| running.wait_for_boot())
@@ -1838,6 +1839,7 @@ impl VmBackend for LimaBackend {
     ) -> Result<()> {
         let _operation = lock_instance_operation(inst)?;
         boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::create_and_start(cfg, inst, disk_gib, mounts)
     }
 
@@ -1845,6 +1847,7 @@ impl VmBackend for LimaBackend {
         crate::restore_intent::ensure_contract_ready(inst)?;
         let _operation = lock_instance_operation(inst)?;
         boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::start_existing(cfg, inst)
     }
 
@@ -1855,6 +1858,7 @@ impl VmBackend for LimaBackend {
     ) -> Result<InstanceOperationGuard> {
         crate::restore_intent::ensure_contract_ready(stopped.instance())?;
         boot_preflight_for_agents(cfg, &stopped.instance().agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::start_existing(cfg, stopped.instance())?;
         Ok(stopped.into_operation_guard())
     }
@@ -1952,6 +1956,9 @@ impl VmBackend for LimaBackend {
         vcpus: Option<NonZeroU8>,
         start_after: bool,
     ) -> Result<InstanceOperationGuard> {
+        // Lima boots to validate the new resources even when start_after is
+        // false, so it must invalidate the previous boot's agent choice.
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::set_machine_resources(
             cfg,
             stopped.instance(),

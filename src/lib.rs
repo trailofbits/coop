@@ -5,6 +5,7 @@
 //! way lets fuzz targets and integration tests depend on `coop` directly
 //! (e.g. `coop::config::CoopConfig`) instead of `#[path]`-including modules.
 
+mod agent_boot_state;
 mod agents;
 mod backend;
 mod cmd;

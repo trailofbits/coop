@@ -2020,6 +2020,7 @@ fn bootstrap_on_boot(
         inst.name
     );
     crate::model_apply::finish(inst, generation)?;
+    crate::agent_boot_state::AgentBootState::Enabled.save(inst)?;
     Ok(())
 }
 
@@ -2763,11 +2764,26 @@ pub(crate) fn cmd_resize(
             config::format_disk_bytes(size.as_bytes())
         );
     }
+    let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
     let was_running = be.as_running(cfg, inst.clone())?.is_some();
+    let boot_agents = if was_running {
+        match crate::agent_boot_state::AgentBootState::load(&inst)? {
+            Some(crate::agent_boot_state::AgentBootState::Enabled) => true,
+            Some(crate::agent_boot_state::AgentBootState::Disabled) => false,
+            None => {
+                tracing::warn!(
+                    "Instance '{}' predates recorded agent boot state; resize will restart it without agent bootstrap",
+                    inst.name
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
     if was_running {
         backend::boot_preflight_for_agents(cfg, &inst.agents()?)?;
     }
-    let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
     let (stopped, stop_outcome) = if was_running {
         stop_confirmed(be, cfg, &inst, true)?
     } else {
@@ -2807,7 +2823,7 @@ pub(crate) fn cmd_resize(
             })?;
         if restart {
             let stopped = operation.into_stopped(resized_inst.clone());
-            let restart_opts = network_restart_options(&name, opts.config_path, false);
+            let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
             restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
                 .with_context(|| {
                 format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
@@ -2816,7 +2832,7 @@ pub(crate) fn cmd_resize(
             finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
         }
     } else if restart {
-        let restart_opts = network_restart_options(&name, opts.config_path, false);
+        let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
         restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
             .with_context(|| {
             format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")

@@ -668,6 +668,9 @@ assert state.is_file(), state
 assert stat.S_IMODE(state.stat().st_mode) == 0o600, state
 for state in instance.glob("*.json"):
     assert stat.S_IMODE(state.stat().st_mode) == 0o600, state
+boot_state = instance / "agent-boot-state"
+if boot_state.exists():
+    assert stat.S_IMODE(boot_state.stat().st_mode) == 0o600, boot_state
 if sys.platform == "darwin":
     directory = pathlib.Path(os.environ.get("LIMA_HOME", str(pathlib.Path.home() / ".lima"))) / ("coop-" + sys.argv[1])
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
@@ -4941,6 +4944,13 @@ test_resize_disk_start() {
     fi
 
     if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if [[ $(cat "$boot_state" 2>/dev/null) == disabled ]]; then
+            pass "resize --start records skipped agent bootstrap"
+        else
+            fail "resize --start records skipped agent bootstrap" "state unavailable"
+            return
+        fi
         if ! guest_exec sh -c 'printf running-resize > ~/coop-resize-sentinel'; then
             fail "seed running resize sentinel" "stderr=$(guest_stderr)"
             return
@@ -4973,6 +4983,7 @@ test_resize_disk_start() {
             [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]] &&
             guest_fs_after=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') &&
             [[ "$guest_fs_after" -gt "$guest_fs_before" ]] &&
+            [[ $(cat "$boot_state" 2>/dev/null) == disabled ]] &&
             guest_exec sh -c 'test "$(cat ~/coop-resize-sentinel)" = running-resize'; then
             pass "running Firecracker resize restarts with ext4 grown and data preserved"
         else
@@ -5049,12 +5060,54 @@ test_reconfigure() {
         return
     fi
 
+    if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if [[ $(cat "$boot_state" 2>/dev/null) != disabled ]]; then
+            fail "combined resize preserves skipped agent bootstrap" "state unavailable"
+            return
+        fi
+        rm -- "$boot_state"
+        if coop resize "$INSTANCE" --mem "$want_mem" &&
+            [[ "$HARNESS_ERR" == *"predates recorded agent boot state"* ]] &&
+            [[ $(cat "$boot_state" 2>/dev/null) == disabled ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]]; then
+            pass "legacy running resize defaults to no agent bootstrap"
+        else
+            fail "legacy running resize defaults to no agent bootstrap" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+    fi
+
     # Return the instance to a stopped state for the phases that follow
     # (commit/restore/restart all expect it stopped).
     if coop stop "$INSTANCE" >/dev/null 2>&1; then
         pass "stop after reconfigure exits 0"
     else
         fail "stop after reconfigure exits 0" "exit code: $?"
+        return
+    fi
+
+    # A normal start with agent bootstrap records that choice. A running
+    # machine-only resize must preserve it across the automatic restart.
+    if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if coop start "$INSTANCE" &&
+            [[ $(cat "$boot_state" 2>/dev/null) == enabled ]] &&
+            coop resize "$INSTANCE" --mem "$want_mem" &&
+            [[ $(cat "$boot_state" 2>/dev/null) == enabled ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]]; then
+            pass "running machine resize preserves enabled agent bootstrap"
+        else
+            fail "running machine resize preserves enabled agent bootstrap" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+        if ! coop stop "$INSTANCE"; then
+            fail "stop after enabled-agent resize" "stderr=$HARNESS_ERR"
+        fi
     fi
 }
 

@@ -859,7 +859,10 @@ instances.
 On Firecracker, disk resize records pending ext4 growth, extends the disk
 image, and boots the guest to grow the filesystem before reporting success.
 If the instance was stopped and `--start` was omitted, Coop stops it again after
-growth. If it was running, Coop restarts it and restores its saved setup.
+growth. If it was running, Coop restarts it, restores its saved forwards and
+guest setup, and preserves whether its last boot included agent bootstrap.
+Older running instances without a recorded boot choice restart without agent
+bootstrap. The normal restart still applies configured guest files and hooks.
 Retry an interrupted grow with the same absolute `--size` after stopping a VM
 left running by a failed grow. `coop status` reports pending growth, including
 in JSON. New
