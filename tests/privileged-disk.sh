@@ -158,8 +158,8 @@ if sudo -n "$coop_bin" __disk-op fsck-read "$data_dir" "$instance" \
 fi
 grep -Fq 'e2fsck failed with status exit status: 4' "$data_dir/fsck-read-error"
 
-# The image grew before ext4. Retrying the same size records guest growth but
-# must not silently repair the deliberately inconsistent inode on the host.
+# The image grew before ext4. The privileged helper must not silently repair
+# the deliberately inconsistent inode on the host.
 printf '%s\n' '{"name":"test","index":0}' >"$data_dir/instances/test/instance.json"
 fs_bytes() {
     sudo -n dumpe2fs -h "$instance" 2>/dev/null |
@@ -167,14 +167,13 @@ fs_bytes() {
 }
 [[ $(fs_bytes) -lt $(stat -c %s "$instance") ]]
 before_fs_bytes=$(fs_bytes)
-"$coop_bin" --config "$data_dir/config.toml" resize test --size 1G
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$instance" 1
 [[ $(fs_bytes) == "$before_fs_bytes" ]]
-[[ -f "$data_dir/instances/test/disk-growth-pending" ]]
 if sudo -n "$coop_bin" __disk-op fsck-read "$data_dir" "$instance" >/dev/null 2>&1; then
     echo 'resize silently repaired an inconsistent inode' >&2
     exit 1
 fi
-"$coop_bin" --config "$data_dir/config.toml" resize test --size 1G
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$instance" 1
 [[ $(fs_bytes) == "$before_fs_bytes" ]]
 
 # The documented offline fallback operates on a copy and leaves the original

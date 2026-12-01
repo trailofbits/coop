@@ -423,6 +423,9 @@ exclude_re = [
   "\\bpreflight_isolated_bootstrap\\b",
   "\\bpreflight_isolated_bootstrap_for_network\\b",
   "\\bstop_confirmed\\b",
+  # A resize maintenance boot stops under the retained operation lock;
+  # Firecracker integration covers the guest and host cleanup effects.
+  "\\bfinish_temporary_resize_boot\\b",
   "\\brender_network_status\\b",
 
   # ---- src/commands/json.rs (#385): --json output ----

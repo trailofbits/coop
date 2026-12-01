@@ -499,9 +499,7 @@ pub fn resize_rootfs(
     } else {
         crate::disk_growth::mark_pending(inst, requested_bytes)?;
     }
-    tracing::info!(
-        "Disk image size is {new_size} GiB; ext4 growth will finish on the next `coop start`"
-    );
+    tracing::info!("Disk image size is {new_size} GiB; ext4 growth is pending guest boot");
     Ok(())
 }
 

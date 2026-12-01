@@ -828,8 +828,8 @@ Absence is modelled honestly: `profiles` is `[]` (not `"none"`), `created` is
 
 ### `resize`
 
-Change a stopped instance's disk size, memory, or vCPU count. The VM must
-be stopped first. At least one of `--size`, `--mem`, or `--vcpus` is required;
+Change an instance's disk size, memory, or vCPU count. If it is running, Coop
+stops it for the change and restarts it. At least one of `--size`, `--mem`, or `--vcpus` is required;
 they can be combined in a single command.
 
 ```
@@ -842,7 +842,7 @@ coop resize [NAME] [--size <SIZE>] [--mem <MIB>] [--vcpus <N>] [--start]
 | `--size <size>` | New disk size in GiB. Absolute: `150`, `150G`, or `150GiB`. Relative: `+20`, `+20G`, or `+20GiB`. |
 | `--mem <mib>` | New memory in MiB (minimum 128). |
 | `--vcpus <n>` | New vCPU count (> 0). |
-| `--start` | Start the instance after applying the change instead of leaving it stopped. |
+| `--start` | Leave the instance running after applying the change, even if it started stopped. |
 
 Absolute disk values set the disk to that exact size; a `+` prefix adds to the
 current size rounded up to whole GiB. For example, `+1` on a 1 GiB + 4 KiB
@@ -856,13 +856,13 @@ reported by `coop status`.
 The global `[vm]` settings in `config.toml` only seed these values for *new*
 instances.
 
-On Firecracker, disk resize records pending ext4 growth and extends the disk
-image. The filesystem grows after the next authenticated guest boot, before
-workspace sync or agent setup. A stopped resize reports the image change but
-does not claim the filesystem has grown. `--start` returns success only after
-the guest grow succeeds. Retry an interrupted grow with the same absolute
-`--size` while stopped, or run `coop start` after stopping a VM left running by
-a failed grow. `coop status` reports pending growth, including in JSON. New
+On Firecracker, disk resize records pending ext4 growth, extends the disk
+image, and boots the guest to grow the filesystem before reporting success.
+If the instance was stopped and `--start` was omitted, Coop stops it again after
+growth. If it was running, Coop restarts it and restores its saved setup.
+Retry an interrupted grow with the same absolute `--size` after stopping a VM
+left running by a failed grow. `coop status` reports pending growth, including
+in JSON. New
 images include `e2fsprogs`. Coop refuses a larger new instance or a reprovision
 that must regrow a replacement disk when the image lacks a verified resize
 capability; rebuild the base image or boot a separate instance at the image's
@@ -872,15 +872,17 @@ shell before retrying. A grow failure is not by
 itself evidence of filesystem corruption. See the [Firecracker repair guide](backends.md#offline-filesystem-diagnosis-and-repair-on-linux)
 for offline diagnosis after inspecting `coop logs`.
 
-By default the instance is left stopped and the change takes effect on the next
-`coop start`. Pass `--start` to boot it immediately. If a start fails and the
-instance is confirmed stopped, coop restores the previous memory and vCPU
-configuration. A start can also report an error after the VM begins running;
-in that case coop keeps the new configuration so it matches the running VM.
-If the VM state cannot be determined, coop also keeps the new configuration
-and reports that uncertainty. Inspect the instance before retrying.
+By default the instance returns to its original running or stopped state.
+Pass `--start` to leave it running. Memory and vCPU changes to a stopped
+instance without `--start` take effect on the next boot. For a change to an
+initially stopped instance, if the backend's start fails while the VM is
+confirmed stopped, Coop restores the previous memory and vCPU configuration.
+A start can also report an error after the VM begins running; in that case
+Coop keeps the new configuration so it matches the running VM. A failed
+restart of an initially running instance can leave its new settings recorded
+even if the VM stops. Inspect the instance before retrying.
 
-For a disk-only resize, a failed `--start` leaves the disk change and pending
+For a disk-only resize, a failed grow leaves the disk change and pending
 intent in place. The VM may already be running; inspect its status before retrying.
 
 Combining `--size` with `--mem`/`--vcpus` applies the disk change first, then the

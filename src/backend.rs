@@ -216,6 +216,14 @@ pub struct InstanceOperationGuard {
 }
 
 impl InstanceOperationGuard {
+    /// Recover a stopped proof without releasing the operation lock. The
+    /// caller must have completed a backend operation that leaves the VM
+    /// stopped while this guard was held.
+    pub(crate) fn into_stopped(self, inst: Instance) -> StoppedInstance {
+        let Self { _lock: lock } = self;
+        StoppedInstance::new(inst, lock)
+    }
+
     /// Reacquire lifecycle serialization after running an arbitrary guest hook
     /// without the lock, then let the caller revalidate the resulting state.
     pub(crate) fn acquire(inst: &Instance) -> Result<Self> {
@@ -1144,6 +1152,14 @@ pub trait VmBackend: std::fmt::Display {
         cfg: &CoopConfig,
         running: RunningInstance,
     ) -> Result<(StoppedInstance, StopOutcome)>;
+    /// Stop a VM started for a resize while retaining the operation lock.
+    /// No user forwards or agent bootstrap were installed on this boot.
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance>;
     /// Finish backend cleanup for a confirmed-stopped instance.
     /// Lima has no host TAP; Firecracker deletes it while the operation lock
     /// carried by `stopped` prevents a concurrent restart.
@@ -1549,6 +1565,20 @@ impl VmBackend for FirecrackerBackend {
         Ok((StoppedInstance::new(inst, operation), outcome))
     }
 
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        if inst.probe_liveness()? {
+            crate::vm::FirecrackerVm::from_running_unchecked(cfg, inst).stop()?;
+        }
+        Ok(operation.into_stopped(inst.clone()))
+    }
+
     fn cleanup_stopped(&self, cfg: &CoopConfig, stopped: &StoppedInstance) -> Result<()> {
         let runtime = crate::vm::cleanup_runtime_paths(stopped.instance())
             .and_then(|()| crate::firecracker_jail::cleanup_stopped(stopped.instance()));
@@ -1848,6 +1878,23 @@ impl VmBackend for LimaBackend {
             None => bail!("Lima instance '{}' is absent", inst.name),
         };
         Ok((StoppedInstance::new(inst, operation), outcome))
+    }
+
+    fn stop_started_with_guard(
+        &self,
+        _cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        match crate::lima::probe_state(inst)? {
+            Some(crate::lima::LimaState::Running) => crate::lima::stop_running(inst)?,
+            Some(crate::lima::LimaState::Stopped) => {}
+            Some(state) => bail!("Lima instance '{}' is {state}; cannot stop", inst.name),
+            None => bail!("Lima instance '{}' is absent", inst.name),
+        }
+        Ok(operation.into_stopped(inst.clone()))
     }
 
     fn destroy_instance(&self, _cfg: &CoopConfig, inst: &Instance) -> Result<()> {

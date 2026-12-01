@@ -955,8 +955,20 @@ fn restart_instance(
     cfg.validate_and_warn_for_agents(&inst.agents()?)?;
     let _provisioning = crate::creation_hooks::lock_provisioning(inst)?;
     let stopped = be.as_stopped(inst.clone())?;
-    drop(restart_confirmed_instance(be, cfg, stopped, opts)?);
+    drop(restart_confirmed_instance(
+        be,
+        cfg,
+        stopped,
+        opts,
+        RestartPatPrompt::Allow,
+    )?);
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartPatPrompt {
+    Allow,
+    Skip,
 }
 
 fn restart_confirmed_instance(
@@ -964,6 +976,7 @@ fn restart_confirmed_instance(
     cfg: &mut config::CoopConfig,
     stopped: backend::StoppedInstance,
     opts: &StartOpts<'_>,
+    pat_prompt_mode: RestartPatPrompt,
 ) -> Result<backend::InstanceOperationGuard> {
     let mut inst = stopped.instance().clone();
     tracing::info!("Restarting stopped instance '{}'", inst.name);
@@ -971,28 +984,32 @@ fn restart_confirmed_instance(
 
     let _guard = signal::install_handlers();
 
-    // Binding a VM takes the operation lock. Release the stopped proof while
-    // asking, then re-read the selected name under the new stopped proof
-    // before booting. The provisioning lock still serializes coop starts.
-    drop(stopped);
-
-    // The recorded workspace supplies a suggestion, never credential authority.
-    let hint = if pat_prompt::RepoHint::needed(cfg, &inst) {
-        pat_prompt::RepoHint::for_instance(&inst)
-            .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+    // Interactive PAT binding cannot hold the operation lock. A resize
+    // restarts without a prompt, so it retains the lock across disk mutation
+    // and boot. The provisioning lock serializes ordinary coop starts while
+    // an interactive restart re-acquires its stopped proof.
+    let mut stopped = if pat_prompt_mode == RestartPatPrompt::Skip {
+        stopped
     } else {
-        pat_prompt::RepoHint::unrecorded()
+        drop(stopped);
+        // The recorded workspace supplies a suggestion, never credential authority.
+        let hint = if pat_prompt::RepoHint::needed(cfg, &inst) {
+            pat_prompt::RepoHint::for_instance(&inst)
+                .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+        } else {
+            pat_prompt::RepoHint::unrecorded()
+        };
+        if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
+            pat_prompt::maybe_prompt_existing_vm(
+                cfg,
+                opts.config_path,
+                &inst,
+                &hint,
+                &pat_prompt::SystemPromptIo::new(opts.no_prompt),
+            )?;
+        }
+        be.as_stopped(inst.clone())?
     };
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
-        pat_prompt::maybe_prompt_existing_vm(
-            cfg,
-            opts.config_path,
-            &inst,
-            &hint,
-            &pat_prompt::SystemPromptIo::new(opts.no_prompt),
-        )?;
-    }
-    let mut stopped = be.as_stopped(inst.clone())?;
     let current = cfg.resolve_instance(Some(&inst.name))?;
     *stopped.instance_mut() = current.clone();
     inst = current;
@@ -2297,7 +2314,7 @@ pub(crate) fn cmd_network(
 
     let operation = if restart_after_change {
         let opts = network_restart_options(&changed.name, config_path, no_agents);
-        match restart_confirmed_instance(be, cfg, stopped, &opts) {
+        match restart_confirmed_instance(be, cfg, stopped, &opts, RestartPatPrompt::Allow) {
             Ok(operation) => Some(operation),
             Err(start_error) => {
                 let cleanup = cmd_stop(be, cfg, &changed);
@@ -2723,11 +2740,12 @@ pub(crate) struct ResizeOpts<'a> {
     pub(crate) mem: Option<config::VmMemory>,
     pub(crate) vcpus: Option<std::num::NonZeroU8>,
     pub(crate) start: bool,
+    pub(crate) config_path: &'a Path,
 }
 
 pub(crate) fn cmd_resize(
     be: &backend::PlatformBackend,
-    cfg: &config::CoopConfig,
+    cfg: &mut config::CoopConfig,
     opts: &ResizeOpts<'_>,
 ) -> Result<()> {
     // A below-minimum `--mem` is rejected at the CLI boundary by
@@ -2735,7 +2753,29 @@ pub(crate) fn cmd_resize(
     // here; no half-applied instance can result from a bad value. (The CLI
     // ArgGroup guarantees at least one of size/mem/vcpus is present.)
     let inst = cfg.resolve_instance(opts.name)?;
-    let stopped = be.as_stopped(inst)?;
+    if let Some(disk_size) = opts.disk {
+        let current = current_disk_bytes(be, &inst)?;
+        let size = disk_size.resolve_from_bytes(current)?;
+        anyhow::ensure!(
+            size.as_bytes() >= current,
+            "Shrinking is not supported (current image: {}; requested: {})",
+            config::format_disk_bytes(current),
+            config::format_disk_bytes(size.as_bytes())
+        );
+    }
+    let was_running = be.as_running(cfg, inst.clone())?.is_some();
+    if was_running {
+        backend::boot_preflight_for_agents(cfg, &inst.agents()?)?;
+    }
+    let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
+    let (stopped, stop_outcome) = if was_running {
+        stop_confirmed(be, cfg, &inst, true)?
+    } else {
+        (be.as_stopped(inst)?, backend::StopOutcome::AlreadyStopped)
+    };
+    let restart = stop_outcome == backend::StopOutcome::StoppedRunning;
+    let resized_inst = stopped.instance().clone();
+    let name = resized_inst.name.clone();
 
     if let Some(disk_size) = opts.disk {
         let new_size = match disk_size {
@@ -2747,35 +2787,66 @@ pub(crate) fn cmd_resize(
         be.resize_disk(cfg, &stopped, new_size)?;
     }
 
-    let _operation = if opts.mem.is_some() || opts.vcpus.is_some() {
-        // The backend applies mem/vcpu and, for `--start`, boots the
-        // instance itself (Lima must boot to validate regardless).
-        let name = stopped.instance().name.clone();
-        let result = be.set_machine_resources(cfg, stopped, opts.mem, opts.vcpus, opts.start);
-        let operation = if opts.disk.is_some() {
-            result.with_context(|| {
+    // A stopped Firecracker disk must boot once to complete online ext4
+    // growth before resize can report success. A running instance returns to
+    // running, while --start explicitly requests that state for any instance.
+    let grow_now = cfg!(target_os = "linux") && opts.disk.is_some();
+    let start_after = opts.start || restart || grow_now;
+    if opts.mem.is_some() || opts.vcpus.is_some() {
+        // A running VM needs the normal restart path to restore its forwards
+        // and guest setup. For an initially stopped VM, the backend's start
+        // also retains its machine-resource rollback on a failed boot.
+        let backend_start = start_after && !restart;
+        let operation = be
+            .set_machine_resources(cfg, stopped, opts.mem, opts.vcpus, backend_start)
+            .with_context(|| {
                 format!(
-                    "Disk image resize for instance '{name}' completed before the machine-resource step failed; ext4 growth may still be pending"
+                    "Resize of instance '{name}' reached the machine-resource step; \
+                     inspect `coop status {name}` before retrying"
                 )
-            })?
-        } else {
-            result?
-        };
-        Some(operation)
-    } else if opts.start {
-        let name = stopped.instance().name.clone();
-        let _operation = be.start_confirmed_stopped(cfg, stopped).with_context(|| {
+            })?;
+        if restart {
+            let stopped = operation.into_stopped(resized_inst.clone());
+            let restart_opts = network_restart_options(&name, opts.config_path, false);
+            restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
+                .with_context(|| {
+                format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+            })?;
+        } else if backend_start && !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
+    } else if restart {
+        let restart_opts = network_restart_options(&name, opts.config_path, false);
+        restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPatPrompt::Skip)
+            .with_context(|| {
+            format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+        })?;
+    } else if start_after {
+        let operation = be.start_confirmed_stopped(cfg, stopped).with_context(|| {
             format!(
                 "Disk image resize for instance '{name}' completed before start failed. \
                  The VM may have started; inspect it with `coop status {name}` before retrying"
             )
         })?;
-        return Ok(());
-    } else {
-        None
-    };
+        if !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
+    }
 
     Ok(())
+}
+
+fn finish_temporary_resize_boot(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    inst: &config::Instance,
+    operation: backend::InstanceOperationGuard,
+) -> Result<()> {
+    if let Ok(target) = be.ssh_target(cfg, inst) {
+        port_forward::teardown_ssh_forwards(inst, &target);
+    }
+    let stopped = be.stop_started_with_guard(cfg, inst, operation)?;
+    cleanup_confirmed_stop(&stopped, |stopped| be.cleanup_stopped(cfg, stopped))
 }
 
 /// Save a stopped instance's filesystem as a reusable image.

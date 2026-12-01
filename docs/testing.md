@@ -451,8 +451,9 @@ cargo test --lib unmount_rejects_name_swapped_to_outside_mount -- --ignored
 The VM integration suite checks host directory, JSON state, template disk, and
 instance disk modes after creation and after commit/restore on both backends.
 On Firecracker it also extends a stopped instance's image without growing ext4,
-retries `coop resize` at that same absolute size, checks the pending marker,
-boots, and checks ext4 capacity after guest growth.
+retries `coop resize` at that same absolute size, checks that guest growth
+completed and the instance returned to stopped state, then boots and checks
+ext4 capacity. A missing guest tool leaves pending growth and a recovery shell.
 
 On Linux hosts with passwordless sudo, e2fsprogs, and loop-mount privileges,
 run `bash tests/privileged-disk.sh` after `cargo build --bin coop`. It exercises

@@ -233,6 +233,13 @@ host_disk_bytes() {
     fi
 }
 
+# Read ext4's reported capacity only while the Firecracker guest is stopped.
+host_ext4_bytes() {
+    local inst="$1"
+    sudo -n dumpe2fs -h "$HOME/.coop/instances/$inst/rootfs.ext4" 2>/dev/null |
+        awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }'
+}
+
 # Cross-platform timeout wrapper. Prefer GNU timeout (Linux, or macOS with
 # coreutils installed as `gtimeout`); fall back to a perl-based implementation
 # since perl ships in the macOS base system.
@@ -4692,12 +4699,17 @@ test_resize_disk_size() {
     echo ""
     echo "=== Phase: resize updates disk size ==="
 
-    local old_bytes old_disk
+    local old_bytes old_disk old_fs_bytes
     if ! old_bytes=$(host_disk_bytes "$INSTANCE"); then
         fail "inspect disk before resize" "host image size unavailable"
         return
     fi
     old_disk=$((old_bytes / 1073741824))
+    if [[ $(uname -s) == Linux ]] &&
+        ! old_fs_bytes=$(host_ext4_bytes "$INSTANCE"); then
+        fail "inspect ext4 before stopped resize" "dumpe2fs failed"
+        return
+    fi
 
     if coop resize "$INSTANCE" --size 1GB; then
         fail "resize rejects decimal GB suffix" "accepted 1GB"
@@ -4733,19 +4745,23 @@ test_resize_disk_size() {
     else
         fail "inspect disk after resize" "host image size unavailable"
     fi
+    if coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "stopped"'* ]]; then
+        pass "resize preserves stopped state"
+    else
+        fail "resize preserves stopped state" "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
     if [[ $(uname -s) == Linux ]]; then
-        if coop status "$INSTANCE" --json &&
-            [[ "$HARNESS_OUT" == *'"disk_growth_pending": true'* ]]; then
-            pass "stopped Firecracker resize reports pending ext4 growth"
+        local new_fs_bytes
+        if new_fs_bytes=$(host_ext4_bytes "$INSTANCE") &&
+            [[ "$new_fs_bytes" -gt "$old_fs_bytes" ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "stopped"'* ]] &&
+            [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+            pass "stopped Firecracker resize grows ext4 and restores stopped state"
         else
-            fail "stopped Firecracker resize reports pending ext4 growth" \
-                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
-        fi
-        if coop_fails commit "$INSTANCE" --image "${INSTANCE}-pending-grow" &&
-            [[ "$HARNESS_ERR" == *"disk growth pending"* ]]; then
-            pass "commit rejects a disk with pending growth"
-        else
-            fail "commit rejects a disk with pending growth" "$HARNESS_ERR"
+            fail "stopped Firecracker resize grows ext4 and restores stopped state" \
+                "ext4 before=$old_fs_bytes after=$new_fs_bytes status=$HARNESS_OUT stderr=$HARNESS_ERR"
         fi
     fi
 }
@@ -4784,23 +4800,24 @@ test_resize_retry_firecracker() {
         return
     fi
 
+    local grow_started_ms grow_finished_ms
+    grow_started_ms=$(date +%s%3N)
     if ! coop resize "$INSTANCE" --size "${target_gib}GiB"; then
         fail "same-size Firecracker resize retry exits 0" "stderr: $HARNESS_ERR"
         return
     fi
-    if ! coop status "$INSTANCE" --json ||
-        [[ "$HARNESS_OUT" != *'"disk_growth_pending": true'* ]]; then
-        fail "same-size retry keeps growth pending" "status=$HARNESS_OUT"
-        return
-    fi
-    local grow_started_ms grow_finished_ms
-    grow_started_ms=$(date +%s%3N)
-    if ! coop start "$INSTANCE" --no-agents; then
-        fail "boot completes pending Firecracker growth" "stderr=$HARNESS_ERR"
-        return
-    fi
     grow_finished_ms=$(date +%s%3N)
-    echo "Firecracker real-grow boot: $((grow_finished_ms - grow_started_ms)) ms"
+    if ! coop status "$INSTANCE" --json ||
+        [[ "$HARNESS_OUT" != *'"disk_growth_pending": false'* ]] ||
+        [[ "$HARNESS_OUT" != *'"state": "stopped"'* ]]; then
+        fail "same-size retry completes growth and stops" "status=$HARNESS_OUT"
+        return
+    fi
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "boot after completed Firecracker growth" "stderr=$HARNESS_ERR"
+        return
+    fi
+    echo "Firecracker real-grow resize: $((grow_finished_ms - grow_started_ms)) ms"
     if ! guest_exec sh -c 'test "$(findmnt -n -o FSTYPE --mountpoint /)" = ext4 &&
         test "$(findmnt -n -o MAJ:MIN --mountpoint /)" = "$(lsblk -dn -o MAJ:MIN /dev/vda)" &&
         test "$(sudo -n blockdev --getsize64 /dev/vda)" -gt "$(df -B1 --output=size / | tail -n 1)"'; then
@@ -4836,12 +4853,8 @@ test_resize_retry_firecracker() {
 
     # An older image without the tool must leave the VM usable for a recovery
     # shell, retain intent, and complete on a later no-op retry.
-    if ! coop resize "$INSTANCE" --size "${target_gib}GiB"; then
-        fail "record no-op grow for missing-tool recovery" "stderr=$HARNESS_ERR"
-        return
-    fi
-    if coop start "$INSTANCE" --no-agents; then
-        fail "missing resize2fs blocks start" "start unexpectedly succeeded"
+    if coop resize "$INSTANCE" --size "${target_gib}GiB"; then
+        fail "missing resize2fs blocks resize" "resize unexpectedly succeeded"
         return
     elif [[ "$HARNESS_ERR" == *"resize2fs is missing"* ]] &&
         coop status "$INSTANCE" --json &&
@@ -4858,14 +4871,20 @@ test_resize_retry_firecracker() {
         fail "restore guest resize2fs before retry" "stderr=$(guest_stderr) $HARNESS_ERR"
         return
     fi
+    if coop_fails commit "$INSTANCE" --image "${INSTANCE}-pending-grow" &&
+        [[ "$HARNESS_ERR" == *"disk growth pending"* ]]; then
+        pass "commit rejects a disk with pending growth"
+    else
+        fail "commit rejects a disk with pending growth" "$HARNESS_ERR"
+    fi
     local noop_started_ms noop_finished_ms
     noop_started_ms=$(date +%s%3N)
-    if ! coop start "$INSTANCE" --no-agents; then
+    if ! coop resize "$INSTANCE" --size "${target_gib}GiB" --start; then
         fail "same-size guest grow is idempotent" "stderr=$HARNESS_ERR"
         return
     fi
     noop_finished_ms=$(date +%s%3N)
-    echo "Firecracker no-op grow boot: $((noop_finished_ms - noop_started_ms)) ms"
+    echo "Firecracker no-op grow resize: $((noop_finished_ms - noop_started_ms)) ms"
     if coop status "$INSTANCE" --json &&
         [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
         pass "same-size guest grow clears intent without changing ext4"
@@ -4886,7 +4905,7 @@ test_resize_retry_firecracker() {
     baseline_finished_ms=$(date +%s%3N)
     baseline_ms=$((baseline_finished_ms - baseline_started_ms))
     echo "Firecracker normal boot: $baseline_ms ms"
-    echo "Firecracker real-grow added boot time: $((grow_finished_ms - grow_started_ms - baseline_ms)) ms"
+    echo "Firecracker real-grow resize duration: $((grow_finished_ms - grow_started_ms)) ms"
     echo "Firecracker no-op grow added boot time: $((noop_finished_ms - noop_started_ms - baseline_ms)) ms"
     if ! coop stop "$INSTANCE"; then
         fail "stop after normal boot timing" "stderr=$HARNESS_ERR"
@@ -4919,6 +4938,48 @@ test_resize_disk_start() {
     else
         fail "instance is running after disk-only resize --start" \
             "status unavailable for running instance"
+    fi
+
+    if [[ $(uname -s) == Linux ]]; then
+        if ! guest_exec sh -c 'printf running-resize > ~/coop-resize-sentinel'; then
+            fail "seed running resize sentinel" "stderr=$(guest_stderr)"
+            return
+        fi
+        local boot_id_before boot_id_after
+        if ! boot_id_before=$(guest_exec cat /proc/sys/kernel/random/boot_id); then
+            fail "read running VM boot ID before rejected shrink" "stderr=$(guest_stderr)"
+            return
+        fi
+        if coop_fails resize "$INSTANCE" --size 1G &&
+            [[ "$HARNESS_ERR" == *"Shrinking is not supported"* ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+            boot_id_after=$(guest_exec cat /proc/sys/kernel/random/boot_id) &&
+            [[ "$boot_id_before" == "$boot_id_after" ]]; then
+            pass "rejected shrink leaves a running VM untouched"
+        else
+            fail "rejected shrink leaves a running VM untouched" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+        local guest_fs_before guest_fs_after
+        if ! guest_fs_before=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1'); then
+            fail "read ext4 capacity before running resize" "stderr=$(guest_stderr)"
+            return
+        fi
+        if coop resize "$INSTANCE" --size +1G &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+            [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]] &&
+            guest_fs_after=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') &&
+            [[ "$guest_fs_after" -gt "$guest_fs_before" ]] &&
+            guest_exec sh -c 'test "$(cat ~/coop-resize-sentinel)" = running-resize'; then
+            pass "running Firecracker resize restarts with ext4 grown and data preserved"
+        else
+            fail "running Firecracker resize restarts with ext4 grown and data preserved" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR guest=$(guest_stderr)"
+            return
+        fi
     fi
 
     if coop stop "$INSTANCE" >/dev/null 2>&1; then
@@ -4971,6 +5032,21 @@ test_reconfigure() {
         pass "status reflects reconfigured memory (${got_mem} MiB)"
     else
         fail "status reflects reconfigured memory" "expected ${want_mem} MiB, got ${got_mem}"
+    fi
+
+    # A running combined resize takes the stop, resource update, guest grow,
+    # and full restart path. The earlier --start case began stopped.
+    want_mem=3072
+    if coop resize "$INSTANCE" --size +1G --mem "$want_mem" &&
+        coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+        coop status "$INSTANCE" &&
+        [[ "$HARNESS_OUT" == *"Memory: $want_mem MiB"* ]]; then
+        pass "running combined disk and memory resize restores running state"
+    else
+        fail "running combined disk and memory resize restores running state" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        return
     fi
 
     # Return the instance to a stopped state for the phases that follow

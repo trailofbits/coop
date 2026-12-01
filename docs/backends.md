@@ -221,7 +221,7 @@ These settings are ignored on macOS. Lima handles its own networking. coop's gen
 
 ### Resize (disk, memory, vCPUs)
 
-Resizing a stopped Firecracker instance's disk records a durable growth intent, then extends the pinned rootfs image if needed. On the next boot, coop verifies that `/` is writable ext4 on `/dev/vda`, checks the guest block-device size, and runs `resize2fs` with a five-minute deadline after SSH authentication. The start returns success only after guest growth and a `sync`; a failure or unknown completion leaves the intent for retry. A same-size resize records the intent again. Shrinking is not supported. This path no longer runs an automatic offline `e2fsck`; successful online growth does not establish that the filesystem has no latent errors. See [offline diagnosis and repair](#offline-filesystem-diagnosis-and-repair-on-linux).
+Resizing a Firecracker instance's disk records a durable growth intent, then extends the pinned rootfs image if needed. Coop boots the guest to verify that `/` is writable ext4 on `/dev/vda`, checks the guest block-device size, and runs `resize2fs` with a five-minute deadline after SSH authentication. The resize returns success only after guest growth and a `sync`; it stops the guest afterward if the instance began stopped and `--start` was omitted. A failure or unknown completion leaves the intent for retry. A same-size resize records the intent again. Shrinking is not supported. This path no longer runs an automatic offline `e2fsck`; successful online growth does not establish that the filesystem has no latent errors. See [offline diagnosis and repair](#offline-filesystem-diagnosis-and-repair-on-linux).
 
 New Firecracker images record a verified guest resize capability after setup.
 Committed images gain it only if the stopped staged copy has a real executable
@@ -340,7 +340,7 @@ the intentional setup and mount differences listed below:
 | `coop status` | Queries `limactl list --json` | Queries systemd service and main PID (or legacy PID), then the guest via SSH |
 | `coop logs` | Reads Lima's `serial.log` while running | Reads the active Firecracker unit's journal or a stopped VM's saved snapshot; legacy VMs use their log file |
 | `coop shell` | SSH to localhost on Lima-assigned port | SSH over the instance's persisted control mode: guest IP for `legacy_tcp`, Firecracker vsock ProxyCommand for `vsock` |
-| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image and records pending guest growth; `start` runs resize2fs. Mem/vCPU: edits per-instance JSON |
+| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image and grows ext4 during a guest boot. Mem/vCPU: edits per-instance JSON. Preserves running state unless `--start` is given |
 | Resource monitoring | SSH query to guest | SSH query to guest |
 | Docker in guest | Works (full kernel) | Works (with iptables-legacy workaround) |
 | `--mount` host mounts | Live virtiofs (changes visible immediately) | One-time rsync sync (use `push`/`pull` to re-sync) |
