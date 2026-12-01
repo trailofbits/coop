@@ -174,7 +174,7 @@ coop setup [FLAGS]
 | `--agent <agent>` | Install `claude`, `codex`, or `grok` in the image (repeatable). New images default to all three; an existing image keeps its recorded set when omitted. Changing the set requires `--rebuild`. |
 | `--profile <list>` | Comma-separated install profiles: `python`, `node`, `c`, `fuzz`, `rust`, `go` |
 | `--extra-packages <list>` | Comma-separated extra apt packages to install (Linux/Firecracker only; Lima refuses this option) |
-| `--post-install <path>` | Path to a post-install script to run during Linux image provisioning (host chroot by default; experimental Firecracker builder with `COOP_TEST_BUILDER_VM=1`; Lima refuses this option) |
+| `--post-install <path>` | Path to a post-install script to run inside the Linux image builder VM (Lima refuses this option) |
 | `--template-size <GiB>` | Template rootfs size in GiB (default: 8) |
 | `--image <name>` | Named image to build (default: `default`) |
 | `--guest-user <name>` | Guest username to bake into the image (default: `ubuntu`). |
@@ -183,11 +183,10 @@ coop setup [FLAGS]
 The Linux `--post-install` script runs in its own shell. Its filesystem changes
 remain in the image, while its shell variables, working directory, and `exit 0`
 do not skip the final image marker and cleanup. A nonzero exit fails the build.
-An existing Linux base image needs explicit `--rebuild` to switch between the
-host chroot and experimental builder. On Linux, a committed checkpoint also
-needs `--rebuild` when setup inputs change, because replacing it would discard
-guest changes. Older Linux images whose origin is unknown need the same
-explicit choice when stale.
+Linux base images built by the former host chroot are rebuilt in the builder VM
+on the next `coop setup`. A committed checkpoint needs `--rebuild` when setup
+inputs change, because replacing it would discard guest changes. Older Linux
+images whose origin is unknown need the same explicit choice when stale.
 
 Setup confirmations default to no. Empty input, end-of-file, and non-terminal
 stdin decline the action; pass `--yes` for an intentional non-interactive run.

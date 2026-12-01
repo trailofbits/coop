@@ -41,15 +41,15 @@ The runner logs `TIMING build:*` durations, and the suite logs `TIMING test:*`
 durations, so shard logs show which work is on the critical path.
 The KVM matrix sets `COOP_TEST_SKIP_BRIDGE=1` because regular CI runs that
 host-only gate. Unsharded full runs still include it.
-The `selective` shard alone sets `COOP_TEST_BUILDER_VM=1` to exercise the
-experimental Linux builder. Its post-install witness runs inside Firecracker,
+The `selective` shard exercises the Linux builder's recovery paths. Its
+post-install witness runs inside Firecracker,
 disables SSH and vsock before the detached provisioning unit repairs them, and
 the resulting Codex-only image boots as two project VMs with distinct allocated
 IPs, an alternate guest user, and a Python profile. A successful `exit 0` in
 post-install is also checked by booting the rebuilt image. The shard checks
 failed provisioning, timeout inside the detached unit, handled interruption, and
-retry after a hard interruption, including builder VM and TAP teardown. Other
-shards use the default chroot path. Full agent/profile combinations and the
+retry after a hard interruption, including builder VM and TAP teardown. All
+Linux shards use the builder for image setup. Full agent/profile combinations and the
 macOS/Lima backend are separate validation gates.
 
 ## Cross-platform compile and lint checks
@@ -474,7 +474,7 @@ rejection, sparse copy, and reuse of staging data left by an interrupted copy.
 It holds the loop mount busy to check that unmount fails and the mounted disk
 cannot be removed, then verifies the unmounted path is accepted.
 It also waits for a short-lived holder during interrupted-mount recovery and
-removes the fixed chroot child mounts before rebuilding.
+removes fixed child mounts left by an interrupted legacy chroot build before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
 checks that the inconsistent inode remains unrepaired with growth pending.

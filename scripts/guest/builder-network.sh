@@ -1,4 +1,4 @@
-# Installed only by the experimental Firecracker builder. The root oneshot
+# Installed by the Firecracker builder. The root oneshot
 # runs before networkd, which normally drops to systemd-network and cannot
 # write the per-instance config itself.
 mkdir -p /usr/local/libexec /etc/systemd/system

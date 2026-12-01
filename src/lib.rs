@@ -1548,6 +1548,7 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn format_duration(duration: Duration) -> String {
     format!("{}s", duration.as_secs())
 }

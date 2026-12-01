@@ -384,7 +384,6 @@ const IMAGE_TOOLS: &[SetupTool] = &[
     SetupTool::Install,
     SetupTool::Mv,
     SetupTool::Tee,
-    SetupTool::Chroot,
     SetupTool::Rmdir,
     SetupTool::MkfsExt4,
     SetupTool::E2fsck,
@@ -737,22 +736,12 @@ pub fn restore_instance_rootfs(cfg: &CoopConfig, inst: &Instance, image: &ImageN
 
 // ── Mount guard (RAII) ─────────────────────────────────────────
 
-/// How a [`MountGuard`] was set up, selecting the matching teardown on drop.
-#[cfg(target_os = "linux")]
-enum MountKind {
-    /// Single loop mount of the rootfs.
-    Simple,
-    /// Full chroot: rootfs plus proc/sys/dev/devpts/tmp.
-    Chroot,
-}
-
 /// RAII guard that unmounts a filesystem on drop, preventing leaked
 /// mounts if an operation between mount and unmount fails.
 #[cfg(target_os = "linux")]
 struct MountGuard {
     mount_path: String,
     disk_path: PathBuf,
-    kind: MountKind,
     mounted: bool,
     _mount_lock: crate::fs_util::FileLock,
 }
@@ -766,20 +755,6 @@ impl MountGuard {
         Ok(Self {
             mount_path: mount_path.to_string(),
             disk_path: PathBuf::from(rootfs),
-            kind: MountKind::Simple,
-            mounted: true,
-            _mount_lock: mount_lock,
-        })
-    }
-
-    /// Full chroot mount: rootfs + proc/sys/dev/devpts/tmp.
-    fn chroot(rootfs: &str, mount_path: &str) -> Result<Self> {
-        let mount_lock = crate::fs_util::lock_sibling(Path::new(mount_path))?;
-        mount_chroot(rootfs, mount_path)?;
-        Ok(Self {
-            mount_path: mount_path.to_string(),
-            disk_path: PathBuf::from(rootfs),
-            kind: MountKind::Chroot,
             mounted: true,
             _mount_lock: mount_lock,
         })
@@ -787,10 +762,7 @@ impl MountGuard {
 
     /// Tear down the mount while errors can still abort publication.
     fn finish(mut self) -> Result<()> {
-        match self.kind {
-            MountKind::Chroot => self.unmount_with(unmount_chroot),
-            MountKind::Simple => self.unmount_with(unmount_simple),
-        }
+        self.unmount_with(unmount_simple)
     }
 
     fn unmount_with(&mut self, unmount: impl FnOnce(&Path, &str) -> Result<()>) -> Result<()> {
@@ -808,10 +780,7 @@ impl Drop for MountGuard {
         if !self.mounted {
             return;
         }
-        let result = match self.kind {
-            MountKind::Chroot => unmount_chroot(&self.disk_path, &self.mount_path),
-            MountKind::Simple => unmount_simple(&self.disk_path, &self.mount_path),
-        };
+        let result = unmount_simple(&self.disk_path, &self.mount_path);
         if let Err(error) = result {
             tracing::warn!(
                 "Failed to clean up mount {} (non-fatal during error recovery): {error}",
@@ -1379,7 +1348,6 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     if !opts.rebuild {
         validate_image_publication(cfg, image)?;
     }
-    let builder_mode = std::env::var("COOP_TEST_BUILDER_VM").as_deref() == Ok("1");
     let agents = resolve_image_agents(
         cfg,
         image,
@@ -1393,11 +1361,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // Compose the install recipe and compute its hashes.
     let recipe_script =
         compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
-    let script_hash = if builder_mode {
-        Sha256Hash::of(format!("{recipe_script}{SCRIPT_BUILDER_NETWORK}"))
-    } else {
-        Sha256Hash::of(&recipe_script)
-    };
+    let script_hash = Sha256Hash::of(format!("{recipe_script}{SCRIPT_BUILDER_NETWORK}"));
     let post_install_content = load_post_install(opts.post_install.as_ref())?;
     let recipe = BuildRecipe {
         profiles: &profiles,
@@ -1414,7 +1378,6 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
             Ok(existing) => existing_image_needs_rebuild(
                 &existing,
                 image,
-                builder_mode,
                 recipe.script_hash,
                 recipe.post_install_hash,
             )?,
@@ -1432,8 +1395,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // so a crash mid-build leaves the old image intact.
     let staging = template.with_extension("ext4.new");
 
-    // SIGKILL can bypass MountGuard while a chroot child is still running.
-    // Reap the fixed shared mount tree before replacing any staging disk.
+    // Recover a mount left by an interrupted setup before replacing its disk.
     crate::fs_util::private_dir(&cfg.image_dir(image))
         .context("Failed to create image directory")?;
     crate::privileged_disk::recover_stale_template_mount(&staging)
@@ -1463,18 +1425,11 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
         origin: ImageOrigin::Built,
-        capabilities: if builder_mode {
-            BTreeSet::from([
-                ImageCapability::FirecrackerVsockSsh,
-                ImageCapability::FirecrackerOnlineExt4Growth,
-                ImageCapability::FirecrackerGuestNetwork,
-            ])
-        } else {
-            BTreeSet::from([
-                ImageCapability::FirecrackerVsockSsh,
-                ImageCapability::FirecrackerOnlineExt4Growth,
-            ])
-        },
+        capabilities: BTreeSet::from([
+            ImageCapability::FirecrackerVsockSsh,
+            ImageCapability::FirecrackerOnlineExt4Growth,
+            ImageCapability::FirecrackerGuestNetwork,
+        ]),
     };
 
     let result = build_template(cfg, opts, image, &recipe, &template_config, &staging);
@@ -1496,7 +1451,6 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
 fn existing_image_needs_rebuild(
     existing: &TemplateConfig,
     image: &ImageName,
-    builder_mode: bool,
     current_hash: Sha256Hash,
     current_post_hash: Option<Sha256Hash>,
 ) -> Result<bool> {
@@ -1510,7 +1464,12 @@ fn existing_image_needs_rebuild(
              checkpoint discards its contents"
         );
     }
-    if !template_config_needs_rebuild(existing, current_hash, current_post_hash) {
+    if !template_config_needs_rebuild(existing, current_hash, current_post_hash)
+        && (existing.origin != ImageOrigin::Built
+            || existing
+                .capabilities
+                .contains(&ImageCapability::FirecrackerGuestNetwork))
+    {
         return Ok(false);
     }
     match existing.origin {
@@ -1523,18 +1482,6 @@ fn existing_image_needs_rebuild(
             "Image '{image}' predates image-origin tracking and may contain a committed \
              checkpoint. Its setup inputs changed; pass `--rebuild` to replace it explicitly"
         ),
-    }
-    if existing
-        .capabilities
-        .contains(&ImageCapability::FirecrackerGuestNetwork)
-        != builder_mode
-    {
-        bail!(
-            "Image '{image}' was built with a different Linux provisioning mode. \
-             Switching between the host chroot and experimental Firecracker builder \
-             requires `coop setup --image {image} --rebuild`; rebuilding a committed \
-             checkpoint discards its contents"
-        );
     }
     Ok(true)
 }
@@ -1640,33 +1587,15 @@ fn build_template(
     let marker_json = serde_json::to_string_pretty(template_config)
         .context("Failed to serialize version marker")?;
     let full_script = compose_full_script(recipe.script, &marker_json, recipe.post_install_content);
-    if template_config
-        .capabilities
-        .contains(&ImageCapability::FirecrackerGuestNetwork)
-    {
-        install_guest_packages_in_builder(
-            cfg,
-            image,
-            output_path,
-            &full_script,
-            &opts.guest_user,
-            &template_config.agents,
-            opts.builder_timeout,
-        )?;
-    } else {
-        install_guest_packages(
-            cfg,
-            output_path,
-            &full_script,
-            &opts.guest_user,
-            &template_config.agents,
-            opts.builder_timeout,
-        )?;
-        // A root post-install script can replace or disable the control listener.
-        // Re-establish the canonical files only after all guest-authored setup has
-        // completed, then verify that unmounting succeeds before publication.
-        patch_image_vsock_listener(output_path, &cfg.data_dir.join("rootfs-mount"))?;
-    }
+    install_guest_packages_in_builder(
+        cfg,
+        image,
+        output_path,
+        &full_script,
+        &opts.guest_user,
+        &template_config.agents,
+        opts.builder_timeout,
+    )?;
 
     // Clean up intermediate files
     eprintln!("  Cleaning up...");
@@ -1784,10 +1713,10 @@ fn compose_recipe_for_agents(
 
     let mut s = String::with_capacity(8192);
 
-    // Preamble (chroot workarounds + initial apt-get update)
+    // Preamble (guest setup workarounds + initial apt-get update)
     s.push_str(SCRIPT_PREAMBLE);
 
-    // Export GUEST_USER so the chroot scripts (`guest-config.sh`,
+    // Export GUEST_USER so the guest scripts (`guest-config.sh`,
     // `claude-code.sh`) and any user-supplied post-install can pick it
     // up. `GuestUser::new` validated the name against POSIX-portable
     // chars, so single-quoting is sufficient against shell injection.
@@ -1864,7 +1793,7 @@ fn compose_recipe_for_agents(
 
     // Guest config sets the user and shortcuts before selected installers run.
     s.push_str(SCRIPT_GUEST_CONFIG);
-    // Direct binary download (runs as root in chroot, installs for guest user).
+    // Direct binary download (runs as root, installs for guest user).
     if agents.contains(crate::agents::AgentId::Claude) {
         s.push_str(SCRIPT_CLAUDE_CODE);
     }
@@ -1896,7 +1825,7 @@ fn append_agent_exports(script: &mut String, agents: &crate::agents::AgentSet) {
     }
 }
 
-/// Compose the full chroot script from recipe + marker + post-install + cleanup.
+/// Compose the full guest script from recipe, marker, post-install, and cleanup.
 fn compose_full_script(
     recipe: &str,
     version_marker_json: &str,
@@ -2871,7 +2800,7 @@ fn create_ext4_image(cfg: &CoopConfig, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Experimental builder path for issue #474. The old image is still staged;
+/// The old image is still staged;
 /// only this disposable instance's disk is ever booted or modified by guests.
 #[cfg(target_os = "linux")]
 fn ensure_firecracker_builder_name(cfg: &CoopConfig) -> Result<InstanceName> {
@@ -3520,146 +3449,6 @@ fn cleanup_builder_vm(cfg: &CoopConfig, builder: &Instance) -> Result<()> {
     Ok(())
 }
 
-/// Mount the template rootfs and run the install script in a chroot.
-#[cfg(target_os = "linux")]
-fn install_guest_packages(
-    cfg: &CoopConfig,
-    image_path: &Path,
-    script: &str,
-    guest_user: &GuestUser,
-    agents: &crate::agents::AgentSet,
-    builder_timeout: Option<Duration>,
-) -> Result<()> {
-    eprintln!("  Installing guest packages (Docker and selected coding agents)...");
-    eprintln!("  This requires sudo and may take several minutes.");
-
-    let template_str = image_path.display().to_string();
-    let mount_dir = cfg.data_dir.join("rootfs-mount");
-    let mount_str = mount_dir.display().to_string();
-
-    let guard = MountGuard::chroot(&template_str, &mount_str)?;
-
-    let host_deadline = chroot_host_deadline(builder_timeout);
-    let mut command = SetupTool::Chroot
-        .elevated_with_deadline(host_deadline)?
-        .arg(&mount_str);
-    if let Some(timeout) = builder_timeout {
-        let timeout_arg = crate::format_duration(timeout);
-        command = command.args(["/usr/bin/timeout", timeout_arg.as_str()]);
-    }
-    command
-        .args(["/bin/bash", "-c"])
-        .redacted_arg(script)
-        .run_bounded(host_deadline)
-        .context("Guest package installation failed")?;
-
-    verify_chroot_binaries(&mount_str, guest_user, agents)?;
-
-    guard.finish()
-}
-
-fn chroot_host_deadline(builder_timeout: Option<Duration>) -> Duration {
-    builder_timeout.map_or(SETUP_TOOL_DEADLINE, |timeout| {
-        timeout.saturating_add(Duration::from_secs(60))
-    })
-}
-
-/// Verify critical binaries exist in the chroot after provisioning.
-///
-/// The fixed resize2fs path is checked without following guest symlinks.
-/// Other agent binaries are tested inside the newly built chroot so their
-/// absolute symlink targets resolve against the guest root.
-fn verify_chroot_binaries(
-    mount_str: &str,
-    guest_user: &GuestUser,
-    agents: &crate::agents::AgentSet,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    verify_guest_regular_file(Path::new(mount_str), &["usr", "sbin"], "resize2fs", true)
-        .context("New Firecracker image lacks guest resize2fs")?;
-    crate::guest::verify_required_binaries_for_agents(
-        guest_user,
-        agents,
-        "install script",
-        |path| {
-            let path = path.to_string();
-            let status = chroot_test_executable(mount_str, &path)?;
-            if status.success() {
-                return Ok(true);
-            }
-            if status.code() != Some(1)
-                || !chroot_test_executable(mount_str, "/usr/bin/test")?.success()
-            {
-                bail!("Could not verify guest binary {path}: chroot probe failed with {status}");
-            }
-            Ok(false)
-        },
-        String::new,
-    )
-}
-
-fn chroot_test_executable(mount_str: &str, path: &str) -> Result<std::process::ExitStatus> {
-    const PROBE_DEADLINE: Duration = Duration::from_secs(30);
-    let (mut command, mode) = SetupTool::Chroot
-        .elevated_with_deadline(PROBE_DEADLINE)?
-        .args([mount_str, "/usr/bin/test", "-x", path])
-        .bounded_command()?;
-    command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::process_output::run_status_bounded_with_mode(&mut command, PROBE_DEADLINE, None, mode)
-        .with_context(|| format!("Failed to run guest binary probe for {path}"))
-}
-
-#[cfg(target_os = "linux")]
-fn mount_chroot(rootfs: &str, mount_str: &str) -> Result<()> {
-    let disk = Path::new(rootfs);
-    crate::privileged_disk::mount(disk)?;
-    let result = (|| {
-        for child in ["proc", "sys", "dev", "devpts", "tmp"] {
-            crate::privileged_disk::mount_sub(disk, child)?;
-        }
-        if let Err(e) = crate::privileged_disk::write_resolv_conf(disk) {
-            tracing::debug!("Failed to copy resolv.conf into chroot (non-fatal): {e}");
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = unmount_chroot(disk, mount_str);
-    }
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn unmount_chroot(disk: &Path, mount_str: &str) -> Result<()> {
-    let mut first_error = None;
-    for child in ["tmp", "devpts", "dev", "sys", "proc"] {
-        if let Err(e) = crate::privileged_disk::unmount_sub(disk, child) {
-            first_error.get_or_insert_with(|| {
-                anyhow::anyhow!("Failed to unmount {mount_str}/{child}: {e}")
-            });
-        }
-    }
-    if let Err(e) = crate::privileged_disk::unmount(disk) {
-        first_error.get_or_insert_with(|| anyhow::anyhow!("Failed to unmount {mount_str}: {e}"));
-    }
-    if first_error.is_some() {
-        // A child can briefly retain cwd or an open descriptor after its
-        // parent exits. Retry only the mounts still present, while the guard
-        // continues to hold the shared mount lock.
-        crate::privileged_disk::recover_template_mount_under_lock(disk)
-            .context("Failed to finish chroot mount cleanup")?;
-    }
-    if let Err(error) = SetupTool::Rmdir
-        .elevated()?
-        .arg(mount_str)
-        .run_bounded(SETUP_TOOL_DEADLINE)
-    {
-        tracing::warn!("Failed to remove mount directory {mount_str} (non-fatal): {error}");
-    }
-    Ok(())
-}
-
 // ── General helpers ───────────────────────────────────────────
 
 fn kernel_staging_prefix(path: &Path) -> String {
@@ -3914,7 +3703,6 @@ mod tests {
         let mut guard = MountGuard {
             mount_path: mount_path.display().to_string(),
             disk_path: root.path().join("rootfs.ext4"),
-            kind: MountKind::Simple,
             mounted: true,
             _mount_lock: crate::fs_util::lock_sibling(&mount_path).unwrap(),
         };
@@ -4233,7 +4021,7 @@ mod tests {
         let script = compose_recipe(&[], &[], &user);
         assert!(
             script.contains("export GUEST_USER='vscode'"),
-            "recipe must export GUEST_USER for the chroot scripts:\n{script}"
+            "recipe must export GUEST_USER for guest scripts:\n{script}"
         );
     }
 
@@ -4524,7 +4312,6 @@ mod tests {
             !existing_image_needs_rebuild(
                 &metadata,
                 &opts.image,
-                true,
                 metadata.install_script_hash,
                 None,
             )
@@ -4533,19 +4320,19 @@ mod tests {
         );
         let mut built_image = metadata.clone();
         built_image.origin = ImageOrigin::Built;
-        let error = existing_image_needs_rebuild(
-            &built_image,
-            &opts.image,
-            true,
-            Sha256Hash::of(&recipe),
-            None,
-        )
-        .unwrap_err()
-        .to_string();
         assert!(
-            error.contains("different Linux provisioning mode"),
-            "{error}"
+            existing_image_needs_rebuild(
+                &built_image,
+                &opts.image,
+                metadata.install_script_hash,
+                None,
+            )
+            .unwrap(),
+            "a base image without guest networking must migrate to the builder"
         );
+        metadata.save_for(&cfg, &opts.image).unwrap();
+        build_or_check_template(&cfg, &opts).unwrap();
+        metadata.install_script_hash = Sha256Hash::of("stale recipe");
         metadata.save_for(&cfg, &opts.image).unwrap();
 
         let error = build_or_check_template(&cfg, &opts)
@@ -4837,7 +4624,6 @@ mod tests {
                 SetupTool::Install,
                 SetupTool::Mv,
                 SetupTool::Tee,
-                SetupTool::Chroot,
                 SetupTool::Rmdir,
                 SetupTool::MkfsExt4,
                 SetupTool::E2fsck,
@@ -4858,15 +4644,6 @@ mod tests {
         let error = preflight_bootstrap(&cfg).unwrap_err().to_string();
         assert!(error.contains("Custom firecracker_bin"));
         assert!(error.contains("Remove that override"));
-    }
-
-    #[test]
-    fn explicit_builder_timeout_extends_the_host_deadline() {
-        assert_eq!(chroot_host_deadline(None), SETUP_TOOL_DEADLINE);
-        assert_eq!(
-            chroot_host_deadline(Some(Duration::from_secs(8 * 60 * 60))),
-            Duration::from_secs(8 * 60 * 60 + 60)
-        );
     }
 
     #[cfg(target_os = "linux")]

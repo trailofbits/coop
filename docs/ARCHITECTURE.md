@@ -277,10 +277,9 @@ its trust properties are summarized in [`trust-model.md`](trust-model.md#coop-up
 ## Guest image
 
 The guest runs from a golden image built once and reused (reflink-cloned per
-instance on Firecracker). `setup.rs` builds it via a host chroot by default;
-the opt-in `COOP_TEST_BUILDER_VM=1` path runs the provisioning recipe inside
-a temporary Firecracker builder and applies instance network identity in the
-guest at boot. Both paths use the
+instance on Firecracker). `setup.rs` runs Linux provisioning inside a temporary
+Firecracker builder and applies instance network identity in the guest at boot.
+The builder uses the
 embedded provisioning scripts in `scripts/guest/` (`preamble.sh`,
 `guest-config.sh`, `cleanup.sh`) plus the profile/package installers referenced
 from `guest.rs`. Firecracker uses a minimal CI kernel that is missing several

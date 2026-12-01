@@ -192,24 +192,25 @@ narrower publication path. Neither path authenticates every upstream build
 input. The separately compiled test source does not make production update
 origins runtime-selectable. See [architecture](ARCHITECTURE.md#coop-update).
 
-## Documented, accepted trade-offs
+## Linux image builder boundary
 
-- Native agent installers are trusted build inputs in default Firecracker setup:
-  its host-side chroot is not VM isolation. An experimental
-  `COOP_TEST_BUILDER_VM=1` rebuild runs package, agent, and profile installers
-  inside a temporary Firecracker VM, as Lima provisioning and live updates do.
+- Linux package, agent, and profile installers run inside a temporary
+  Firecracker builder VM, as Lima provisioning and live updates do.
   The host still downloads and unpacks the base image, creates and mounts its
   ext4 disk, injects the SSH public key, and writes minimal boot files. The
   builder uses the normal open TAP/bridge/NAT path and can reach host network
   services even if project VMs are configured for `isolated` mode. It receives
-  no project workspace or user credentials by default. The builder path is a
-  test switch. Images built this way configure their instance IP and hostname
+  no project workspace or user credentials by default. Built images configure
+  their instance IP and hostname
   in the guest at boot, avoiding the normal host mount during creation and
   restore. Host filesystem parsing remains in base preparation, resize,
   commit, and legacy image paths. A saved builder identity directs retry cleanup after a hard
   interruption. The selective Linux KVM shard exercises that recovery and a
   Python profile with an alternate guest user; full profile combinations are
   not yet covered by builder integration tests.
+
+## Documented, accepted trade-offs
+
 - `DOCKER_INSECURE_NO_IPTABLES_RAW=1`, `iptables-legacy`, and a static guest
   resolver are guest-side workarounds for the minimal Firecracker CI kernel.
   See [platform notes](platform-notes.md).
