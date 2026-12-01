@@ -1,7 +1,7 @@
 //! Bounded output capture for host subprocesses.
 
-use std::fs::File;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, ExitStatus, Stdio};
@@ -66,6 +66,25 @@ pub(crate) fn run_status_bounded(
     )
 }
 
+/// Keep the process-group cleanup while allowing an interactive launcher such
+/// as sudo to use the controlling terminal for its password prompt.
+pub(crate) fn run_status_bounded_terminal(
+    command: &mut Command,
+    deadline: Duration,
+    input: Option<&[u8]>,
+    stdin: Option<Stdio>,
+) -> Result<ExitStatus, CaptureError> {
+    let _signals = crate::signal::install_handlers();
+    run_status_bounded_with_terminal(
+        command,
+        deadline,
+        input,
+        stdin,
+        true,
+        crate::signal::shutdown_requested,
+    )
+}
+
 /// Run a bounded command with an already-open input file. The child receives
 /// the descriptor, so privileged tools do not reopen a user-controlled path.
 pub(crate) fn run_status_bounded_with_file(
@@ -90,6 +109,17 @@ fn run_status_bounded_with_shutdown(
     stdin: Option<Stdio>,
     shutdown_requested: impl Fn() -> bool,
 ) -> Result<ExitStatus, CaptureError> {
+    run_status_bounded_with_terminal(command, deadline, input, stdin, false, shutdown_requested)
+}
+
+fn run_status_bounded_with_terminal(
+    command: &mut Command,
+    deadline: Duration,
+    input: Option<&[u8]>,
+    stdin: Option<Stdio>,
+    terminal: bool,
+    shutdown_requested: impl Fn() -> bool,
+) -> Result<ExitStatus, CaptureError> {
     if input.is_some_and(|bytes| bytes.len() > 4096) {
         return Err(CaptureError::InputLimit);
     }
@@ -101,12 +131,24 @@ fn run_status_bounded_with_shutdown(
             Stdio::null()
         }
     }));
+    let mut terminal = if terminal {
+        TerminalHandoff::prepare().map_err(CaptureError::Io)?
+    } else {
+        None
+    };
     let mut child = command.spawn().map_err(CaptureError::Spawn)?;
     let Ok(pid) = i32::try_from(child.id()) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(CaptureError::InvalidPid);
     };
+    if let Some(handoff) = terminal.as_mut()
+        && let Err(error) = handoff.activate(pid)
+    {
+        kill_group(pid, &mut child);
+        let _ = child.wait();
+        return Err(CaptureError::Io(error));
+    }
     if let Some(bytes) = input {
         let Some(mut stdin) = child.stdin.take() else {
             kill_group(pid, &mut child);
@@ -144,6 +186,81 @@ fn run_status_bounded_with_shutdown(
     }
 }
 
+struct TerminalHandoff {
+    tty: File,
+    original_group: libc::pid_t,
+    original_settings: libc::termios,
+    active: bool,
+}
+
+impl TerminalHandoff {
+    fn prepare() -> io::Result<Option<Self>> {
+        let tty = match OpenOptions::new().read(true).write(true).open("/dev/tty") {
+            Ok(tty) => tty,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENXIO | libc::ENOTTY)) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let fd = tty.as_raw_fd();
+        // A background coop process must not seize its caller's terminal.
+        let original_group = unsafe { libc::tcgetpgrp(fd) };
+        if original_group <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if original_group != unsafe { libc::getpgrp() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "coop is not in the terminal's foreground process group",
+            ));
+        }
+        let mut original_settings = unsafe { std::mem::zeroed::<libc::termios>() };
+        if unsafe { libc::tcgetattr(fd, &raw mut original_settings) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self {
+            tty,
+            original_group,
+            original_settings,
+            active: false,
+        }))
+    }
+
+    fn activate(&mut self, pid: i32) -> io::Result<()> {
+        if unsafe { libc::tcsetpgrp(self.tty.as_raw_fd(), pid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.active = true;
+        // The child can reach a tty read before the parent hands over the
+        // foreground group and stop with SIGTTIN. Resume it after handoff.
+        let _ = unsafe { libc::kill(-pid, libc::SIGCONT) };
+        Ok(())
+    }
+}
+
+impl Drop for TerminalHandoff {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // The parent is in the background until the original group is restored.
+        let mut block = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        let mut previous = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+        unsafe {
+            libc::sigemptyset(&raw mut block);
+            libc::sigaddset(&raw mut block, libc::SIGTTOU);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const block, &raw mut previous);
+            libc::tcsetpgrp(self.tty.as_raw_fd(), self.original_group);
+            libc::tcsetattr(
+                self.tty.as_raw_fd(),
+                libc::TCSANOW,
+                &raw const self.original_settings,
+            );
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut());
+        }
+    }
+}
+
 fn terminate_group(pid: i32, child: &mut std::process::Child) {
     // Give wrappers such as sudo time to forward a catchable termination
     // signal to a privileged child before the wrapper is killed.
@@ -164,6 +281,20 @@ pub(crate) fn run_bounded(
         command,
         policy,
         StdoutMode::Head,
+        crate::signal::shutdown_requested,
+    )
+}
+
+pub(crate) fn run_bounded_terminal(
+    command: &mut Command,
+    policy: CapturePolicy,
+) -> Result<BoundedOutput, CaptureError> {
+    let _signals = crate::signal::install_handlers();
+    run_bounded_with_terminal(
+        command,
+        policy,
+        StdoutMode::Head,
+        true,
         crate::signal::shutdown_requested,
     )
 }
@@ -195,6 +326,25 @@ fn run_bounded_with_shutdown(
     stdout_mode: StdoutMode,
     shutdown_requested: impl Fn() -> bool,
 ) -> Result<BoundedOutput, CaptureError> {
+    run_bounded_with_terminal(command, policy, stdout_mode, false, shutdown_requested)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "capture and cleanup share one process lifetime"
+)]
+fn run_bounded_with_terminal(
+    command: &mut Command,
+    policy: CapturePolicy,
+    stdout_mode: StdoutMode,
+    terminal: bool,
+    shutdown_requested: impl Fn() -> bool,
+) -> Result<BoundedOutput, CaptureError> {
+    let mut terminal = if terminal {
+        TerminalHandoff::prepare().map_err(CaptureError::Io)?
+    } else {
+        None
+    };
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -207,6 +357,13 @@ fn run_bounded_with_shutdown(
         let _ = child.wait();
         return Err(CaptureError::InvalidPid);
     };
+    if let Some(handoff) = terminal.as_mut()
+        && let Err(error) = handoff.activate(pid)
+    {
+        kill_group(pid, &mut child);
+        let _ = child.wait();
+        return Err(CaptureError::Io(error));
+    }
     let Some(mut stdout) = child.stdout.take() else {
         kill_group(pid, &mut child);
         let _ = child.wait();
@@ -418,6 +575,151 @@ fn kill_group(pid: i32, child: &mut std::process::Child) {
 #[expect(clippy::panic, clippy::unwrap_used, reason = "process fixtures")]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "PTY driver exercises handoff and cleanup"
+    )]
+    fn terminal_runner_hands_off_and_restores_a_pty() {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const ROLE: &str = "COOP_TERMINAL_HANDOFF_TEST_ROLE";
+        match std::env::var(ROLE).as_deref() {
+            Ok("probe") => {
+                let tty = File::open("/dev/tty").unwrap();
+                assert_eq!(unsafe { libc::tcgetpgrp(tty.as_raw_fd()) }, unsafe {
+                    libc::getpgrp()
+                });
+                return;
+            }
+            Ok("echo_probe") => {
+                let tty = File::open("/dev/tty").unwrap();
+                assert_eq!(unsafe { libc::tcgetpgrp(tty.as_raw_fd()) }, unsafe {
+                    libc::getpgrp()
+                });
+                let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+                assert_eq!(
+                    unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut settings) },
+                    0
+                );
+                settings.c_lflag &= !libc::ECHO;
+                assert_eq!(
+                    unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw const settings) },
+                    0
+                );
+                std::fs::write(std::env::var("COOP_TERMINAL_MARKER").unwrap(), b"ready").unwrap();
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            Ok("driver") => {
+                let tty = File::open("/dev/tty").unwrap();
+                let group = unsafe { libc::getpgrp() };
+                let status = run_status_bounded_terminal(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "process_output::tests::terminal_runner_hands_off_and_restores_a_pty",
+                        ])
+                        .env(ROLE, "probe"),
+                    Duration::from_secs(5),
+                    None,
+                    None,
+                )
+                .unwrap();
+                assert!(status.success());
+                assert_eq!(unsafe { libc::tcgetpgrp(tty.as_raw_fd()) }, group);
+
+                let marker_dir = tempfile::tempdir().unwrap();
+                let marker = marker_dir.path().join("ready");
+                let error = run_status_bounded_with_terminal(
+                    Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "process_output::tests::terminal_runner_hands_off_and_restores_a_pty",
+                        ])
+                        .env(ROLE, "echo_probe")
+                        .env("COOP_TERMINAL_MARKER", &marker),
+                    Duration::from_secs(5),
+                    None,
+                    None,
+                    true,
+                    || marker.exists(),
+                )
+                .unwrap_err();
+                assert!(matches!(error, CaptureError::Interrupted));
+                assert_eq!(unsafe { libc::tcgetpgrp(tty.as_raw_fd()) }, group);
+                let mut settings = unsafe { std::mem::zeroed::<libc::termios>() };
+                assert_eq!(
+                    unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut settings) },
+                    0
+                );
+                assert_ne!(settings.c_lflag & libc::ECHO, 0);
+                return;
+            }
+            _ => {}
+        }
+
+        let mut master = -1;
+        let env_path = CString::new("/usr/bin/env").unwrap();
+        let role = CString::new(format!("{ROLE}=driver")).unwrap();
+        let executable =
+            CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+        let exact = CString::new("--exact").unwrap();
+        let name =
+            CString::new("process_output::tests::terminal_runner_hands_off_and_restores_a_pty")
+                .unwrap();
+        let argv = [
+            env_path.as_ptr(),
+            role.as_ptr(),
+            executable.as_ptr(),
+            exact.as_ptr(),
+            name.as_ptr(),
+            std::ptr::null(),
+        ];
+        let pid = unsafe {
+            libc::forkpty(
+                &raw mut master,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::execv(env_path.as_ptr(), argv.as_ptr());
+                libc::_exit(127);
+            }
+        }
+        let mut master = unsafe { File::from_raw_fd(master) };
+        let started = Instant::now();
+        let status = loop {
+            let mut status = 0;
+            if unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) } == pid {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                panic!("terminal handoff test timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        set_nonblocking(master.as_raw_fd()).unwrap();
+        let mut output = String::new();
+        let _ = std::io::Read::read_to_string(&mut master, &mut output);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "{output}"
+        );
+    }
 
     #[test]
     fn status_runner_distinguishes_exit_timeout_and_cancellation() {

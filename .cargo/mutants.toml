@@ -107,6 +107,15 @@ exclude_re = [
   "src/process_output\\.rs:.*\\brun_status_bounded\\b",
   "src/process_output\\.rs:.*\\brun_status_bounded_with_file\\b",
   "src/process_output\\.rs:.*\\brun_status_bounded_with_shutdown\\b",
+  # Terminal handoff and sudo prompt paths require a controlling PTY. Linux
+  # tests exercise them; the ordinary macOS mutation sweep has no such host.
+  "src/process_output\\.rs:.*\\brun_status_bounded_terminal\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_terminal\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_terminal\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_with_terminal\\b",
+  "src/process_output\\.rs:.*\\bprepare\\b",
+  "src/process_output\\.rs:.*\\bactivate\\b",
+  "src/process_output\\.rs:.*<impl Drop for TerminalHandoff>",
   "src/process_output\\.rs:.*\\brun_bounded_tail\\b",
   # Treating every read error as EINTR, or removing O_NONBLOCK, makes other
   # process tests block forever before libtest can report the focused unit-test

@@ -153,7 +153,7 @@ fn read_apt_configuration(path: &Path) -> Result<Vec<u8>, SetupToolError> {
         Ok(contents) => Ok(contents),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             let mut command = apt_cat_command(path)?.build();
-            let output = crate::process_output::run_bounded(
+            let output = crate::process_output::run_bounded_terminal(
                 &mut command,
                 crate::process_output::CapturePolicy {
                     stdout_max: APT_CONFIG_CAPTURE_LIMIT,
@@ -708,6 +708,7 @@ impl SetupTool {
         TrustedLaunchContext::system()
             .command(sudo)
             .env("PATH", SYSTEM_HELPER_PATH)
+            .terminal()
             .arg("--")
             .arg(timeout.launch_path())
             .arg(ROOT_TIMEOUT_GRACE)
@@ -733,6 +734,7 @@ impl SetupTool {
             .command(sudo)
             .env("PATH", SYSTEM_HELPER_PATH)
             .env("DEBIAN_FRONTEND", "noninteractive")
+            .terminal()
             .arg("--preserve-env=DEBIAN_FRONTEND")
             .arg("--")
             .arg(timeout.launch_path())
@@ -1333,6 +1335,11 @@ mod tests {
         )
         .unwrap();
         let built = SetupTool::apt_command_from(&sudo, &timeout, &apt).build();
+        assert!(SetupTool::apt_command_from(&sudo, &timeout, &apt).uses_terminal());
+        assert!(
+            SetupTool::root_timeout_command(&sudo, &timeout, Duration::from_secs(1))
+                .uses_terminal()
+        );
         assert_eq!(built.get_program(), sudo_path.as_os_str());
         assert_eq!(built.get_current_dir(), Some(Path::new("/")));
         let args = built.get_args().collect::<Vec<_>>();

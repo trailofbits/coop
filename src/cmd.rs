@@ -47,6 +47,7 @@ pub struct Cmd {
     program: OsString,
     args: Vec<Arg>,
     sudo: bool,
+    terminal: bool,
     stdin: ChildStdin,
     env_clear: bool,
     env: Vec<(OsString, OsString)>,
@@ -69,6 +70,7 @@ impl Cmd {
             program: program.as_ref().to_owned(),
             args: Vec::new(),
             sudo: false,
+            terminal: false,
             stdin: ChildStdin::Null,
             env_clear: false,
             env: Vec::new(),
@@ -105,6 +107,17 @@ impl Cmd {
     pub fn sudo(mut self) -> Self {
         self.sudo = true;
         self
+    }
+
+    /// Allow a launcher to authenticate through the controlling terminal.
+    pub(crate) fn terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uses_terminal(&self) -> bool {
+        self.terminal
     }
 
     /// Start the child with no inherited environment.
@@ -215,8 +228,17 @@ impl Cmd {
     pub(crate) fn run_bounded(&self, deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running: {desc}");
-        let status = crate::process_output::run_status_bounded(&mut self.build(), deadline, None)
-            .with_context(|| format!("Failed to run {desc}"))?;
+        let status = if self.terminal {
+            crate::process_output::run_status_bounded_terminal(
+                &mut self.build(),
+                deadline,
+                None,
+                None,
+            )
+        } else {
+            crate::process_output::run_status_bounded(&mut self.build(), deadline, None)
+        }
+        .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
             bail!("{desc} exited with {status}");
         }
@@ -228,9 +250,17 @@ impl Cmd {
     pub(crate) fn run_bounded_with_file(&self, file: File, deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running (file stdin): {desc}");
-        let status =
+        let status = if self.terminal {
+            crate::process_output::run_status_bounded_terminal(
+                &mut self.build(),
+                deadline,
+                None,
+                Some(Stdio::from(file)),
+            )
+        } else {
             crate::process_output::run_status_bounded_with_file(&mut self.build(), deadline, file)
-                .with_context(|| format!("Failed to run {desc}"))?;
+        }
+        .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
             bail!("{desc} exited with {status}");
         }
@@ -241,11 +271,20 @@ impl Cmd {
     pub(crate) fn stdin_write_bounded(&self, data: &[u8], deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running (stdin pipe): {desc}");
-        let status = crate::process_output::run_status_bounded(
-            self.build().stdout(Stdio::null()),
-            deadline,
-            Some(data),
-        )
+        let status = if self.terminal {
+            crate::process_output::run_status_bounded_terminal(
+                self.build().stdout(Stdio::null()),
+                deadline,
+                Some(data),
+                None,
+            )
+        } else {
+            crate::process_output::run_status_bounded(
+                self.build().stdout(Stdio::null()),
+                deadline,
+                Some(data),
+            )
+        }
         .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
             bail!("{desc} exited with {status}");
@@ -297,14 +336,16 @@ impl Cmd {
 
     pub(crate) fn capture_bounded(&self, deadline: Duration, max_output: usize) -> Result<String> {
         let desc = self.describe();
-        let output = crate::process_output::run_bounded(
-            &mut self.build(),
-            crate::process_output::CapturePolicy {
-                stdout_max: max_output,
-                stderr_max: max_output,
-                completion: crate::process_output::CompletionPolicy::Deadline(deadline),
-            },
-        )
+        let policy = crate::process_output::CapturePolicy {
+            stdout_max: max_output,
+            stderr_max: max_output,
+            completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+        };
+        let output = if self.terminal {
+            crate::process_output::run_bounded_terminal(&mut self.build(), policy)
+        } else {
+            crate::process_output::run_bounded(&mut self.build(), policy)
+        }
         .with_context(|| format!("Failed to capture {desc}"))?;
         if !output.status.success() {
             bail!("{desc} exited with {}", output.status);
