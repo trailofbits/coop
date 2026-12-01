@@ -1718,6 +1718,7 @@ fn compose_recipe_for_agents(
     let mut s = String::with_capacity(8192);
 
     // Preamble (guest setup workarounds + initial apt-get update)
+    append_builder_stage(&mut s, "base-update");
     s.push_str(SCRIPT_PREAMBLE);
 
     // Export GUEST_USER so the guest scripts (`guest-config.sh`,
@@ -1730,6 +1731,7 @@ fn compose_recipe_for_agents(
     append_agent_exports(&mut s, agents);
 
     // Install base packages first (provides curl/gpg for repo setup)
+    append_builder_stage(&mut s, "core-tools");
     s.push_str("echo '  [guest] Installing core tools...'\n");
     s.push_str(
         "apt-get install -y -qq \"${APT_OPTS[@]}\" \
@@ -1740,6 +1742,7 @@ fn compose_recipe_for_agents(
     s.push_str(" < /dev/null\n\n");
 
     // Profile pre-install (repo additions like NodeSource)
+    append_builder_stage(&mut s, "profile-pre-install");
     for pre in &pre_installs {
         s.push('\n');
         s.push_str(pre);
@@ -1749,12 +1752,14 @@ fn compose_recipe_for_agents(
     }
 
     // Add third-party repos (curl/gpg now available from base)
+    append_builder_stage(&mut s, "repositories");
     s.push('\n');
     s.push_str(SCRIPT_GH_REPO);
     s.push('\n');
     s.push_str(SCRIPT_DOCKER_REPO);
 
     // Single update covering all third-party repos
+    append_builder_stage(&mut s, "third-party-update");
     s.push_str(
         "\necho '  [guest] Updating package lists \
          (third-party repos)...'\n",
@@ -1770,6 +1775,7 @@ fn compose_recipe_for_agents(
         .collect();
 
     if !third_party.is_empty() {
+        append_builder_stage(&mut s, "third-party-install");
         s.push_str("echo '  [guest] Installing third-party packages...'\n");
         s.push_str(
             "apt-get install -y -qq \"${APT_OPTS[@]}\" \
@@ -1780,6 +1786,7 @@ fn compose_recipe_for_agents(
     }
 
     // Profile post-install scripts (rustup, etc.)
+    append_builder_stage(&mut s, "profile-post-install");
     for post in &post_installs {
         s.push('\n');
         s.push_str(post);
@@ -1796,18 +1803,22 @@ fn compose_recipe_for_agents(
     }
 
     // Guest config sets the user and shortcuts before selected installers run.
+    append_builder_stage(&mut s, "guest-config");
     s.push_str(SCRIPT_GUEST_CONFIG);
     // Direct binary download (runs as root, installs for guest user).
     if agents.contains(crate::agents::AgentId::Claude) {
+        append_builder_stage(&mut s, "claude-installer");
         s.push_str(SCRIPT_CLAUDE_CODE);
     }
     // Codex's native installer keeps the full package under the guest user's home.
     if agents.contains(crate::agents::AgentId::Codex) {
+        append_builder_stage(&mut s, "codex-installer");
         s.push_str(SCRIPT_CODEX);
         s.push_str(SCRIPT_CODEX_ACCOUNT);
     }
     // Grok Build installs under ~/.grok/bin for the guest user.
     if agents.contains(crate::agents::AgentId::Grok) {
+        append_builder_stage(&mut s, "grok-installer");
         s.push_str(SCRIPT_GROK);
     }
 
@@ -1829,6 +1840,14 @@ fn append_agent_exports(script: &mut String, agents: &crate::agents::AgentSet) {
     }
 }
 
+/// A stage marker is optional outside the Firecracker builder, where `/run`
+/// may not exist (for example a script-composition test).
+fn append_builder_stage(script: &mut String, stage: &str) {
+    script.push_str("{ printf '%s\\n' '");
+    script.push_str(stage);
+    script.push_str("' > /run/coop-builder-stage; } 2>/dev/null || true\n");
+}
+
 /// Compose the full guest script from recipe, marker, post-install, and cleanup.
 fn compose_full_script(
     recipe: &str,
@@ -1839,17 +1858,22 @@ fn compose_full_script(
     s.push_str(recipe);
 
     if let Some(pi) = post_install {
+        s.push('\n');
+        append_builder_stage(&mut s, "post-install");
         s.push_str("\necho '  [guest] Running post-install script...'\n");
         s.push_str("(\n");
         s.push_str(pi);
         s.push_str("\n)\n");
     }
 
-    s.push_str("\necho '  [guest] Writing version marker...'\n");
+    s.push('\n');
+    append_builder_stage(&mut s, "version-marker");
+    s.push_str("echo '  [guest] Writing version marker...'\n");
     s.push_str("cat > /etc/coop-template <<'MARKEREOF'\n");
     s.push_str(version_marker_json);
     s.push_str("\nMARKEREOF\n");
 
+    append_builder_stage(&mut s, "cleanup");
     s.push_str(SCRIPT_CLEANUP);
 
     s
@@ -2940,6 +2964,7 @@ fn install_guest_packages_in_builder(
             .context("Cannot create private builder recipe input")?;
         input.write_all(script.as_bytes())?;
         input.write_all(b"\n")?;
+        input.write_all(b"printf '%s\\n' 'builder-network' > /run/coop-builder-stage\n")?;
         input.write_all(SCRIPT_BUILDER_NETWORK.as_bytes())?;
         input.seek(SeekFrom::Start(0))?;
         let mut upload = target.ssh_command()?;
@@ -3179,6 +3204,9 @@ fn wait_builder_provision(
             .is_ok_and(|status| status.success())
         {
             if let Some(code) = builder_recipe_exit_code(target) {
+                if let Some(stage) = builder_recipe_stage(target) {
+                    bail!("Builder recipe exited with status {code} at stage {stage}");
+                }
                 bail!("Builder recipe exited with status {code}");
             }
             bail!("Builder provisioning or listener repair failed in the guest");
@@ -3249,6 +3277,56 @@ fn builder_recipe_exit_code(target: &crate::backend::SshTarget) -> Option<u8> {
     .ok()?;
     output.status.success().then_some(())?;
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+/// A fixed stage name is safe to show; arbitrary recipe output is not.
+#[cfg(target_os = "linux")]
+fn builder_recipe_stage(target: &crate::backend::SshTarget) -> Option<String> {
+    use crate::remote_command::RemoteCommand;
+
+    let mut command = target.ssh_command().ok()?;
+    command.arg("--").arg(target.addr()).arg(
+        RemoteCommand::new()
+            .literal("head -c 64 /run/coop-builder-stage")
+            .into_string(),
+    );
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 64,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(5)),
+        },
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_builder_stage(&output.stdout).map(str::to_owned)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_builder_stage(bytes: &[u8]) -> Option<&str> {
+    let stage = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    [
+        "base-update",
+        "core-tools",
+        "profile-pre-install",
+        "repositories",
+        "third-party-update",
+        "third-party-install",
+        "profile-post-install",
+        "guest-config",
+        "claude-installer",
+        "codex-installer",
+        "grok-installer",
+        "post-install",
+        "version-marker",
+        "cleanup",
+        "builder-network",
+    ]
+    .contains(&stage)
+    .then_some(stage)
 }
 
 #[cfg(target_os = "linux")]
@@ -5235,6 +5313,18 @@ mod tests {
     fn hosts_with_hostname_is_idempotent() {
         let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 coop-vm\n", "coop-a");
         assert_eq!(hosts_with_hostname(&once, "coop-a"), once);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_stage_diagnostics_reject_guest_output() {
+        assert_eq!(
+            super::parse_builder_stage(b"core-tools\n"),
+            Some("core-tools")
+        );
+        assert_eq!(super::parse_builder_stage(b"secret token\n"), None);
+        assert_eq!(super::parse_builder_stage(b"core-tools\nsecret\n"), None);
+        assert_eq!(super::parse_builder_stage(b"core-tools"), None);
     }
 
     #[cfg(target_os = "linux")]
