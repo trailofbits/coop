@@ -9,8 +9,9 @@ set -euo pipefail
 #   1. --yes --keep-data removes the binary and leaves the data dir alone.
 #   2. --yes --purge removes binary, data dir, update-check state, and
 #      any coop SSH config blocks.
-#   3. Non-interactive (non-TTY) without --yes exits non-zero with a hint.
-#   4. The dev-build guard refuses to remove a binary that lives under
+#   3. A failed data-directory wipe preserves the binary for retry.
+#   4. Non-interactive (non-TTY) without --yes exits non-zero with a hint.
+#   5. The dev-build guard refuses to remove a binary that lives under
 #      `target/release` or `target/debug`.
 #
 # Run manually:   ./tests/integration-uninstall.sh
@@ -106,7 +107,6 @@ JSON
 seed_data_dir() {
     local data_dir="$HOME/.coop"
     mkdir -p "$data_dir/images" "$data_dir/instances"
-    # Touch a config so config_path_is_under_data_dir has something to look at.
     : > "$data_dir/config.toml"
 }
 
@@ -128,8 +128,10 @@ Host github.com
 EOF
 }
 
-# Fresh copy of the binary at $TMPDIR/bin/coop for each test that removes it.
+# Replace the disposable binary even when the previous test preserved it.
+# Policy builds are read-only, so cp cannot overwrite an existing copy.
 fresh_binary() {
+    rm -f "$TMPDIR/bin/coop"
     cp "$STABLE_BIN" "$TMPDIR/bin/coop"
 }
 
@@ -171,15 +173,59 @@ else
     fail "uninstall --yes --keep-data exited non-zero" "$(tail -5 "$TMPDIR/t1.log")"
 fi
 
-# ── Test 2: --yes --purge wipes everything ───────────────────────────────────
+# A config load failure must not redirect a purge to the default directory.
+fresh_binary
+printf '[invalid\n' > "$TMPDIR/malformed.toml"
+for cfg in "$TMPDIR/missing.toml" "$TMPDIR/malformed.toml"; do
+    if ! "$TMPDIR/bin/coop" --config "$cfg" uninstall --yes --purge > "$TMPDIR/config-error.log" 2>&1 \
+        && grep -q -- '--keep-data' "$TMPDIR/config-error.log" \
+        && [[ -f "$HOME/.coop/config.toml" && -f "$TMPDIR/bin/coop" ]]; then
+        pass "uninstall preserves data and binary for $(basename "$cfg")"
+    else
+        fail "uninstall selected a fallback or omitted recovery instructions for $(basename "$cfg")"
+    fi
+done
+if "$TMPDIR/bin/coop" --config "$TMPDIR/malformed.toml" uninstall --yes --keep-data \
+    && [[ -f "$HOME/.coop/config.toml" && ! -f "$TMPDIR/bin/coop" ]]; then
+    pass "explicit keep-data permits uninstall with a malformed config"
+else
+    fail "keep-data recovery with a malformed config failed"
+fi
 
-echo "==> Test 2: --yes --purge removes binary + data + update-check state"
+# A regular file at data_dir makes remove_dir_all fail without requiring root
+# privileges or relying on permissions that root can bypass.
+echo "==> Test 2: failed data-directory wipe keeps binary for retry"
+fresh_binary
+WIPE_BLOCKER="$TMPDIR/data-dir-file"
+: > "$WIPE_BLOCKER"
+printf 'data_dir = "%s"\n' "$WIPE_BLOCKER" > "$TMPDIR/wipe-failure.toml"
+if "$TMPDIR/bin/coop" --config "$TMPDIR/wipe-failure.toml" uninstall --yes --purge \
+    > "$TMPDIR/wipe-failure.log" 2>&1; then
+    fail "uninstall succeeded despite failed data-directory wipe"
+elif grep -Fq "Failed to remove data directory $WIPE_BLOCKER" "$TMPDIR/wipe-failure.log" \
+    && [[ -f "$WIPE_BLOCKER" && -f "$TMPDIR/bin/coop" ]]; then
+    pass "failed wipe reports its cause and preserves data and binary"
+else
+    fail "failed wipe did not preserve binary or report the data-directory error" \
+        "$(tail -5 "$TMPDIR/wipe-failure.log")"
+fi
+
+# ── Test 3: --yes --purge wipes everything ───────────────────────────────────
+
+echo "==> Test 3: --yes --purge removes binary + data + update-check state"
 fresh_binary
 seed_data_dir
 seed_state
 seed_ssh_config
 
-if "$TMPDIR/bin/coop" uninstall --yes --purge > "$TMPDIR/t2.log" 2>&1; then
+# An explicit config outside the data directory survives a successful purge.
+: > "$TMPDIR/external.toml"
+if "$TMPDIR/bin/coop" --config "$TMPDIR/external.toml" uninstall --yes --purge > "$TMPDIR/t2.log" 2>&1; then
+    if [[ -f "$TMPDIR/external.toml" ]] && grep -Fq "Config at $TMPDIR/external.toml is outside the data directory" "$TMPDIR/t2.log"; then
+        pass "external config preserved and reported"
+    else
+        fail "external config missing or its location was not reported"
+    fi
     if [[ -e "$TMPDIR/bin/coop" ]]; then
         fail "binary still present after --purge"
     else
@@ -204,9 +250,9 @@ else
     fail "uninstall --yes --purge exited non-zero" "$(tail -5 "$TMPDIR/t2.log")"
 fi
 
-# ── Test 3: non-TTY without --yes fails with a helpful message ───────────────
+# ── Test 4: non-TTY without --yes fails with a helpful message ───────────────
 
-echo "==> Test 3: non-TTY without --yes errors"
+echo "==> Test 4: non-TTY without --yes errors"
 fresh_binary
 seed_data_dir
 
@@ -227,9 +273,9 @@ else
     fail "binary removed despite refusal"
 fi
 
-# ── Test 4: dev-build guard refuses to remove target/debug/coop ────────────
+# ── Test 5: dev-build guard refuses to remove target/debug/coop ────────────
 
-echo "==> Test 4: dev-build guard refuses target/debug binary"
+echo "==> Test 5: dev-build guard refuses target/debug binary"
 seed_data_dir
 
 # The fixture has the same consecutive `target/debug` components as a Cargo
