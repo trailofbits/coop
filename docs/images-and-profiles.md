@@ -194,8 +194,9 @@ The script runs inside a temporary Firecracker builder VM after packages are
 installed, with root access and network connectivity. It runs in its own shell:
 filesystem changes persist,
 `exit 0` does not skip image finalization, and a nonzero exit fails the build.
-Setup reports elapsed time and exit status but suppresses script stdout and
-stderr, limiting failure diagnostics. coop hashes the script content for
+Setup reports elapsed time, exit status, and an allowlisted failing stage when
+available, but suppresses script stdout and stderr, limiting failure
+diagnostics. coop hashes the script content for
 staleness detection; modifying the script causes the next `coop setup` to
 rebuild automatically for a current, complete base template. Existing Linux
 base images built by the former host chroot migrate on the next setup. A
