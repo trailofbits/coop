@@ -143,6 +143,51 @@ def invoke_coop(user, binary, config, cancel=False):
         os.close(master)
 
 
+def invoke_coop_headless(user, binary, config):
+    def drop_privileges():
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+
+    process = subprocess.Popen(
+        [str(binary), "--config", str(config), "list"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        preexec_fn=drop_privileges,
+        env=dict(
+            HOME=user.pw_dir,
+            USER=user.pw_name,
+            LOGNAME=user.pw_name,
+            LANG="C",
+            LC_ALL="C",
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=10)
+    except subprocess.TimeoutExpired as error:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        # A descendant outside this group could still hold a pipe open. Close
+        # our reads and bound the wait for the direct child as well.
+        process.stdout.close()
+        process.stderr.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        raise AssertionError("headless sudo did not finish promptly") from error
+    if b"a password is required" not in stderr:
+        raise AssertionError("headless sudo did not report noninteractive authentication denial")
+    if PASSWORD in stdout + stderr:
+        raise AssertionError("headless sudo exposed the fixture password")
+
+
 def main(binary):
     if os.geteuid() != 0:
         raise RuntimeError("integration-sudo-prompt.py requires root")
@@ -174,13 +219,16 @@ def main(binary):
         config.write_text(f'data_dir = "{data}"\n[updates]\nmode = "off"\n')
         config.chmod(0o644)
 
+        invoke_coop_headless(user, staged_binary, config)
+        if disk.stat().st_mode & 0o777 != 0o666:
+            raise AssertionError("headless repair changed disk mode")
         invoke_coop(user, staged_binary, config, cancel=True)
         if disk.stat().st_mode & 0o777 != 0o666:
             raise AssertionError("cancelled repair changed disk mode")
         invoke_coop(user, staged_binary, config)
         if disk.stat().st_mode & 0o777 != 0o600:
             raise AssertionError("root-owned disk was not sealed")
-        print("password-required sudo repair: passed")
+        print("headless and password-required sudo repair: passed")
     finally:
         try:
             if created_user:

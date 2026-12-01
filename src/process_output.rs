@@ -42,7 +42,7 @@ pub(crate) fn terminal_state() -> io::Result<TerminalState> {
         Err(error)
             if matches!(
                 error.raw_os_error(),
-                Some(libc::ENXIO | libc::ENODEV | libc::ENOTTY | libc::ENOENT)
+                Some(libc::ENXIO | libc::ENODEV | libc::ENOTTY | libc::ENOENT | libc::EACCES)
             ) =>
         {
             return Ok(TerminalState::Absent);
@@ -395,16 +395,26 @@ pub(crate) fn run_bounded_with_mode(
 
 /// Drain all stdout while retaining only its last `stdout_max` bytes. The
 /// child still runs to completion, so a large journal cannot erase its tail.
+#[cfg(test)]
 pub(crate) fn run_bounded_tail(
     command: &mut Command,
     policy: CapturePolicy,
 ) -> Result<BoundedOutput, CaptureError> {
+    run_bounded_tail_with_mode(command, policy, LaunchMode::Isolated)
+}
+
+pub(crate) fn run_bounded_tail_with_mode(
+    command: &mut Command,
+    policy: CapturePolicy,
+    mode: LaunchMode,
+) -> Result<BoundedOutput, CaptureError> {
     let _signals = crate::signal::install_handlers();
-    run_bounded_with_shutdown(
+    run_bounded_with_shutdown_mode(
         command,
         policy,
         StdoutMode::Tail,
         crate::signal::shutdown_requested,
+        mode,
     )
 }
 
@@ -414,6 +424,7 @@ enum StdoutMode {
     Tail,
 }
 
+#[cfg(test)]
 fn run_bounded_with_shutdown(
     command: &mut Command,
     policy: CapturePolicy,
@@ -795,11 +806,16 @@ mod tests {
             }
             Ok("background") => {
                 assert_eq!(terminal_state().unwrap(), TerminalState::Background);
-                let error = crate::cmd::Cmd::new("/usr/bin/sudo")
+                let (command, mode) = crate::cmd::Cmd::new("/usr/bin/sudo")
+                    .args(["--", "/bin/true"])
                     .foreground_sudo()
                     .bounded_command()
-                    .unwrap_err();
-                assert!(error.to_string().contains("background terminal job"));
+                    .unwrap();
+                assert_eq!(mode, LaunchMode::Isolated);
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["-n", "--", "/bin/true"]
+                );
                 return;
             }
             Ok("headless") => {

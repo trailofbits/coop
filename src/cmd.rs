@@ -198,13 +198,10 @@ impl Cmd {
             LaunchMode::Isolated => Ok((self.build(), LaunchMode::Isolated)),
             LaunchMode::ForegroundSudo => match crate::process_output::terminal_state()? {
                 TerminalState::Foreground => Ok((self.build(), LaunchMode::ForegroundSudo)),
-                TerminalState::Absent => Ok((
+                TerminalState::Absent | TerminalState::Background => Ok((
                     self.build_with_sudo_option(Some("-n")),
                     LaunchMode::Isolated,
                 )),
-                TerminalState::Background => {
-                    bail!("Cannot run sudo while coop is a background terminal job")
-                }
             },
         }
     }

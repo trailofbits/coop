@@ -2713,15 +2713,20 @@ fn verify_chroot_binaries(
 }
 
 fn chroot_test_executable(mount_str: &str, path: &str) -> Result<std::process::ExitStatus> {
-    let mut command = SetupTool::Chroot
+    let (mut command, mode) = SetupTool::Chroot
         .elevated()?
         .args([mount_str, "/usr/bin/test", "-x", path])
-        .build();
+        .bounded_command()?;
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    crate::process_output::run_status_bounded(&mut command, Duration::from_secs(30), None)
-        .with_context(|| format!("Failed to run guest binary probe for {path}"))
+    crate::process_output::run_status_bounded_with_mode(
+        &mut command,
+        Duration::from_secs(30),
+        None,
+        mode,
+    )
+    .with_context(|| format!("Failed to run guest binary probe for {path}"))
 }
 
 #[cfg(target_os = "linux")]

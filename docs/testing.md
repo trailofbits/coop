@@ -471,9 +471,10 @@ Nonzero results from other disk tools, reboot-required results, error combinatio
 and signals remain failures.
 Linux CI also runs `tests/integration-sudo-prompt.py` with a disposable user
 whose sudo policy requires a password. It checks cancellation during the sudo
-prompt, terminal echo restoration, and that a subsequent `coop list` repairs a
-root-owned disk after password entry without echoing the password. The test
-removes the user and fixture afterward.
+prompt, terminal echo restoration, and that a headless `coop list` denies
+authentication promptly without changing the root-owned disk. A subsequent
+interactive `coop list` repairs the disk after password entry without echoing
+the password. The test removes the user and fixture afterward.
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.

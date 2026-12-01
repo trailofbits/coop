@@ -689,7 +689,6 @@ impl SetupTool {
         Ok(Self::root_timeout_command(&sudo, &timeout, deadline).arg(tool.launch_path()))
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn sudo_command(deadline: Duration) -> Result<Cmd> {
         let sudo = Self::Sudo.resolve()?;
         let timeout = Self::Timeout.resolve()?;

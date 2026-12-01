@@ -58,8 +58,8 @@ still delegates to trusted host package policy. See [host tool configuration](co
 and [backend setup](backends.md).
 
 Linux setup runs trusted `sudo` in coop's foreground terminal group when a
-password may be needed. It rejects a background terminal job before launch and
-uses noninteractive `sudo` when no controlling terminal exists. Cancellation
+password may be needed. In a background terminal job or without a controlling
+terminal, it uses noninteractive `sudo`. Cancellation
 signals the direct sudo process. Its relay behavior depends on sudo policy;
 the root-side timeout remains a second bound on the privileged command. If
 sudo resists termination, coop reports a cleanup error after a bounded wait.

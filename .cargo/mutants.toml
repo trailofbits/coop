@@ -119,6 +119,7 @@ exclude_re = [
   "src/process_output\\.rs:.*\\brun_bounded_with_mode\\b",
   "src/process_output\\.rs:.*\\brun_bounded_with_shutdown_mode\\b",
   "src/process_output\\.rs:.*\\brun_bounded_tail\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_tail_with_mode\\b",
   # Treating every read error as EINTR, or removing O_NONBLOCK, makes other
   # process tests block forever before libtest can report the focused unit-test
   # failure. Exclude only those structurally hanging mutations; the hard-error
