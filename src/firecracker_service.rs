@@ -307,7 +307,7 @@ pub(crate) fn launch(
     // Every systemd launch path comes from the fixed managed install and jail
     // roots, a numeric descriptor, or a generated hexadecimal identifier.
     let launch = SetupTool::SystemdRun
-        .elevated_with_deadline(START_DEADLINE + Duration::from_secs(5))?
+        .elevated_with_deadline(START_DEADLINE)?
         .args([
             "--no-ask-password",
             "--service-type=exec",
@@ -344,9 +344,14 @@ pub(crate) fn launch(
         .arg("--")
         .args(["--no-api", "--config-file"])
         .arg("/config.json");
-    let status =
-        crate::process_output::run_status_bounded(&mut launch.build(), START_DEADLINE, None)
-            .with_context(|| format!("Firecracker service {unit} launch outcome is uncertain"))?;
+    let (mut command, mode) = launch.bounded_command()?;
+    let status = crate::process_output::run_status_bounded_with_mode(
+        &mut command,
+        START_DEADLINE,
+        None,
+        mode,
+    )
+    .with_context(|| format!("Firecracker service {unit} launch outcome is uncertain"))?;
     if !status.success() {
         bail!(
             "Systemd did not confirm Firecracker exec for service {unit} (launcher status {status})"
