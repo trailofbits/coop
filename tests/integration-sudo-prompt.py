@@ -183,7 +183,16 @@ def invoke_coop_headless(user, binary, config):
             process.wait(timeout=5)
         raise AssertionError("headless sudo did not finish promptly") from error
     if b"a password is required" not in stderr:
-        raise AssertionError("headless sudo did not report noninteractive authentication denial")
+        summary = {
+            "exit_status": process.returncode,
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+            "mentions_sudo": b"sudo" in stderr.lower(),
+            "mentions_password": b"password" in stderr.lower(),
+            "mentions_terminal": b"terminal" in stderr.lower(),
+            "mentions_permission": b"permission" in stderr.lower(),
+        }
+        raise AssertionError(f"headless sudo did not report expected denial: {summary}")
     if PASSWORD in stdout + stderr:
         raise AssertionError("headless sudo exposed the fixture password")
 
