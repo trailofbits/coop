@@ -2630,11 +2630,15 @@ impl CoopConfig {
 
     /// List all existing instances, sorted by index.
     pub fn list_instances(&self) -> Result<Vec<Instance>> {
-        let mut instances = self.list_instances_including_builder()?;
+        let instances = self.list_instances_including_builder()?;
         #[cfg(target_os = "linux")]
-        if let Some(builder) = self.firecracker_builder_name()? {
-            instances.retain(|instance| instance.name != builder);
-        }
+        let instances = {
+            let mut instances = instances;
+            if let Some(builder) = self.firecracker_builder_name()? {
+                instances.retain(|instance| instance.name != builder);
+            }
+            instances
+        };
         Ok(instances)
     }
 

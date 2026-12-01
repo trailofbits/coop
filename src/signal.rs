@@ -9,8 +9,10 @@ thread_local! {
 
 /// Keep bounded teardown commands running after a signal has cancelled their
 /// parent operation. The pending signal becomes visible again on drop.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct CleanupGuard;
 
+#[cfg(any(target_os = "linux", test))]
 impl CleanupGuard {
     pub(crate) fn enter() -> Self {
         CLEANUP_DEPTH.with(|depth| depth.set(depth.get() + 1));
@@ -18,6 +20,7 @@ impl CleanupGuard {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
         CLEANUP_DEPTH.with(|depth| depth.set(depth.get() - 1));
