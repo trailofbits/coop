@@ -44,14 +44,18 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export DEBIAN_FRONTEND=noninteractive
 export DPKG_OPTIONS='--force-confnew'
-sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-sed -i 's|http://|https://|g' /etc/apt/sources.list 2>/dev/null || true
-for attempt in 1 2 3; do
-    if apt-get update -qq -o Acquire::Retries=3; then break; fi
-    if [[ $attempt == 3 ]]; then exit 1; fi
-    sleep 5
-done
-apt-get install -y -qq -o Acquire::Retries=3 -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
+# Firecracker's CI squashfs normally has sshd already (and systemd starts it
+# during boot). Avoid an apt round trip before the host can reach the builder.
+if ! command -v sshd >/dev/null 2>&1; then
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+    sed -i 's|http://|https://|g' /etc/apt/sources.list 2>/dev/null || true
+    for attempt in 1 2 3; do
+        if apt-get update -qq -o Acquire::Retries=3; then break; fi
+        if [[ $attempt == 3 ]]; then exit 1; fi
+        sleep 5
+    done
+    apt-get install -y -qq -o Acquire::Retries=3 -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
+fi
 mkdir -p /run/sshd /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/99-coop-builder.conf <<'EOF'
 PermitRootLogin prohibit-password
