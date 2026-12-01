@@ -55,6 +55,20 @@ fn merge_runtime_guest_env(
 /// Shared by `coop destroy --all` and `coop uninstall`. Does **not** remove
 /// the `data_dir` itself or the binary — uninstall handles those.
 fn purge_all_data(be: &backend::PlatformBackend, cfg: &config::CoopConfig) -> Result<()> {
+    // A non-directory cannot contain builder state; reject it before the
+    // builder lock tries to create a child and obscures the purge error.
+    #[cfg(target_os = "linux")]
+    match std::fs::symlink_metadata(&cfg.data_dir) {
+        Ok(metadata) if !metadata.file_type().is_dir() => {
+            anyhow::bail!(
+                "Failed to remove data directory {}: expected a directory",
+                cfg.data_dir.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     #[cfg(target_os = "linux")]
     let _builder_lock = crate::setup::recover_firecracker_builder_for_purge(cfg)?;
     let instances = cfg.list_instances()?;
