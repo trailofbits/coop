@@ -101,6 +101,12 @@ sudo -n "$coop_bin" __disk-op copy "$data_dir" "$sparse_source" "$sparse_target"
 sudo -n cmp "$sparse_source" "$sparse_target"
 [[ $(stat -c %b "$sparse_target") -lt 2048 ]]
 [[ ! -e $data_dir/instances/sparse/.coop-disk-copy.tmp ]]
+# Exercise a sparse 8 GiB ext4 file without allocating its full length.
+sparse_eight="$data_dir/images/sparse/rootfs-template.ext4.new"
+sudo -n "$coop_bin" __disk-op copy "$data_dir" "$stage" "$sparse_eight"
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$sparse_eight" 8
+[[ $(stat -c %s "$sparse_eight") == 8589934592 ]]
+[[ $(stat -c %b "$sparse_eight") -lt 1048576 ]]
 
 # Rebuild with ordinary guest directories and exercise all chroot mounts twice.
 rm "$data_dir/squashfs-root/proc"
@@ -152,19 +158,37 @@ if sudo -n "$coop_bin" __disk-op fsck-read "$data_dir" "$instance" \
 fi
 grep -Fq 'e2fsck failed with status exit status: 4' "$data_dir/fsck-read-error"
 
-# The image grew before fsck, but ext4 did not. Retrying the same absolute size
-# must repair the inode and finish the filesystem grow through the public CLI.
+# The image grew before ext4. The privileged helper must not silently repair
+# the deliberately inconsistent inode on the host.
 printf '%s\n' '{"name":"test","index":0}' >"$data_dir/instances/test/instance.json"
 fs_bytes() {
     sudo -n dumpe2fs -h "$instance" 2>/dev/null |
         awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }'
 }
 [[ $(fs_bytes) -lt $(stat -c %s "$instance") ]]
-"$coop_bin" --config "$data_dir/config.toml" resize test --size 1G
-[[ $(fs_bytes) == $(stat -c %s "$instance") ]]
+before_fs_bytes=$(fs_bytes)
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$instance" 1
+[[ $(fs_bytes) == "$before_fs_bytes" ]]
+if sudo -n "$coop_bin" __disk-op fsck-read "$data_dir" "$instance" >/dev/null 2>&1; then
+    echo 'resize silently repaired an inconsistent inode' >&2
+    exit 1
+fi
+sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$instance" 1
+[[ $(fs_bytes) == "$before_fs_bytes" ]]
+
+# The documented offline fallback operates on a copy and leaves the original
+# intact until a read-only recheck passes.
+repair="$data_dir/instances/test/rootfs.ext4.repair"
+sudo -n cp --reflink=auto --sparse=always -p -- "$instance" "$repair"
+if sudo -n e2fsck -fp "$repair" >/dev/null 2>&1; then
+    repair_status=0
+else
+    repair_status=$?
+fi
+[[ $((repair_status & 4)) == 0 && $((repair_status & ~3)) == 0 ]]
+sudo -n e2fsck -fn "$repair" >/dev/null
+sudo -n mv -f -- "$repair" "$instance"
 sudo -n "$coop_bin" __disk-op fsck-read "$data_dir" "$instance" >/dev/null
-"$coop_bin" --config "$data_dir/config.toml" resize test --size 1G
-[[ $(fs_bytes) == $(stat -c %s "$instance") ]]
 
 # A file even one block larger than the target is still a shrink request.
 sudo -n truncate -s $((1073741824 + 4096)) "$instance"

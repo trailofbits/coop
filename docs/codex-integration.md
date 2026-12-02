@@ -7,7 +7,8 @@ coop installs Codex into every guest image and gives you a dedicated `coop codex
 If your Codex configuration invokes hooks from a shared directory such as
 `~/.config/agents`, add that directory to
 [`[[guest_files]]`](configuration.md#guest-files). coop copies it before Codex
-bootstrap on every boot, leaving the guest's `~/.config` writable for tools such
+bootstrap on `coop up` and `coop start`; a resize restart keeps the files already
+in the guest. The guest's `~/.config` stays writable for tools such
 as `uv`. Use separate entries for additional files or directories. Commands and
 absolute paths inside configuration files must work on Linux; coop does not
 translate macOS-specific commands.
@@ -262,7 +263,7 @@ Each marketplace source is registered with `codex plugin marketplace add` and ea
 
 These are **baked into the golden image** during `coop setup` (on the Lima/macOS backend) and recorded in the image's template config. On a VM's first boot coop installs only the delta not already baked in; on the Firecracker/Linux backend, where nothing is baked, the full set installs on first boot. Like Claude plugins, they are installed on **first boot only** — they persist on the guest disk across stop/start.
 
-Codex stores marketplace registrations under `[marketplaces.*]` and per-plugin enabled/disabled state under `[plugins.*]` in `~/.codex/config.toml`. Because coop rewrites that file on every boot, it reads the guest's current tables back first and preserves them across the rewrite (dropping any that came from the host's own `config.toml`), so installed plugins — and any manual enable/disable toggles you make with `/plugins` — survive a restart.
+Codex stores marketplace registrations under `[marketplaces.*]` and per-plugin enabled/disabled state under `[plugins.*]` in `~/.codex/config.toml`. When coop bootstraps Codex, it reads the guest's current tables back before rewriting that file and preserves them across the rewrite (dropping any that came from the host's own `config.toml`), so installed plugins — and any manual enable/disable toggles you make with `/plugins` — survive a restart.
 
 ## Bootstrap sequence
 

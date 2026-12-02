@@ -297,6 +297,6 @@ coop up . --disk 50
 coop up . --image py-dev --disk 100
 ```
 
-If `--disk` is smaller than the template size, coop logs a warning and uses the template size (shrinking is not supported). If larger, coop extends the image with `truncate` and grows the filesystem with `resize2fs`.
+If `--disk` is smaller than the template size, coop logs a warning and uses the template size (shrinking is not supported). If larger, Firecracker extends the image and grows ext4 inside the guest after SSH is ready, before workspace or agent setup. Lima continues to grow its partition through cloud-init.
 
 Each instance gets its own copy of the rootfs. Changes in one instance do not affect the template or other instances.

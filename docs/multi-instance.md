@@ -129,7 +129,7 @@ The instance disk grows from the template size when the requested size is larger
 
 ### After creation
 
-`coop resize` changes the disk size, memory, or vCPU count of a stopped instance:
+`coop resize` changes the disk size, memory, or vCPU count of an instance:
 
 ```
 # Absolute disk size
@@ -146,7 +146,12 @@ coop resize my-project --mem 8192 --vcpus 4
 coop resize my-project --mem 4096 --start
 ```
 
-The instance must be stopped first. coop rejects the resize and tells you to stop the instance if it is running. Memory and vCPU changes persist in the instance's backend config (authoritative over the global `[vm]` defaults, which only apply to new instances) and take effect on the next `coop start`, or immediately with `--start`.
+Coop stops a running instance for the resize and restarts it afterward. A
+stopped instance stays stopped unless `--start` is provided. On Firecracker,
+disk growth uses a temporary guest boot even when the instance began stopped.
+Memory and vCPU changes persist in the instance's backend config (authoritative
+over the global `[vm]` defaults, which only apply to new instances) and take
+effect on the next boot if the instance remains stopped.
 
 ## Independent lifecycle
 

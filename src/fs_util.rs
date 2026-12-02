@@ -262,6 +262,39 @@ impl PrivateDir {
         })
     }
 
+    /// Persist a small recovery record before an associated disk mutation.
+    /// Both the file and the directory entry must survive a host crash.
+    pub fn write_atomic_durable(&self, name: &OsStr, content: &[u8]) -> Result<()> {
+        let mut source = content;
+        self.atomic_with_writer(name, 0o600, |temporary| {
+            std::io::copy(&mut source, temporary)?;
+            temporary.sync_all()?;
+            Ok(())
+        })?;
+        self.file
+            .sync_all()
+            .context("Failed to sync private state directory")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn remove_durable(&self, name: &OsStr) -> Result<()> {
+        match self.entry_type(name) {
+            Ok(PrivateEntryType::Regular) => self.unlink_non_directory(name)?,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => bail!("Recovery record is not a regular file"),
+            Err(error) => return Err(error),
+        }
+        self.file
+            .sync_all()
+            .context("Failed to sync private state directory")
+    }
+
     /// Copy an opened disk while retaining large holes in sparse images.
     #[cfg(any(target_os = "macos", test))]
     pub fn copy_atomic_sparse(&self, name: &OsStr, source: &File, mode: u32) -> Result<()> {

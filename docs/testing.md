@@ -421,9 +421,9 @@ paths cover exact-no-fallback behavior, non-FHS symlink targets, unknown config
 keys, path syntax, cleanup-category independence, and kernel-ordered handling
 of parent components inside symlink targets. The ignored Linux
 network namespace test additionally resolves the production `sudo` and
-`bridge` policy before exercising bridge-port isolation; ordinary unit tests do
-not require the production tools because CI installs those prerequisites only
-for the later isolated network gate.
+`bridge` policy before exercising bridge-port isolation. Ordinary unit tests do
+not require the production network tools. CI installs them before
+`cargo test --workspace` for the later isolated network gate.
 
 For file-transfer changes, extend the fixture through the later host operation
 that consumes the transferred data. Use the relevant real tool to exercise
@@ -451,7 +451,9 @@ cargo test --lib unmount_rejects_name_swapped_to_outside_mount -- --ignored
 The VM integration suite checks host directory, JSON state, template disk, and
 instance disk modes after creation and after commit/restore on both backends.
 On Firecracker it also extends a stopped instance's image without growing ext4,
-retries `coop resize` at that same absolute size, and checks ext4 capacity.
+retries `coop resize` at that same absolute size, checks that guest growth
+completed and the instance returned to stopped state, then boots and checks
+ext4 capacity. A missing guest tool leaves pending growth and a recovery shell.
 
 On Linux hosts with passwordless sudo, e2fsprogs, and loop-mount privileges,
 run `bash tests/privileged-disk.sh` after `cargo build --bin coop`. It exercises
@@ -463,12 +465,16 @@ It also waits for a short-lived holder during interrupted-mount recovery and
 removes the fixed chroot child mounts before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
-checks the filesystem's block capacity. It also checks a completed no-op retry
-and rejects a shrink hidden by whole-GiB rounding. The repair operation
-accepts exit code 1 (errors corrected), as defined by
+checks that the inconsistent inode remains unrepaired with growth pending.
+The probe repairs a separate copy with `e2fsck -fp`, rechecks it, and promotes
+that copy; it does not boot a guest. It also checks a no-op pending retry and
+rejects a shrink hidden by whole-GiB rounding. The probe's copy repair accepts
+exit bits 1 and 2, provided no failure bits are set. The privileged helper's
+separate `fsck-fix` operation accepts exit code 1 (errors corrected), as defined by
 [e2fsprogs 1.47.0](https://github.com/tytso/e2fsprogs/blob/v1.47.0/e2fsck/e2fsck.8.in).
-Nonzero results from other disk tools, reboot-required results, error combinations,
-and signals remain failures.
+The privileged helper still treats reboot-required results, error combinations,
+and signals as failures. The copy-repair probe has its own explicit bitmask
+policy for a stopped image.
 Linux CI also runs `tests/integration-sudo-prompt.py` with a disposable user
 whose sudo policy requires a password. It checks cancellation during the sudo
 prompt, terminal echo restoration, and that a headless `coop list` denies

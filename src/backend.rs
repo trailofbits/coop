@@ -216,6 +216,14 @@ pub struct InstanceOperationGuard {
 }
 
 impl InstanceOperationGuard {
+    /// Recover a stopped proof without releasing the operation lock. The
+    /// caller must have completed a backend operation that leaves the VM
+    /// stopped while this guard was held.
+    pub(crate) fn into_stopped(self, inst: Instance) -> StoppedInstance {
+        let Self { _lock: lock } = self;
+        StoppedInstance::new(inst, lock)
+    }
+
     /// Reacquire lifecycle serialization after running an arbitrary guest hook
     /// without the lock, then let the caller revalidate the resulting state.
     pub(crate) fn acquire(inst: &Instance) -> Result<Self> {
@@ -702,6 +710,28 @@ impl SshTarget {
         Ok(())
     }
 
+    /// Execute a guest command with bounded output and a separate deadline.
+    /// A timeout kills the local SSH process; the remote command may still
+    /// finish, so callers must keep their recovery intent until success.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn exec_bounded(
+        &self,
+        command: RemoteCommand,
+        deadline: Duration,
+    ) -> Result<crate::process_output::BoundedOutput> {
+        let mut ssh = self.ssh_command()?;
+        ssh.arg("--").arg(self.addr()).arg(command.into_string());
+        crate::process_output::run_bounded_tail(
+            &mut ssh,
+            crate::process_output::CapturePolicy {
+                stdout_max: 4096,
+                stderr_max: 4096,
+                completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+            },
+        )
+        .context("Guest command did not complete; its outcome may be unknown")
+    }
+
     /// Run a command on the guest via SSH, piping `stdin` to the remote shell.
     ///
     /// The bytes are written to ssh's stdin and forwarded to the remote shell.
@@ -1122,6 +1152,14 @@ pub trait VmBackend: std::fmt::Display {
         cfg: &CoopConfig,
         running: RunningInstance,
     ) -> Result<(StoppedInstance, StopOutcome)>;
+    /// Stop a VM started for a resize while retaining the operation lock.
+    /// No user forwards or agent bootstrap were installed on this boot.
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance>;
     /// Finish backend cleanup for a confirmed-stopped instance.
     /// Lima has no host TAP; Firecracker deletes it while the operation lock
     /// carried by `stopped` prevents a concurrent restart.
@@ -1305,7 +1343,11 @@ fn start_firecracker_with_cleanup(
     inst: &Instance,
     vm: crate::vm::FirecrackerVm<'_, crate::vm::Configured>,
 ) -> Result<()> {
-    let result = vm.start().and_then(|running| running.wait_for_boot());
+    crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
+    let result = vm
+        .start()
+        .and_then(|running| running.wait_for_boot())
+        .and_then(|()| crate::disk_growth::complete_if_pending(cfg, inst));
     let Err(error) = result else { return Ok(()) };
     match inst.probe_liveness() {
         Ok(false) => {
@@ -1522,6 +1564,20 @@ impl VmBackend for FirecrackerBackend {
             StopOutcome::AlreadyStopped
         };
         Ok((StoppedInstance::new(inst, operation), outcome))
+    }
+
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        if inst.probe_liveness()? {
+            crate::vm::FirecrackerVm::from_running_unchecked(cfg, inst).stop()?;
+        }
+        Ok(operation.into_stopped(inst.clone()))
     }
 
     fn cleanup_stopped(&self, cfg: &CoopConfig, stopped: &StoppedInstance) -> Result<()> {
@@ -1783,6 +1839,7 @@ impl VmBackend for LimaBackend {
     ) -> Result<()> {
         let _operation = lock_instance_operation(inst)?;
         boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::create_and_start(cfg, inst, disk_gib, mounts)
     }
 
@@ -1790,6 +1847,7 @@ impl VmBackend for LimaBackend {
         crate::restore_intent::ensure_contract_ready(inst)?;
         let _operation = lock_instance_operation(inst)?;
         boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::start_existing(cfg, inst)
     }
 
@@ -1800,6 +1858,7 @@ impl VmBackend for LimaBackend {
     ) -> Result<InstanceOperationGuard> {
         crate::restore_intent::ensure_contract_ready(stopped.instance())?;
         boot_preflight_for_agents(cfg, &stopped.instance().agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::start_existing(cfg, stopped.instance())?;
         Ok(stopped.into_operation_guard())
     }
@@ -1823,6 +1882,23 @@ impl VmBackend for LimaBackend {
             None => bail!("Lima instance '{}' is absent", inst.name),
         };
         Ok((StoppedInstance::new(inst, operation), outcome))
+    }
+
+    fn stop_started_with_guard(
+        &self,
+        _cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        match crate::lima::probe_state(inst)? {
+            Some(crate::lima::LimaState::Running) => crate::lima::stop_running(inst)?,
+            Some(crate::lima::LimaState::Stopped) => {}
+            Some(state) => bail!("Lima instance '{}' is {state}; cannot stop", inst.name),
+            None => bail!("Lima instance '{}' is absent", inst.name),
+        }
+        Ok(operation.into_stopped(inst.clone()))
     }
 
     fn destroy_instance(&self, _cfg: &CoopConfig, inst: &Instance) -> Result<()> {
@@ -1880,6 +1956,9 @@ impl VmBackend for LimaBackend {
         vcpus: Option<NonZeroU8>,
         start_after: bool,
     ) -> Result<InstanceOperationGuard> {
+        // Lima boots to validate the new resources even when start_after is
+        // false, so it must invalidate the previous boot's agent choice.
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::set_machine_resources(
             cfg,
             stopped.instance(),
@@ -8128,7 +8207,8 @@ url = "https://example.com/m"
     // built for SSH. This needs neither a VM nor a host-wide environment change.
     fn forwarding_guest(ssh: &Command) -> Command {
         let mut guest = Command::new("/bin/sh");
-        guest.env_clear();
+        // sshd sets SHELL to the provisioned guest account’s login shell.
+        guest.env_clear().env("SHELL", "/bin/bash");
         for (name, value) in ssh.get_envs() {
             guest.env(name, value.unwrap());
         }

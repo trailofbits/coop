@@ -204,7 +204,8 @@ def run(argv=None):
                        f"coop-linux-unit-target-{version}-{arch}:/workspace/target"]
             test_status = None
             try:
-                command = ["create", "--platform", chosen, "--name", name]
+                # Process-group tests leave orphaned children for PID 1 to reap.
+                command = ["create", "--init", "--platform", chosen, "--name", name]
                 for volume in volumes:
                     command.extend(["--volume", volume])
                 command.extend([image, "sleep", "infinity"])

@@ -55,6 +55,13 @@ exclude_globs = [
 # operator/value mutants inside that function, without catching longer names
 # that share a prefix (e.g. \bprobe_user\b leaves probe_user_login alone).
 exclude_re = [
+  # Private state IO is exercised by a filesystem-backed unit test; the
+  # exact enabled/disabled parser remains mutation-scoped.
+  "src/agent_boot_state\\.rs:.*AgentBootState::(load|save)",
+  # Guest grow is gated on real Firecracker SSH in the integration suite;
+  # marker persistence and capacity parsing have direct unit tests.
+  "src/disk_growth\\.rs:.*\\bcomplete_if_pending\\b",
+  "src/disk_growth\\.rs:.*\\bcomplete_pending\\b",
   # Jail staging, root subprocesses, and NSS are host IO. Candidate UID and
   # jailed-log path rules remain in mutation scope.
   "src/firecracker_jail\\.rs:.*\\brequire_jail_tools\\b",
@@ -416,6 +423,7 @@ exclude_re = [
   "\\bresolve_running\\b",
   "\\ballocate_and_start\\b",
   "\\bopen_ssh_session\\b",
+  "\\brecovery_shell_session\\b",
   "\\bpreflight_start_target\\b",
   "\\bresolve_project_dir\\b",
   # current_disk_bytes stats the disk image; GiB::from_bytes_ceil is the
@@ -430,6 +438,9 @@ exclude_re = [
   "\\bpreflight_isolated_bootstrap\\b",
   "\\bpreflight_isolated_bootstrap_for_network\\b",
   "\\bstop_confirmed\\b",
+  # A resize maintenance boot stops under the retained operation lock;
+  # Firecracker integration covers the guest and host cleanup effects.
+  "\\bfinish_temporary_resize_boot\\b",
   "\\brender_network_status\\b",
 
   # ---- src/commands/json.rs (#385): --json output ----
@@ -458,9 +469,8 @@ exclude_re = [
   "\\breport_setup\\b",
 
   # admin.rs — uninstall/init IO: terminal summary, recursive data-dir wipe,
-  # self-binary removal. The decide_remove_data / config_path_is_under_data_dir
-  # / is_dev_target_path / is_nix_store_path predicates are pure and stay in
-  # scope (unit-tested). The Nix install check exercises the early refusal.
+  # self-binary removal. The decide_remove_data, is_dev_target_path, and
+  # is_nix_store_path predicates stay in scope (unit-tested).
   "\\bprint_uninstall_summary\\b",
   "\\bwipe_data_dir\\b",
   "\\bremove_self_binary\\b",

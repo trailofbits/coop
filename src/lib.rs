@@ -5,6 +5,7 @@
 //! way lets fuzz targets and integration tests depend on `coop` directly
 //! (e.g. `coop::config::CoopConfig`) instead of `#[path]`-including modules.
 
+mod agent_boot_state;
 mod agents;
 mod backend;
 mod cmd;
@@ -58,6 +59,7 @@ mod network;
 mod prompt;
 mod signal;
 // Setup is an interactive CLI workflow — stderr output is intentional user communication.
+mod disk_growth;
 #[cfg_attr(
     target_os = "macos",
     expect(dead_code, reason = "Firecracker setup functions unused on macOS")
@@ -560,7 +562,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Resize a stopped instance's disk, memory, or vCPU count
+    /// Resize an instance's disk, memory, or vCPU count, preserving its running state
     #[command(group(clap::ArgGroup::new("resize_targets")
         .required(true)
         .multiple(true)
@@ -581,7 +583,7 @@ enum Commands {
         /// New vCPU count
         #[arg(long)]
         vcpus: Option<std::num::NonZeroU8>,
-        /// Start the instance after applying the change instead of leaving it stopped
+        /// Leave the instance running after applying the change
         #[arg(long)]
         start: bool,
     },
@@ -1034,22 +1036,20 @@ pub fn run() -> Result<()> {
         purge,
     } = cli.command
     {
-        // Best-effort config load — uninstall must work even on a half-installed
-        // or partially-corrupted system. `load` already tolerates a missing file;
-        // a parse failure means we fall back to defaults, which can mask a
-        // custom `data_dir` — warn so the user can re-run with --keep-data.
-        let cfg = match config::CoopConfig::load(&cli.config) {
+        let config = if cli.config == config::CoopConfig::default_path() {
+            config::CoopConfig::load(&cli.config)
+        } else {
+            config::CoopConfig::load_required(&cli.config)
+        };
+        let cfg = match config {
             Ok(cfg) => cfg,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse {} ({e}); using defaults. \
-                     A custom data_dir may not be honoured — re-run with \
-                     --keep-data if your data lives outside {}.",
-                    cli.config.display(),
-                    config::CoopConfig::default().data_dir.display(),
-                );
+            Err(e) if keep_data => {
+                tracing::warn!("Could not load {}: {e}. Preserving data.", cli.config.display());
                 config::CoopConfig::default()
             }
+            Err(e) => return Err(e).context(
+                "Cannot determine which data directory to remove. Repair the config or pass --keep-data.",
+            ),
         };
         let be: backend::PlatformBackend = backend::PlatformBackend::new();
         return cmd_uninstall(
@@ -1418,13 +1418,14 @@ pub fn run() -> Result<()> {
             start,
         } => cmd_resize(
             &be,
-            &cfg,
+            &mut cfg,
             &ResizeOpts {
                 name: name.as_ref(),
                 disk: size,
                 mem,
                 vcpus,
                 start,
+                config_path: &cli.config,
             },
         ),
         Commands::Commit { name, image, force } => {

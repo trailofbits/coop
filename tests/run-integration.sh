@@ -20,6 +20,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TEST_SCRIPT="$SCRIPT_DIR/integration.sh"
+BUILD_SCRIPT="$SCRIPT_DIR/build-binary.sh"
 
 REMOTE_HOST=""
 FULL="${TEST_FULL:-0}"
@@ -28,7 +29,14 @@ FORWARD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --remote)  REMOTE_HOST="$2";  shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--remote user@host] [--require-proxy] [test flags...]"
+            echo "The runner builds coop. --require-proxy requires --full."
+            exec "$TEST_SCRIPT" --help
+            ;;
+        --remote)
+            [[ -n "${2:-}" && "$2" != -* ]] || { echo "--remote requires an SSH host" >&2; exit 2; }
+            REMOTE_HOST="$2"; shift 2 ;;
         --full)    FULL=1; FORWARD_ARGS+=("$1"); shift ;;
         --require-proxy) REQUIRE_PROXY=1; shift ;;
         *)         FORWARD_ARGS+=("$1"); shift ;;
@@ -50,24 +58,37 @@ if [[ -z "$REMOTE_HOST" ]]; then
 
     echo "Building coop (release)..."
     build_started=$SECONDS
-    cargo build --release --manifest-path "$PROJECT_DIR/Cargo.toml"
+    BINARY=$(bash "$BUILD_SCRIPT" coop --release --manifest-path "$PROJECT_DIR/Cargo.toml")
     printf 'TIMING build:coop %ds\n' "$((SECONDS - build_started))"
 
     # coop-proxy (issue #411) is a separate workspace member — it needs cmake
     # (aws-lc-rs), so it is intentionally not a default member. Build it
     # best-effort for developer runs; release runs require it to build.
     build_started=$SECONDS
-    if ! cargo build --release -p coop-proxy --manifest-path "$PROJECT_DIR/Cargo.toml"; then
+    stage=""
+    if ! bash "$BUILD_SCRIPT" coop-proxy --release --manifest-path "$PROJECT_DIR/Cargo.toml" >/dev/null; then
         if [[ "$REQUIRE_PROXY" == 1 ]]; then
             echo "ERROR: coop-proxy is required for this integration run" >&2
             exit 1
         fi
-        echo "warning: coop-proxy build failed (cmake missing?) — proxy phase will skip" >&2
+        echo "warning: coop-proxy build failed — proxy phase will skip" >&2
+        # A previous build may have left a companion alongside coop.
+        if [[ -e "$(dirname "$BINARY")/coop-proxy" ]]; then
+            stage=$(mktemp -d)
+            trap 'rm -rf "$stage"' EXIT
+            cp "$BINARY" "$stage/coop"
+            BINARY="$stage/coop"
+        fi
     fi
     printf 'TIMING build:coop-proxy %ds\n' "$((SECONDS - build_started))"
 
-    BINARY="$PROJECT_DIR/target/release/coop"
-    COOP_TEST_REQUIRE_PROXY="$REQUIRE_PROXY" exec "$TEST_SCRIPT" --binary "$BINARY" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+    export COOP_TEST_REQUIRE_PROXY="$REQUIRE_PROXY"
+    set -- "$TEST_SCRIPT" --binary "$BINARY" "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"
+    if [[ -z "$stage" ]]; then
+        exec "$@"
+    fi
+    "$@"
+    exit
 fi
 
 # ── Remote mode ──────────────────────────────────────────────────
@@ -85,12 +106,9 @@ esac
 
 echo "Cross-compiling coop for $TARGET..."
 build_started=$SECONDS
-cargo build --release --target "$TARGET" \
-    --manifest-path "$PROJECT_DIR/Cargo.toml"
+LOCAL_BINARY=$(bash "$BUILD_SCRIPT" coop --release --target "$TARGET" \
+    --manifest-path "$PROJECT_DIR/Cargo.toml")
 printf 'TIMING build:coop %ds\n' "$((SECONDS - build_started))"
-
-LOCAL_BINARY="$PROJECT_DIR/target/$TARGET/release/coop"
-LOCAL_PROXY="$PROJECT_DIR/target/$TARGET/release/coop-proxy"
 
 # coop-proxy (issue #411) links aws-lc-rs, which builds C via cmake — a
 # cross-arch build to a foreign libc is fragile. Try a local cross-build first
@@ -100,8 +118,8 @@ LOCAL_PROXY="$PROJECT_DIR/target/$TARGET/release/coop-proxy"
 # the proxy phase if neither build succeeds; required mode fails instead.
 build_proxy_on_remote=1
 build_started=$SECONDS
-if cargo build --release --target "$TARGET" -p coop-proxy \
-    --manifest-path "$PROJECT_DIR/Cargo.toml" && [[ -f "$LOCAL_PROXY" ]]; then
+if LOCAL_PROXY=$(bash "$BUILD_SCRIPT" coop-proxy --release --target "$TARGET" \
+    --manifest-path "$PROJECT_DIR/Cargo.toml"); then
     build_proxy_on_remote=0
     echo "Built coop-proxy locally for $TARGET."
 else
@@ -147,6 +165,7 @@ if [[ "$build_proxy_on_remote" == "0" ]]; then
     scp -q -- "$LOCAL_PROXY" "$REMOTE_HOST:$REMOTE_DIR/"
 else
     # The proxy fallback requires cargo + cmake + a C compiler.
+    scp -q -- "$BUILD_SCRIPT" "$REMOTE_HOST:$REMOTE_DIR/"
     echo "Building coop-proxy natively on $REMOTE_HOST..."
     build_started=$SECONDS
     # shellcheck disable=SC2029 # $REMOTE_DIR is a mktemp path; expand client-side
@@ -154,8 +173,8 @@ else
         set -e
         . \"\$HOME/.cargo/env\" 2>/dev/null || true
         cd '$REMOTE_DIR/src'
-        cargo build --release -p coop-proxy
-        cp target/release/coop-proxy '$REMOTE_DIR/coop-proxy'
+        proxy_path=\$(bash '$REMOTE_DIR/build-binary.sh' coop-proxy --release)
+        cp -- \"\$proxy_path\" '$REMOTE_DIR/coop-proxy'
     " || {
         if [[ "$REQUIRE_PROXY" == 1 ]]; then
             echo "ERROR: coop-proxy is required for this integration run" >&2

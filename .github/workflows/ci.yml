@@ -37,8 +37,11 @@ jobs:
 
       # coop-proxy's aws-lc-sys crypto backend (issue #411) needs cmake; the
       # workspace tests below build it.
-      - name: Install cmake and zsh
-        run: sudo apt-get update && sudo apt-get install -y cmake zsh
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake iproute2 iptables iputils-ping jq rsync \
+            util-linux openssh-client openssh-server zsh
 
       - name: Password-required sudo regression
         run: |
@@ -48,12 +51,6 @@ jobs:
 
       - name: Unit tests
         run: cargo test --workspace
-
-      - name: Install integration test tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y iproute2 iptables iputils-ping jq rsync util-linux \
-            openssh-client openssh-server
 
       - name: Guest-file copy regression tests
         run: bash tests/guest-files-copy.sh
