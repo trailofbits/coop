@@ -1,6 +1,6 @@
 //! Portable public instance names and the backend identities derived from them.
 //!
-//! The byte predicate is the single acceptance gate. A UTF-8 string accepted
+//! The byte scanner is the single acceptance gate. A UTF-8 string accepted
 //! by it consists entirely of ASCII bytes, so its byte length is its character
 //! length. The two backend identities are constructed only from `InstanceName`.
 
@@ -79,41 +79,37 @@ impl<'de> Deserialize<'de> for InstanceName {
 }
 
 fn validate_instance_name(name: &str) -> Result<()> {
-    if ValidatedNameBytes::parse(name.as_bytes()).is_some() {
-        return Ok(());
-    }
-    if name.is_empty() {
-        bail!("Instance name must not be empty");
-    }
-    if name.len() > MAX_INSTANCE_NAME_LEN {
-        bail!(
+    match name_issue(name.as_bytes()) {
+        None => Ok(()),
+        Some(NameIssue::Empty) => bail!("Instance name must not be empty"),
+        Some(NameIssue::TooLong) => bail!(
             "Instance name too long ({} bytes, max {MAX_INSTANCE_NAME_LEN})",
             name.len()
-        );
-    }
-    if let Some(c) = name
-        .chars()
-        .find(|c| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-'))
-    {
-        let mut msg = format!(
-            "Instance name contains invalid character '{c}' \
-             (allowed: a-z, A-Z, 0-9, '-')"
-        );
-        if looks_like_path(name) {
-            msg.push_str(
-                ".\nIf you meant to create or reconnect to a project environment, \
-                 use `coop up <PATH>`",
+        ),
+        Some(NameIssue::InvalidByte(index)) => {
+            // The first invalid byte in a UTF-8 string begins a character.
+            let c = name
+                .get(index..)
+                .and_then(|tail| tail.chars().next())
+                .unwrap_or('\u{FFFD}');
+            let mut msg = format!(
+                "Instance name contains invalid character '{c}' \
+                 (allowed: a-z, A-Z, 0-9, '-')"
             );
+            if looks_like_path(name) {
+                msg.push_str(
+                    ".\nIf you meant to create or reconnect to a project environment, \
+                     use `coop up <PATH>`",
+                );
+            }
+            bail!(msg)
         }
-        bail!(msg);
+        Some(NameIssue::LeadingHyphen) => bail!("Instance name must not start with '-'"),
+        Some(NameIssue::TrailingHyphen) => bail!("Instance name must not end with '-'"),
+        Some(NameIssue::AdjacentHyphens) => {
+            bail!("Instance name must not contain adjacent '-' characters")
+        }
     }
-    if name.starts_with('-') {
-        bail!("Instance name must not start with '-'");
-    }
-    if name.ends_with('-') {
-        bail!("Instance name must not end with '-'");
-    }
-    bail!("Instance name must not contain adjacent '-' characters")
 }
 
 /// Whether a rejected instance name looks like the user typed a filesystem
@@ -131,7 +127,7 @@ pub struct ValidatedNameBytes<'a>(&'a [u8]);
 
 impl<'a> ValidatedNameBytes<'a> {
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        if is_portable_bytes(bytes) {
+        if name_issue(bytes).is_none() {
             Some(Self(bytes))
         } else {
             None
@@ -143,24 +139,44 @@ impl<'a> ValidatedNameBytes<'a> {
     }
 }
 
-fn is_portable_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_INSTANCE_NAME_LEN {
-        return false;
+enum NameIssue {
+    Empty,
+    TooLong,
+    InvalidByte(usize),
+    LeadingHyphen,
+    TrailingHyphen,
+    AdjacentHyphens,
+}
+
+fn name_issue(bytes: &[u8]) -> Option<NameIssue> {
+    if bytes.is_empty() {
+        return Some(NameIssue::Empty);
     }
-    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-        return false;
+    if bytes.len() > MAX_INSTANCE_NAME_LEN {
+        return Some(NameIssue::TooLong);
     }
+    // Keep scanning after a separator error so an invalid character wins.
     let mut previous_hyphen = false;
-    for &byte in bytes {
-        if byte.is_ascii_alphanumeric() {
-            previous_hyphen = false;
-        } else if byte == b'-' && !previous_hyphen {
-            previous_hyphen = true;
-        } else {
-            return false;
+    let mut adjacent_hyphens = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'-' => {
+                adjacent_hyphens |= previous_hyphen;
+                previous_hyphen = true;
+            }
+            byte if byte.is_ascii_alphanumeric() => previous_hyphen = false,
+            _ => return Some(NameIssue::InvalidByte(index)),
         }
     }
-    true
+    if bytes[0] == b'-' {
+        Some(NameIssue::LeadingHyphen)
+    } else if previous_hyphen {
+        Some(NameIssue::TrailingHyphen)
+    } else if adjacent_hyphens {
+        Some(NameIssue::AdjacentHyphens)
+    } else {
+        None
+    }
 }
 
 /// Validated Lima VM identity, including coop's prefix.
@@ -527,8 +543,13 @@ mod tests {
             let err = InstanceName::new(name).unwrap_err().to_string();
             assert!(err.contains("invalid character '_'"), "{err}");
         }
-        for name in ["vm-", "vm--one"] {
-            assert!(InstanceName::new(name).is_err(), "accepted {name:?}");
+        for (name, expected) in [
+            ("vm-", "must not end with '-'"),
+            ("vm--one", "adjacent '-' characters"),
+            ("vm--", "must not end with '-'"),
+        ] {
+            let err = InstanceName::new(name).unwrap_err().to_string();
+            assert!(err.contains(expected), "{name:?}: {err}");
         }
     }
 
@@ -595,6 +616,11 @@ mod tests {
         let long = "a".repeat(59);
         let err = validate_instance_name(&long).unwrap_err();
         assert!(err.to_string().contains("too long"));
+        let invalid_and_long = format!("{}-", "a".repeat(58));
+        let err = validate_instance_name(&invalid_and_long)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too long"), "{err}");
     }
 
     #[test]
@@ -608,6 +634,12 @@ mod tests {
         let invalid = format!("{}_", "a".repeat(57));
         let err = validate_instance_name(&invalid).unwrap_err().to_string();
         assert!(err.contains("invalid character '_'"), "{err}");
+    }
+
+    #[test]
+    fn validate_name_reports_unicode_character() {
+        let err = InstanceName::new("vm-🦀").unwrap_err().to_string();
+        assert!(err.contains("invalid character '🦀'"), "{err}");
     }
 
     // ── InstanceName ──────────────────────────────────────────
