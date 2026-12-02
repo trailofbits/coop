@@ -19,12 +19,11 @@ use crate::config::InstanceName;
 pub const MAX_INSTANCE_NAME_LEN: usize = 58;
 pub const MAX_LIMA_VM_NAME_LEN: usize = 76;
 pub const MAX_GUEST_HOSTNAME_LEN: usize = 63;
-pub const LIMA_PREFIX: &str = "coop-";
-pub const GUEST_HOSTNAME_PREFIX: &str = "coop-";
+pub const DERIVED_NAME_PREFIX: &str = "coop-";
 
 const _: () = {
-    assert!(MAX_INSTANCE_NAME_LEN + LIMA_PREFIX.len() <= MAX_LIMA_VM_NAME_LEN);
-    assert!(MAX_INSTANCE_NAME_LEN + GUEST_HOSTNAME_PREFIX.len() <= MAX_GUEST_HOSTNAME_LEN);
+    assert!(MAX_INSTANCE_NAME_LEN + DERIVED_NAME_PREFIX.len() <= MAX_LIMA_VM_NAME_LEN);
+    assert!(MAX_INSTANCE_NAME_LEN + DERIVED_NAME_PREFIX.len() <= MAX_GUEST_HOSTNAME_LEN);
 };
 
 /// Borrowed proof-carrying view of a portable name. Parsing never edits bytes.
@@ -82,7 +81,7 @@ impl LimaVmName {
 #[cfg(any(target_os = "macos", test))]
 impl From<&InstanceName> for LimaVmName {
     fn from(name: &InstanceName) -> Self {
-        Self(format!("{LIMA_PREFIX}{name}"))
+        Self(format!("{DERIVED_NAME_PREFIX}{name}"))
     }
 }
 
@@ -135,7 +134,7 @@ impl GuestHostname {
     #[cfg(any(target_os = "linux", test))]
     pub fn parse(hostname: &str) -> anyhow::Result<Self> {
         let name = hostname
-            .strip_prefix(GUEST_HOSTNAME_PREFIX)
+            .strip_prefix(DERIVED_NAME_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("Guest hostname must start with 'coop-'"))?;
         let name = InstanceName::new(name)?;
         Ok(Self::from(&name))
@@ -144,7 +143,7 @@ impl GuestHostname {
 
 impl From<&InstanceName> for GuestHostname {
     fn from(name: &InstanceName) -> Self {
-        Self(format!("{GUEST_HOSTNAME_PREFIX}{name}"))
+        Self(format!("{DERIVED_NAME_PREFIX}{name}"))
     }
 }
 
@@ -257,13 +256,13 @@ impl NameBuilder {
 mod proofs {
     use super::*;
 
-    // The byte checks exercise the production builder without asking Kani to
-    // model String allocation. The step invariant below covers any number of
-    // input bytes by induction from the empty builder.
+    // The parser and builder proofs exercise production byte code. The
+    // prefixing proof checks byte concatenation; unit tests cover the String
+    // constructors. The step invariant covers arbitrary input by induction.
 
-    /// Independent spelling of the public-name language.
-    fn exact_public_contract(bytes: &[u8]) -> bool {
-        if bytes.is_empty() || bytes.len() > MAX_INSTANCE_NAME_LEN {
+    /// Independent spelling of the hyphen-separated name language.
+    fn exact_name_contract(bytes: &[u8], max_len: usize) -> bool {
+        if bytes.is_empty() || bytes.len() > max_len {
             return false;
         }
         for (i, &byte) in bytes.iter().enumerate() {
@@ -287,21 +286,37 @@ mod proofs {
         let input = &bytes[..len];
         let parsed = ValidatedNameBytes::parse(input);
 
-        assert_eq!(parsed.is_some(), exact_public_contract(input));
+        assert_eq!(
+            parsed.is_some(),
+            exact_name_contract(input, MAX_INSTANCE_NAME_LEN)
+        );
         if let Some(name) = parsed {
             assert_eq!(name.as_bytes(), input);
-            assert_eq!(GUEST_HOSTNAME_PREFIX.as_bytes(), b"coop-");
-            assert_eq!(LIMA_PREFIX.as_bytes(), b"coop-");
-            assert!(GUEST_HOSTNAME_PREFIX.len() + name.as_bytes().len() <= MAX_GUEST_HOSTNAME_LEN);
-            assert!(LIMA_PREFIX.len() + name.as_bytes().len() <= MAX_LIMA_VM_NAME_LEN);
-
-            // The only new separator boundary is after `coop-`. The accepted
-            // name begins with an alphanumeric byte, so this boundary is safe.
-            assert_eq!(GUEST_HOSTNAME_PREFIX.as_bytes().last(), Some(&b'-'));
-            assert!(name.as_bytes()[0].is_ascii_alphanumeric());
         }
         let too_long: [u8; MAX_INSTANCE_NAME_LEN + 1] = kani::any();
         assert!(ValidatedNameBytes::parse(&too_long).is_none());
+    }
+
+    fn check_prefixed_name(name: ValidatedNameBytes<'_>) {
+        let prefix = DERIVED_NAME_PREFIX.as_bytes();
+        let len = prefix.len() + name.as_bytes().len();
+        assert!(len <= MAX_GUEST_HOSTNAME_LEN);
+        assert!(len <= MAX_LIMA_VM_NAME_LEN);
+        let mut derived = [0u8; MAX_GUEST_HOSTNAME_LEN];
+        derived[..prefix.len()].copy_from_slice(prefix);
+        derived[prefix.len()..len].copy_from_slice(name.as_bytes());
+        assert!(exact_name_contract(&derived[..len], MAX_GUEST_HOSTNAME_LEN));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(65)]
+    fn prefixing_valid_name_preserves_grammar() {
+        let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(name) = ValidatedNameBytes::parse(&bytes[..len]) {
+            check_prefixed_name(name);
+        }
     }
 
     // A provisional name may have one trailing hyphen; a finished name may not.

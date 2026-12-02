@@ -746,8 +746,9 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 
 - `portable_name_is_exact_and_preserved` — parsing accepts exactly the portable
   public-name grammar through 58 bytes and returns the original bytes unchanged.
-  Prefixing any accepted name with `coop-` preserves the separator grammar and
-  fits both derived-name limits.
+- `prefixing_valid_name_preserves_grammar` — explicitly concatenating the shared
+  `coop-` prefix with any accepted name fits both derived-name limits and
+  produces a name with single internal separators.
 - `normalization_step_and_finish_preserve_grammar` — one normalization step
   preserves a provisional name with at most one trailing separator; finishing
   removes that separator. This step invariant applies to arbitrarily long input.
@@ -805,9 +806,10 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
   directive when it contains a newline or is followed by whitespace; a line
   comment separates one only when it ends with a newline.
 
-The name proofs operate on the production byte parser and builder. They do not
-model `String` formatting; unit tests check the exact Lima VM name and guest
-hostname constructed from a validated `InstanceName`.
+The parser, normalization, and suffix proofs operate on production byte code.
+The prefixing proof checks byte concatenation, but does not model the `String`
+formatting in the derived-name constructors. Unit tests check their exact
+output from a validated `InstanceName`.
 
 The APT proofs cover byte-index decisions shared by the configuration scanner
 and directive parser. They do not establish equivalence with APT's full grammar

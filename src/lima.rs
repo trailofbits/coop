@@ -23,7 +23,7 @@ use crate::remote_command::RemoteCommand;
 use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp};
 use crate::sha256_hash::Sha256Hash;
 
-use crate::instance_name::LIMA_PREFIX;
+use crate::instance_name::DERIVED_NAME_PREFIX;
 // Keep the image builder outside the namespace reserved for project VMs.
 const BUILDER_PREFIX: &str = "cb-";
 const BUILDER_ID_FILE: &str = "lima-builder-id";
@@ -959,7 +959,7 @@ fn parse_completion_instance_names(output: &str) -> Result<CompletionInstanceNam
             .context("Failed to parse limactl JSON output for completion")?;
         if let Some(name) = entry["name"]
             .as_str()
-            .and_then(|name| name.strip_prefix(LIMA_PREFIX))
+            .and_then(|name| name.strip_prefix(DERIVED_NAME_PREFIX))
             .and_then(|name| InstanceName::new(name).ok())
         {
             match entry["status"].as_str() {
@@ -2631,7 +2631,7 @@ fn lima_name_for(name: &InstanceName) -> crate::instance_name::LimaVmName {
 
 fn is_coop_lima_name(name: &OsStr, builder_name: Option<&str>) -> bool {
     builder_name.is_some_and(|builder| name == builder)
-        || name.to_string_lossy().starts_with(LIMA_PREFIX)
+        || name.to_string_lossy().starts_with(DERIVED_NAME_PREFIX)
 }
 
 /// Restrict files created by Lima, including disks and transient builder state.
@@ -3182,7 +3182,7 @@ mod tests {
         assert_eq!(project_vm.as_str(), "coop-builder");
         let builder =
             builder_name(&LimaBuilderId::new("0123456789abcdef0123456789abcdef").unwrap());
-        assert!(!builder.starts_with(LIMA_PREFIX));
+        assert!(!builder.starts_with(DERIVED_NAME_PREFIX));
         assert!(is_coop_lima_name(OsStr::new(&builder), Some(&builder)));
         assert!(!is_coop_lima_name(OsStr::new(&builder), None));
         assert!(is_coop_lima_name(OsStr::new(&project_vm), None));
@@ -3212,7 +3212,7 @@ mod tests {
         assert_eq!(first_registration, BuilderRegistration::New);
         assert_eq!(second_registration, BuilderRegistration::Existing);
         assert_eq!(builder_name(&first).len(), BUILDER_PREFIX.len() + 32);
-        assert!(!builder_name(&first).starts_with(LIMA_PREFIX));
+        assert!(!builder_name(&first).starts_with(DERIVED_NAME_PREFIX));
         assert_eq!(read_builder_id(&cfg).unwrap(), Some(first.clone()));
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
