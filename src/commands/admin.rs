@@ -166,11 +166,11 @@ pub(crate) fn cmd_uninstall(
 
     if remove_data {
         purge_all_data(be, cfg)?;
-        wipe_data_dir(&cfg.data_dir);
+        wipe_data_dir(&cfg.data_dir)?;
         if let Err(e) = update::remove_state() {
             tracing::debug!("Failed to remove update-check state (non-fatal): {e}");
         }
-        if !config_path_is_under_data_dir(config_path, &cfg.data_dir) && config_path.exists() {
+        if config_path.exists() {
             tracing::info!(
                 "Config at {} is outside the data directory and was not removed",
                 config_path.display()
@@ -238,43 +238,26 @@ fn decide_remove_data(
     ))
 }
 
-fn wipe_data_dir(data_dir: &Path) {
-    if !data_dir.exists() {
-        return;
-    }
+fn wipe_data_dir(data_dir: &Path) -> Result<()> {
     if let Err(e) = std::fs::remove_dir_all(data_dir) {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => return Ok(()),
+            std::io::ErrorKind::PermissionDenied => {}
+            _ => {
+                return Err(e).with_context(|| {
+                    format!("Failed to remove data directory {}", data_dir.display())
+                });
+            }
+        }
         tracing::debug!("User remove_dir_all failed, trying sudo: {e}");
-        if let Err(e) = Cmd::new("rm")
-            .arg("-rf")
-            .arg("--")
+        Cmd::new("rm")
+            .args(["-rf", "--"])
             .arg(data_dir)
             .sudo()
             .run()
-        {
-            tracing::warn!(
-                "Failed to remove data dir {} (non-fatal): {e}",
-                data_dir.display()
-            );
-        }
+            .with_context(|| format!("Failed to remove data directory {}", data_dir.display()))?;
     }
-}
-
-/// True when `config_path` lives inside `data_dir`.
-///
-/// Canonicalises both sides so `./`, symlinks, and macOS `/private/var` aliases
-/// don't produce false negatives. Falls back to a lexical comparison only when
-/// *both* sides fail to canonicalise — mixing canonical with lexical produced
-/// platform-dependent wrong answers (e.g. `/private/var/.coop` vs `/var/.coop`).
-fn config_path_is_under_data_dir(config_path: &Path, data_dir: &Path) -> bool {
-    match (config_path.canonicalize(), data_dir.canonicalize()) {
-        (Ok(c), Ok(d)) => c.starts_with(&d),
-        (Err(_), Err(_)) => config_path.starts_with(data_dir),
-        // Exactly one side resolved — canonicalisation diverged from lexical
-        // form, so the comparison would be apples-to-oranges. Treat as
-        // "we can't tell" and skip the informational notice rather than print
-        // a misleading one.
-        _ => true,
-    }
+    Ok(())
 }
 
 /// Resolved path is under `cargo` build output — almost certainly a dev build
@@ -462,46 +445,12 @@ mod tests {
     }
 
     #[test]
-    fn config_path_under_data_dir_recognises_nested() {
+    fn wipe_data_dir_rejects_a_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path();
-        let config = data.join("config.toml");
-        std::fs::write(&config, "").unwrap();
-        assert!(super::config_path_is_under_data_dir(&config, data));
-    }
-
-    #[test]
-    fn config_path_under_data_dir_rejects_sibling() {
-        let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let other = tmp.path().join("elsewhere");
-        std::fs::create_dir(&data).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let config = other.join("config.toml");
-        std::fs::write(&config, "").unwrap();
-        assert!(!super::config_path_is_under_data_dir(&config, &data));
-    }
-
-    #[test]
-    fn config_path_under_data_dir_falls_back_lexically_when_both_missing() {
-        // Neither side exists — function falls back to lexical starts_with.
-        let config = std::path::Path::new("/nonexistent/data/config.toml");
-        let data = std::path::Path::new("/nonexistent/data");
-        assert!(super::config_path_is_under_data_dir(config, data));
-
-        let other = std::path::Path::new("/nonexistent/other/config.toml");
-        assert!(!super::config_path_is_under_data_dir(other, data));
-    }
-
-    #[test]
-    fn config_path_under_data_dir_skips_notice_on_half_canonical() {
-        // Data dir exists, config doesn't — historically this returned a wrong
-        // answer by mixing canonical/lexical forms. The function now treats it
-        // as "can't tell" and returns true to suppress the (potentially wrong)
-        // informational notice.
-        let tmp = tempfile::tempdir().unwrap();
-        let config = std::path::Path::new("/nonexistent/path/config.toml");
-        assert!(super::config_path_is_under_data_dir(config, tmp.path()));
+        let path = tmp.path().join("data");
+        std::fs::write(&path, b"existing file").unwrap();
+        assert!(super::wipe_data_dir(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
     }
 
     #[test]

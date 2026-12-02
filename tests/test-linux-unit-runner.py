@@ -168,6 +168,7 @@ if sys.argv[1] == "exec" and "flock" in sys.argv and (root / "fake-cargo-sleep")
         self.assertIn("/workspace/target/.coop-linux-unit.lock", cargo)
         self.assertEqual(calls[-1][:2], ["rm", "--force"])
         create = next(call for call in calls if call[0] == "create")
+        self.assertIn("--init", create)
         self.assertIn("--volume", create)
         for forbidden in ("--privileged", "--network", "--device", "--env"):
             self.assertNotIn(forbidden, create)
