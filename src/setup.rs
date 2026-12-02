@@ -3036,6 +3036,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::config::InstanceName;
 
     #[cfg(target_os = "linux")]
     #[test]

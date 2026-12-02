@@ -751,12 +751,13 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
   produces a name with single internal separators.
 - `normalization_step_and_finish_preserve_grammar` — one normalization step
   preserves a provisional name with at most one trailing separator; finishing
-  removes that separator. This step invariant applies to arbitrarily long input.
+  removes that separator. The bounded step invariant applies to arbitrarily
+  long input and any name budget through 58 bytes.
 - `normalization_preserves_every_valid_bounded_name` — a valid public name is
-  unchanged when used as a derived basename.
+  unchanged when used as a derived basename if it fits the name budget.
 - `every_bounded_collision_suffix_is_portable` — suffixes `-2` through `-99`
-  remain valid after truncation, preserve the retained base prefix, and spell
-  the requested number exactly.
+  remain valid under any budget with room for the suffix, preserve the retained
+  base prefix, and spell the requested number exactly.
 
 - `disk_relative_add_never_wraps` — the arithmetic kernel of `DiskSize::resolve`'s
   relative branch (`current.checked_add(delta)`): for any two non-zero `u32`

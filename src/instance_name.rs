@@ -29,8 +29,8 @@ const _: () = {
 
 /// Validated instance name. Construction guarantees the name matches
 /// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream
-/// code (path construction, shell commands, SSH config blocks) can use it
-/// without re-checking.
+/// code can use its spelling without re-checking. Host-dependent socket path
+/// limits are checked separately during instance allocation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InstanceName(String);
 
@@ -123,10 +123,10 @@ fn looks_like_path(name: &str) -> bool {
 /// The exact language is `[A-Za-z0-9]+(-[A-Za-z0-9]+)*`, at most 58 bytes.
 /// Invalid UTF-8 cannot be accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ValidatedNameBytes<'a>(&'a [u8]);
+struct ValidatedNameBytes<'a>(&'a [u8]);
 
 impl<'a> ValidatedNameBytes<'a> {
-    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
         if name_issue(bytes).is_none() {
             Some(Self(bytes))
         } else {
@@ -134,7 +134,7 @@ impl<'a> ValidatedNameBytes<'a> {
         }
     }
 
-    pub fn as_bytes(self) -> &'a [u8] {
+    fn as_bytes(self) -> &'a [u8] {
         self.0
     }
 }
@@ -273,13 +273,22 @@ impl fmt::Display for GuestHostname {
 /// Already-valid names are preserved exactly; a colliding name is shortened
 /// only when its suffix is appended.
 pub fn from_basename(basename: &str) -> Option<InstanceName> {
-    NameBuilder::normalized(basename.as_bytes())?.into_instance_name()
+    from_basename_with_limit(basename, MAX_INSTANCE_NAME_LEN)
+}
+
+/// Apply a backend's smaller path budget to an automatically generated name.
+pub(crate) fn from_basename_with_limit(basename: &str, max_len: usize) -> Option<InstanceName> {
+    NameBuilder::normalized(basename.as_bytes(), max_len)?.into_instance_name()
 }
 
 /// Append a bounded collision suffix while keeping the result portable.
-pub fn with_collision_suffix(base: &InstanceName, number: u8) -> Option<InstanceName> {
+pub(crate) fn with_collision_suffix_with_limit(
+    base: &InstanceName,
+    number: u8,
+    max_len: usize,
+) -> Option<InstanceName> {
     let valid_base = ValidatedNameBytes::parse(base.as_str().as_bytes())?;
-    NameBuilder::suffixed(valid_base, number)?.into_instance_name()
+    NameBuilder::suffixed(valid_base, number, max_len)?.into_instance_name()
 }
 
 /// Fixed-capacity byte representation used before allocating an owned name.
@@ -299,20 +308,21 @@ impl NameBuilder {
         }
     }
 
-    fn normalized(input: &[u8]) -> Option<Self> {
+    fn normalized(input: &[u8], max_len: usize) -> Option<Self> {
+        let cap = max_len.min(MAX_INSTANCE_NAME_LEN);
         let mut out = Self::empty();
         for &byte in input {
-            out.push_normalized(byte);
+            out.push_normalized(byte, cap);
             // Stop at the cap, even if `finish` later removes a separator.
-            if out.len == MAX_INSTANCE_NAME_LEN {
+            if out.len == cap {
                 break;
             }
         }
         out.finish()
     }
 
-    fn push_normalized(&mut self, byte: u8) {
-        if self.len == MAX_INSTANCE_NAME_LEN {
+    fn push_normalized(&mut self, byte: u8, max_len: usize) {
+        if self.len >= max_len.min(MAX_INSTANCE_NAME_LEN) {
             return;
         }
         if byte.is_ascii_alphanumeric() {
@@ -331,15 +341,16 @@ impl NameBuilder {
         (self.len != 0).then_some(self)
     }
 
-    fn suffixed(base: ValidatedNameBytes<'_>, number: u8) -> Option<Self> {
+    fn suffixed(base: ValidatedNameBytes<'_>, number: u8, max_len: usize) -> Option<Self> {
         if !(2..=99).contains(&number) {
             return None;
         }
         let suffix_len = if number < 10 { 2 } else { 3 };
-        let mut keep = base
-            .as_bytes()
-            .len()
-            .min(MAX_INSTANCE_NAME_LEN - suffix_len);
+        let cap = max_len.min(MAX_INSTANCE_NAME_LEN);
+        if cap <= suffix_len {
+            return None;
+        }
+        let mut keep = base.as_bytes().len().min(cap - suffix_len);
         // Truncation can land on a separator. Drop it before appending `-N`.
         if base.as_bytes()[keep - 1] == b'-' {
             keep -= 1;
@@ -458,10 +469,13 @@ mod proofs {
         assert!(provisional(NameBuilder::empty().as_bytes()));
         let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= MAX_INSTANCE_NAME_LEN);
+        let cap: usize = kani::any();
+        kani::assume(cap <= MAX_INSTANCE_NAME_LEN);
+        kani::assume(len <= cap);
         kani::assume(provisional(&bytes[..len]));
         let mut state = NameBuilder { bytes, len };
-        state.push_normalized(kani::any());
+        state.push_normalized(kani::any(), cap);
+        assert!(state.len <= cap);
         assert!(provisional(state.as_bytes()));
         if let Some(finished) = state.finish() {
             assert!(ValidatedNameBytes::parse(finished.as_bytes()).is_some());
@@ -473,10 +487,12 @@ mod proofs {
     fn normalization_preserves_every_valid_bounded_name() {
         let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= MAX_INSTANCE_NAME_LEN);
+        let cap: usize = kani::any();
+        kani::assume(cap <= MAX_INSTANCE_NAME_LEN);
+        kani::assume(len <= cap);
         let input = &bytes[..len];
         if ValidatedNameBytes::parse(input).is_some() {
-            let generated = NameBuilder::normalized(input).unwrap();
+            let generated = NameBuilder::normalized(input, cap).unwrap();
             assert_eq!(generated.as_bytes(), input);
         }
     }
@@ -489,17 +505,18 @@ mod proofs {
         kani::assume(len <= MAX_INSTANCE_NAME_LEN);
         let number: u8 = kani::any();
         kani::assume((2..=99).contains(&number));
+        let cap: usize = kani::any();
+        let suffix_len = if number <= 9 { 2 } else { 3 };
+        kani::assume((suffix_len + 1..=MAX_INSTANCE_NAME_LEN).contains(&cap));
         if let Some(base) = ValidatedNameBytes::parse(&bytes[..len]) {
-            let generated = NameBuilder::suffixed(base, number).unwrap();
+            let generated = NameBuilder::suffixed(base, number, cap).unwrap();
             let output = generated.as_bytes();
             assert!(ValidatedNameBytes::parse(output).is_some());
+            assert!(output.len() <= cap);
             // Check spelling separately from validity: keep as much base as
             // possible, then decode the suffix back to the requested number.
             let digits = if number <= 9 { 1 } else { 2 };
-            let cap = base
-                .as_bytes()
-                .len()
-                .min(MAX_INSTANCE_NAME_LEN - 1 - digits);
+            let cap = base.as_bytes().len().min(cap - 1 - digits);
             let preserved = if base.as_bytes()[cap - 1] == b'-' {
                 cap - 1
             } else {
@@ -694,25 +711,57 @@ mod tests {
         let longest = from_basename(&"a".repeat(100)).unwrap();
         assert_eq!(longest.as_str().len(), 58);
         assert_eq!(GuestHostname::from(&longest).as_str().len(), 63);
-        let suffix = with_collision_suffix(&longest, 99).unwrap();
+        let suffix = with_collision_suffix_with_limit(&longest, 99, 58).unwrap();
         assert_eq!(suffix.as_str().len(), 58);
         assert_eq!(suffix.as_str(), format!("{}-99", "a".repeat(55)));
         for (number, preserved) in [(2, 56), (9, 56), (10, 55), (23, 55)] {
-            let suffix = with_collision_suffix(&longest, number).unwrap();
+            let suffix = with_collision_suffix_with_limit(&longest, number, 58).unwrap();
             assert_eq!(
                 suffix.as_str(),
                 format!("{}-{number}", "a".repeat(preserved))
             );
         }
-        assert!(with_collision_suffix(&longest, 1).is_none());
-        assert!(with_collision_suffix(&longest, 100).is_none());
+        assert!(with_collision_suffix_with_limit(&longest, 1, 58).is_none());
+        assert!(with_collision_suffix_with_limit(&longest, 100, 58).is_none());
         let split_at_hyphen = InstanceName::new(&format!("{}-xyz", "a".repeat(54))).unwrap();
         assert_eq!(
-            with_collision_suffix(&split_at_hyphen, 99)
+            with_collision_suffix_with_limit(&split_at_hyphen, 99, 58)
                 .unwrap()
                 .as_str(),
             format!("{}-99", "a".repeat(54))
         );
+    }
+
+    #[test]
+    fn smaller_path_budgets_keep_names_portable() {
+        assert!(from_basename_with_limit("abc", 0).is_none());
+        assert_eq!(from_basename_with_limit("abc", 2).unwrap().as_str(), "ab");
+        assert_eq!(from_basename_with_limit("ab-cd", 3).unwrap().as_str(), "ab");
+        assert_eq!(
+            from_basename_with_limit("ab-cd", 4).unwrap().as_str(),
+            "ab-c"
+        );
+
+        let base = InstanceName::new(&format!("{}-xy", "a".repeat(55))).unwrap();
+        assert_eq!(
+            from_basename_with_limit(base.as_str(), 56)
+                .unwrap()
+                .as_str(),
+            "a".repeat(55)
+        );
+        assert_eq!(
+            with_collision_suffix_with_limit(&base, 2, 56)
+                .unwrap()
+                .as_str(),
+            format!("{}-2", "a".repeat(54))
+        );
+        assert_eq!(
+            with_collision_suffix_with_limit(&base, 10, 56)
+                .unwrap()
+                .as_str(),
+            format!("{}-10", "a".repeat(53))
+        );
+        assert!(with_collision_suffix_with_limit(&base, 2, 2).is_none());
     }
 
     #[test]

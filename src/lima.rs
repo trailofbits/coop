@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,12 @@ use crate::remote_command::RemoteCommand;
 use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp};
 use crate::sha256_hash::Sha256Hash;
 
-use crate::instance_name::{DERIVED_NAME_PREFIX, LimaVmName};
+use crate::instance_name::{DERIVED_NAME_PREFIX, LimaVmName, MAX_INSTANCE_NAME_LEN};
+
+// Lima 2.3 checks the longest possible SSH multiplexing socket path against
+// macOS's 104-byte sockaddr_un limit (including its terminating NUL).
+const LIMA_UNIX_PATH_MAX: usize = 104;
+const LIMA_LONGEST_SOCK: &str = "ssh.sock.1234567890123456";
 // Keep the image builder outside the namespace reserved for project VMs.
 const BUILDER_PREFIX: &str = "cb-";
 const BUILDER_ID_FILE: &str = "lima-builder-id";
@@ -238,8 +243,9 @@ pub fn create_and_start(
     disk_gib: Option<crate::config::GiB>,
     mounts: &[crate::config::Mount],
 ) -> Result<()> {
-    check_requested_mounts(cfg, mounts)?;
     let name = lima_name(inst);
+    check_lima_socket_path(&name)?;
+    check_requested_mounts(cfg, mounts)?;
     seal_instance_storage(&lima_home()?.join(&name))?;
     crate::private_storage::prepare_directory(&cfg.image_dir(&inst.image))?;
     let image_dir = PrivateDir::open_existing(&cfg.image_dir(&inst.image))?;
@@ -2778,11 +2784,68 @@ fn seal_instance_contents(dir: &PrivateDir, directory: &Path) -> Result<()> {
 
 fn lima_home() -> Result<PathBuf> {
     // LIMA_HOME env var, or ~/.lima
-    if let Ok(home) = std::env::var("LIMA_HOME") {
+    if let Some(home) = std::env::var_os("LIMA_HOME").filter(|home| !home.is_empty()) {
         return Ok(PathBuf::from(home));
     }
     let home = dirs::home_dir().context("Could not determine home directory")?;
     Ok(home.join(".lima"))
+}
+
+fn effective_lima_home(home: &Path) -> Result<PathBuf> {
+    // Lima's filepath.Abs cleans the path before it resolves existing symlinks.
+    let absolute = std::path::absolute(home).context("Cannot resolve Lima home path")?;
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    match fs::canonicalize(&clean) {
+        Ok(real) => Ok(real),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(clean),
+        Err(error) => Err(error).context("Cannot resolve Lima home path"),
+    }
+}
+
+fn lima_socket_path(home: &Path, name: &LimaVmName) -> PathBuf {
+    home.join(name).join(LIMA_LONGEST_SOCK)
+}
+
+fn check_lima_socket_path_at(home: &Path, name: &LimaVmName) -> Result<()> {
+    if lima_socket_path(home, name).as_os_str().len() >= LIMA_UNIX_PATH_MAX {
+        bail!("Instance name is too long for Lima's socket path; shorten LIMA_HOME");
+    }
+    Ok(())
+}
+
+fn check_lima_socket_path(name: &LimaVmName) -> Result<()> {
+    let home = effective_lima_home(&lima_home()?)?;
+    check_lima_socket_path_at(&home, name)
+}
+
+pub(crate) fn max_instance_name_len_at(home: &Path) -> Result<usize> {
+    let fixed = home
+        .join(DERIVED_NAME_PREFIX)
+        .join(LIMA_LONGEST_SOCK)
+        .as_os_str()
+        .len();
+    let limit = (LIMA_UNIX_PATH_MAX - 1)
+        .saturating_sub(fixed)
+        .min(MAX_INSTANCE_NAME_LEN);
+    if limit == 0 {
+        bail!("LIMA_HOME is too long for an instance socket path; shorten LIMA_HOME");
+    }
+    Ok(limit)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn max_instance_name_len() -> Result<usize> {
+    let home = effective_lima_home(&lima_home()?)?;
+    max_instance_name_len_at(&home)
 }
 
 /// Lima opens mount source paths by name during start. Inspect both the new
@@ -3182,6 +3245,70 @@ mod tests {
         assert!(is_coop_lima_name(OsStr::new(&builder), Some(&builder)));
         assert!(!is_coop_lima_name(OsStr::new(&builder), None));
         assert!(is_coop_lima_name(OsStr::new(&project_vm), None));
+    }
+
+    #[test]
+    fn generated_name_respects_lima_socket_path_boundary() {
+        // Fifteen bytes of LIMA_HOME leave 56 bytes for the public name.
+        let home = Path::new("/aaaaaaaaaaaaaa");
+        let max = max_instance_name_len_at(home).unwrap();
+        assert_eq!(max, 56);
+        let fits = LimaVmName::from(&InstanceName::new(&"a".repeat(max)).unwrap());
+        assert_eq!(lima_socket_path(home, &fits).as_os_str().len(), 103);
+        check_lima_socket_path_at(home, &fits).unwrap();
+
+        let too_long = LimaVmName::from(&InstanceName::new(&"a".repeat(max + 1)).unwrap());
+        assert_eq!(lima_socket_path(home, &too_long).as_os_str().len(), 104);
+        assert!(check_lima_socket_path_at(home, &too_long).is_err());
+
+        let generated =
+            crate::instance_name::from_basename_with_limit(&"a".repeat(58), max.min(55)).unwrap();
+        assert_eq!(
+            lima_socket_path(home, &LimaVmName::from(&generated))
+                .as_os_str()
+                .len(),
+            102
+        );
+        check_lima_socket_path_at(home, &LimaVmName::from(&generated)).unwrap();
+    }
+
+    #[test]
+    fn lima_socket_budget_resolves_existing_home_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let target = root.path().join("longer-real-home");
+        fs::create_dir(&target).unwrap();
+        let alias = root.path().join("l");
+        symlink(&target, &alias).unwrap();
+        assert_eq!(effective_lima_home(&alias).unwrap(), target);
+    }
+
+    #[test]
+    fn lima_socket_budget_cleans_missing_home_path() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let unclean = root.path().join("absent").join("..").join("lima");
+        assert_eq!(
+            effective_lima_home(&unclean).unwrap(),
+            root.path().join("lima")
+        );
+    }
+
+    #[test]
+    fn lima_socket_budget_cleans_parent_before_resolving_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let target = root.path().join("other").join("deep");
+        fs::create_dir_all(&target).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&target, &alias).unwrap();
+        let home = root.path().join("lima");
+        fs::create_dir(&home).unwrap();
+        assert_eq!(
+            effective_lima_home(&alias.join("..").join("lima")).unwrap(),
+            home
+        );
     }
 
     #[test]

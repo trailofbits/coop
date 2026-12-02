@@ -40,8 +40,12 @@ Instance names must satisfy all of the following:
 The `coop-` Lima VM and guest hostname prefixes preserve the separator rule.
 Both derived names are at most 63 bytes long.
 Workspace and repository basenames are normalized to the public-name form.
-A colliding derived name is shortened only when a suffix such as
-`-2` needs room.
+Automatic names use at most 55 bytes before a collision suffix, and may be
+shortened further when the host's VM socket path leaves less room. A suffix
+such as `-2` uses part of the full 58-byte budget.
+An explicit name that fits the grammar but exceeds the current host's socket
+path budget is rejected before the instance is saved. Shorten `LIMA_HOME` on
+macOS or the coop data directory on Linux to make more room.
 
 Names that violate these rules are rejected when provided or loaded. Saved
 instances with older names containing underscores, adjacent or terminal

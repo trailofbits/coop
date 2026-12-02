@@ -22,6 +22,8 @@ use crate::cmd::Cmd;
 use crate::firecracker_install::require_managed_path;
 use crate::guest_env_state::EnvVarName;
 pub use crate::instance_name::InstanceName;
+#[cfg(not(target_os = "macos"))]
+use crate::instance_name::MAX_INSTANCE_NAME_LEN;
 use crate::naming::validate_safe_chars;
 use crate::paths::GuestPath;
 
@@ -2134,19 +2136,52 @@ fn sanitize_basename(name: &str) -> Result<InstanceName> {
     }
 }
 
-/// Find a unique instance name by appending `-2`, `-3`, etc. on collision.
-fn unique_instance_name(base: &InstanceName, instances: &[Instance]) -> Result<InstanceName> {
-    if !instances.iter().any(|i| i.name == *base) {
-        return Ok(base.clone());
+/// Find a unique name under the allocation lock. The probe checks the actual
+/// directory spelling, including aliases on case-insensitive filesystems.
+fn unique_instance_name(
+    base: &InstanceName,
+    max_len: usize,
+    mut available: impl FnMut(&InstanceName) -> Result<bool>,
+) -> Result<InstanceName> {
+    // Keep automatic basenames at 55 bytes, as workspace names were before.
+    // The remaining three bytes allow a two-digit collision suffix without
+    // growing common no-collision paths used by other per-instance sockets.
+    let base = crate::instance_name::from_basename_with_limit(base.as_str(), max_len.min(55))
+        .context("VM socket path leaves no room for an instance name")?;
+    if available(&base)? {
+        return Ok(base);
     }
     for n in 2..=99 {
-        let candidate = crate::instance_name::with_collision_suffix(base, n)
-            .context("BUG: bounded collision suffix produced invalid name")?;
-        if !instances.iter().any(|i| i.name == candidate) {
+        let Some(candidate) =
+            crate::instance_name::with_collision_suffix_with_limit(&base, n, max_len)
+        else {
+            bail!(
+                "Instance name '{base}' cannot fit a collision suffix in this host's VM socket path"
+            );
+        };
+        if available(&candidate)? {
             return Ok(candidate);
         }
     }
     bail!("Could not find unique instance name for '{base}'")
+}
+
+#[cfg(target_os = "macos")]
+fn instance_name_limit(_instances_dir: &Path) -> Result<usize> {
+    crate::lima::max_instance_name_len()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instance_name_limit(instances_dir: &Path) -> Result<usize> {
+    // Keep room for Firecracker's per-instance API socket path.
+    // Linux permits at most 107 path bytes plus the terminating NUL.
+    let one_byte_name = instances_dir.join("x").join("firecracker.socket");
+    let fixed = one_byte_name.as_os_str().as_bytes().len() - 1;
+    let limit = 107usize.saturating_sub(fixed).min(MAX_INSTANCE_NAME_LEN);
+    if limit == 0 {
+        bail!("Instance data directory is too long for a VM socket path");
+    }
+    Ok(limit)
 }
 
 /// How the name for a newly allocated instance is chosen.
@@ -2686,7 +2721,8 @@ impl CoopConfig {
         name: AllocationName<'_>,
         image: &ImageName,
     ) -> Result<(Instance, crate::fs_util::FileLock)> {
-        let _lock = lock_dir(&self.instances_dir())?;
+        let instances_dir = self.instances_dir();
+        let _lock = lock_dir(&instances_dir)?;
 
         // A directory with unreadable metadata may own any index. Keep it
         // reserved until the owner repairs or removes it; guessing a free
@@ -2723,6 +2759,13 @@ impl CoopConfig {
                 .context("All 253 instance slots are in use")?,
         };
 
+        let max_name_len = instance_name_limit(&instances_dir)?;
+        let available = |candidate: &InstanceName| {
+            candidate_dir_available(
+                fs::symlink_metadata(instances_dir.join(candidate.as_str())).map(|_| ()),
+            )
+        };
+
         let name = match name {
             AllocationName::Explicit(name) => name.clone(),
             AllocationName::Workspace(path) => {
@@ -2730,17 +2773,25 @@ impl CoopConfig {
                     .file_name()
                     .unwrap_or(OsStr::new("workspace"))
                     .to_string_lossy();
-                unique_instance_name(&sanitize_basename(&basename)?, &instances)?
+                unique_instance_name(&sanitize_basename(&basename)?, max_name_len, available)?
             }
-            AllocationName::Generated(base) => unique_instance_name(base, &instances)?,
+            AllocationName::Generated(base) => unique_instance_name(base, max_name_len, available)?,
             AllocationName::Index => {
                 let s = index.to_string();
                 InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
             }
         };
 
-        let dir = self.instances_dir().join(name.as_str());
-        classify_instance_dir_probe(&name, fs::symlink_metadata(&dir).map(|_| ()))?;
+        if name.as_str().len() > max_name_len {
+            bail!(
+                "Instance name is too long for this host's VM socket path ({} bytes; max {max_name_len})",
+                name.as_str().len()
+            );
+        }
+        let dir = instances_dir.join(name.as_str());
+        if !available(&name)? {
+            bail!("Instance '{name}' already exists");
+        }
         validate_configured_firecracker_control(self.vm.firecracker_control)?;
         #[cfg(target_os = "macos")]
         let firecracker_control = self.vm.firecracker_control;
@@ -3568,10 +3619,10 @@ fn should_warn_about_missing_firecracker(path_exists: bool, is_linux: bool) -> b
     !path_exists && is_linux
 }
 
-fn classify_instance_dir_probe(name: &InstanceName, result: std::io::Result<()>) -> Result<()> {
+fn candidate_dir_available(result: std::io::Result<()>) -> Result<bool> {
     match result {
-        Ok(()) => bail!("Instance '{name}' already exists"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error).context("Failed to check instance directory"),
     }
 }
@@ -4574,21 +4625,15 @@ mod tests {
 
     #[test]
     fn instance_directory_probe_classifies_every_result() {
-        let name = iname("probe");
+        assert!(!candidate_dir_available(Ok(())).unwrap());
+        assert!(
+            candidate_dir_available(Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+                .unwrap()
+        );
 
-        let exists = classify_instance_dir_probe(&name, Ok(())).unwrap_err();
-        assert!(exists.to_string().contains("already exists"), "{exists:#}");
-
-        classify_instance_dir_probe(
-            &name,
-            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        )
-        .unwrap();
-
-        let denied = classify_instance_dir_probe(
-            &name,
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-        )
+        let denied = candidate_dir_available(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )))
         .unwrap_err();
         assert!(
             format!("{denied:#}").contains("Failed to check instance directory"),
@@ -7495,26 +7540,205 @@ rsync = "/run/current-system/sw/bin/rsync"
 
     #[test]
     fn unique_name_no_collision() {
-        let instances = vec![];
-        let name = unique_instance_name(&iname("foo"), &instances).unwrap();
+        let name = unique_instance_name(&iname("foo"), 58, |_| Ok(true)).unwrap();
         assert_eq!(name, *"foo");
     }
 
     #[test]
     fn unique_name_with_collision() {
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let inst = make_instance(tmp.path(), "foo", idx(0));
-        let name = unique_instance_name(&iname("foo"), &[inst]).unwrap();
+        let name =
+            unique_instance_name(&iname("foo"), 58, |candidate| Ok(candidate != "foo")).unwrap();
         assert_eq!(name, *"foo-2");
     }
 
     #[test]
     fn unique_name_multiple_collisions() {
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let i1 = make_instance(tmp.path(), "foo", idx(0));
-        let i2 = make_instance(tmp.path(), "foo-2", idx(1));
-        let name = unique_instance_name(&iname("foo"), &[i1, i2]).unwrap();
+        let name = unique_instance_name(&iname("foo"), 58, |candidate| {
+            Ok(candidate != "foo" && candidate != "foo-2")
+        })
+        .unwrap();
         assert_eq!(name, *"foo-3");
+    }
+
+    #[test]
+    fn unique_name_probes_case_insensitive_aliases_and_suffixes() {
+        let prefix = "a".repeat(54);
+        let occupied = format!("{prefix}x");
+        let base = iname(&format!("{prefix}X"));
+        let name = unique_instance_name(&base, 58, |candidate| {
+            Ok(!candidate.as_str().eq_ignore_ascii_case(&occupied)
+                && !candidate
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{prefix}X-2")))
+        })
+        .unwrap();
+        assert_eq!(name.as_str(), format!("{prefix}X-3"));
+    }
+
+    #[test]
+    fn unique_name_probes_truncated_spelling_before_suffixing() {
+        let prefix = "a".repeat(55);
+        let requested = iname(&format!("{prefix}X"));
+        let name =
+            unique_instance_name(&requested, 58, |candidate| Ok(candidate != prefix.as_str()))
+                .unwrap();
+        assert_eq!(name.as_str(), format!("{}-2", "a".repeat(55)));
+    }
+
+    #[test]
+    fn unique_name_propagates_unexpected_probe_error() {
+        let mut probes = 0;
+        let error = unique_instance_name(&iname("foo"), 58, |_| {
+            probes += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+        })
+        .unwrap_err();
+        assert_eq!(probes, 1);
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn unique_name_honors_smaller_socket_budget() {
+        let base = iname(&format!("{}-xy", "a".repeat(55)));
+        let first = unique_instance_name(&base, 56, |_| Ok(true)).unwrap();
+        assert_eq!(first.as_str(), "a".repeat(55));
+        let second = unique_instance_name(&base, 56, |candidate| Ok(candidate != &first)).unwrap();
+        assert_eq!(second.as_str(), format!("{}-2", "a".repeat(54)));
+    }
+
+    #[test]
+    fn unique_name_reports_when_socket_budget_cannot_fit_suffix() {
+        let error = unique_instance_name(&iname("ab"), 2, |_| Ok(false)).unwrap_err();
+        assert!(error.to_string().contains("collision suffix"), "{error:#}");
+    }
+
+    #[test]
+    fn allocated_spellings_fit_lima_socket_budget() {
+        let home = Path::new("/aaaaaaaaaaaaaa");
+        let cap = crate::lima::max_instance_name_len_at(home).unwrap();
+        assert_eq!(cap, 56);
+        let requested = iname(&"a".repeat(58));
+        let first = unique_instance_name(&requested, cap, |_| Ok(true)).unwrap();
+        assert_eq!(first.as_str().len(), 55);
+        let second = unique_instance_name(&requested, cap, |name| Ok(name != &first)).unwrap();
+        for name in [&first, &second] {
+            let lima_name = crate::instance_name::LimaVmName::from(name);
+            let socket = home.join(lima_name).join("ssh.sock.1234567890123456");
+            assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allocation_uses_lima_home_budget() {
+        // Isolate LIMA_HOME so parallel tests never observe this fixture.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "config::tests::macos_allocation_budget_child",
+            ])
+            .env("LIMA_HOME", "/aaaaaaaaaaaaaa")
+            .env("COOP_TEST_LIMA_BUDGET_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("LIMA_BUDGET_ALLOCATION_CHECKED"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run through macos_allocation_uses_lima_home_budget with an isolated LIMA_HOME"]
+    fn macos_allocation_budget_child() {
+        if std::env::var_os("COOP_TEST_LIMA_BUDGET_CHILD").is_none() {
+            return;
+        }
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let workspace = tmp.path().join("a".repeat(58));
+        fs::create_dir(&workspace).unwrap();
+        let first = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        let second = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        assert_eq!(first.name.as_str().len(), 55);
+        assert_eq!(second.name.as_str().len(), 56);
+        for inst in [&first, &second] {
+            let lima_name = crate::instance_name::LimaVmName::from(&inst.name);
+            let socket = Path::new("/aaaaaaaaaaaaaa")
+                .join(lima_name)
+                .join("ssh.sock.1234567890123456");
+            assert!(socket.as_os_str().len() < 104);
+        }
+        std::io::Write::write_all(&mut std::io::stdout(), b"LIMA_BUDGET_ALLOCATION_CHECKED\n")
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_socket_budget_rejects_an_explicit_name_before_allocation() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: ConfigPath::new(tmp.path().join("a".repeat(30))),
+            ..CoopConfig::default()
+        };
+        let instances_dir = cfg.instances_dir();
+        let max = instance_name_limit(&instances_dir).unwrap();
+        assert!(max < MAX_INSTANCE_NAME_LEN);
+        assert!(
+            instances_dir
+                .join("a".repeat(max))
+                .join("firecracker.socket")
+                .as_os_str()
+                .len()
+                <= 107
+        );
+        let too_long = iname(&"a".repeat(max + 1));
+        assert_eq!(
+            instances_dir
+                .join(too_long.as_str())
+                .join("firecracker.socket")
+                .as_os_str()
+                .len(),
+            108
+        );
+
+        let error = cfg
+            .allocate_instance(Some(&too_long), &default_img(), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("VM socket path"), "{error:#}");
+        assert!(!instances_dir.join(too_long.as_str()).exists());
+    }
+
+    #[test]
+    fn allocation_skips_occupied_directory_spelling() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        crate::fs_util::private_dir(&cfg.instances_dir()).unwrap();
+        std::os::unix::fs::symlink("missing", cfg.instances_dir().join("occupied")).unwrap();
+
+        let workspace = tmp.path().join("occupied");
+        fs::create_dir(&workspace).unwrap();
+        let inst = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        assert_eq!(inst.name, *"occupied-2");
+        assert!(fs::symlink_metadata(cfg.instances_dir().join("occupied")).is_ok());
     }
 
     #[test]
@@ -7553,9 +7777,10 @@ rsync = "/run/current-system/sw/bin/rsync"
     }
 
     #[test]
-    fn allocate_preserves_full_length_basename_and_trims_separator_for_suffix() {
+    fn allocate_bounded_basename_and_suffix() {
         let tmp = crate::test_support::private_tempdir().unwrap();
         let cfg = test_config(&tmp);
+        let max_len = instance_name_limit(&cfg.instances_dir()).unwrap();
         let basename = format!("{}-xy", "a".repeat(55));
         let ws = tmp.path().join(&basename);
         fs::create_dir(&ws).unwrap();
@@ -7563,12 +7788,20 @@ rsync = "/run/current-system/sw/bin/rsync"
         let first = cfg
             .allocate_instance(None, &default_img(), Some(&ws))
             .unwrap();
-        assert_eq!(first.name.as_str(), basename);
+        let expected = basename[..max_len.min(55).min(basename.len())].trim_end_matches('-');
+        assert_eq!(first.name.as_str(), expected);
+        let derived = crate::instance_name::LimaVmName::from(&first.name);
+        let lima_socket = Path::new("/aaaaaaaaaaaaaa")
+            .join(derived)
+            .join("ssh.sock.1234567890123456");
+        assert!(lima_socket.as_os_str().len() < 104);
 
         let second = cfg
             .allocate_instance(None, &default_img(), Some(&ws))
             .unwrap();
-        assert_eq!(second.name.as_str(), format!("{}-2", "a".repeat(55)));
+        assert!(second.name.as_str().ends_with("-2"));
+        assert!(second.name.as_str().len() <= max_len);
+        assert!(!second.name.as_str().contains("--"));
     }
 
     #[test]
