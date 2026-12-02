@@ -3068,6 +3068,16 @@ fn install_guest_packages_in_builder(
             },
             String::new,
         )?;
+        let resize2fs = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal(
+                "test -f /usr/sbin/resize2fs && test -x /usr/sbin/resize2fs && test ! -L /usr/sbin/resize2fs",
+            ),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !resize2fs.success() {
+            bail!("New Firecracker image lacks guest resize2fs");
+        }
         let status = builder_ssh_status(
             &target,
             RemoteCommand::new().literal(
@@ -4199,6 +4209,7 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: BTreeSet::new(),
+            origin: ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
         let inst = Instance {
