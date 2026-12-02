@@ -168,8 +168,9 @@ pub(crate) fn run_bounded(
     )
 }
 
-/// Drain all stdout while retaining only its last `stdout_max` bytes. The
-/// child still runs to completion, so a large journal cannot erase its tail.
+/// Drain both output streams while retaining only their last bounded bytes.
+/// Oversized output alone does not terminate the child, so verbose diagnostics
+/// do not erase the exit status or their own useful tail.
 pub(crate) fn run_bounded_tail(
     command: &mut Command,
     policy: CapturePolicy,
@@ -189,6 +190,10 @@ enum StdoutMode {
     Tail,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the capture loop keeps process cleanup and both stream states together"
+)]
 fn run_bounded_with_shutdown(
     command: &mut Command,
     policy: CapturePolicy,
@@ -232,6 +237,7 @@ fn run_bounded_with_shutdown(
     let mut stdout_bytes = Vec::with_capacity(policy.stdout_max.min(8192));
     let mut stdout_next = 0;
     let mut stderr_bytes = Vec::with_capacity(policy.stderr_max.min(8192));
+    let mut stderr_next = 0;
     let mut stdout_eof = false;
     let mut stderr_eof = false;
     let started = Instant::now();
@@ -251,7 +257,13 @@ fn run_bounded_with_shutdown(
             }
             Err(error) => break Some(CaptureError::Io(error)),
         }
-        match drain_available(&mut stderr, &mut stderr_bytes, policy.stderr_max) {
+        match drain_stdout(
+            &mut stderr,
+            &mut stderr_bytes,
+            &mut stderr_next,
+            policy.stderr_max,
+            stdout_mode,
+        ) {
             Ok(Drain::Eof) => stderr_eof = true,
             Ok(Drain::Pending) => {}
             Ok(Drain::Overflow) => {
@@ -297,7 +309,7 @@ fn run_bounded_with_shutdown(
     Ok(BoundedOutput {
         status,
         stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        stderr: finish_stdout(stderr_bytes, stderr_next, stdout_mode),
     })
 }
 
@@ -328,11 +340,16 @@ fn drain_available_tail(
     limit: usize,
 ) -> std::io::Result<Drain> {
     let mut chunk = [0u8; 8192];
+    let mut drained = 0usize;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(Drain::Eof),
             Ok(read) => {
+                drained += read;
                 if limit == 0 {
+                    if drained >= 65_536 {
+                        return Ok(Drain::Pending);
+                    }
                     continue;
                 }
                 let remaining = limit - captured.len();
@@ -341,6 +358,9 @@ fn drain_available_tail(
                 for &byte in &chunk[appended..read] {
                     captured[*next] = byte;
                     *next = (*next + 1) % limit;
+                }
+                if drained >= 65_536 {
+                    return Ok(Drain::Pending);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -730,6 +750,57 @@ mod tests {
         let mut command = shell("printf 'discarded'");
         let output = run_bounded_tail(&mut command, policy(0)).unwrap();
         assert!(output.stdout.is_empty());
+    }
+
+    #[test]
+    fn retains_stderr_tail_and_exit_status_after_large_diagnostic() {
+        let mut command = shell("head -c 20000 /dev/zero >&2; printf 'fatal-detail' >&2; exit 7");
+        let output = run_bounded_tail(&mut command, policy(12)).unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stderr, b"fatal-detail");
+    }
+
+    #[test]
+    fn continuous_output_does_not_starve_the_deadline() {
+        let started = Instant::now();
+        let mut command = shell("yes diagnostic >&2");
+        let output = run_bounded_tail(
+            &mut command,
+            CapturePolicy {
+                stdout_max: 64,
+                stderr_max: 64,
+                completion: CompletionPolicy::Deadline(Duration::from_millis(30)),
+            },
+        );
+        assert!(matches!(output, Err(CaptureError::Timeout(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn tail_drain_yields_after_bounded_bytes_even_when_always_readable() {
+        struct ContinuouslyReadable(usize);
+        impl std::io::Read for ContinuouslyReadable {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 100 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                self.0 += 1;
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+
+        for limit in [0, 64] {
+            let mut stream = ContinuouslyReadable(0);
+            let mut tail = Vec::new();
+            let mut next = 0;
+            assert_eq!(
+                drain_available_tail(&mut stream, &mut tail, &mut next, limit).unwrap(),
+                Drain::Pending
+            );
+            assert_eq!(stream.0, 8);
+            assert_eq!(tail, vec![b'x'; limit]);
+        }
     }
 
     #[test]
