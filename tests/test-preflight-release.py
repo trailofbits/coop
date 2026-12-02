@@ -35,6 +35,9 @@ class PreflightTests(unittest.TestCase):
         for name in ('cargo', 'cargo-deny', 'taplo', 'zizmor', 'cargo-kani'):
             self.executable('bin/' + name, '''#!/bin/bash
 printf '%s %s\n' "${0##*/}" "$*" >> "$PREFLIGHT_CALLS"
+if [[ "${0##*/} $*" == "cargo metadata --locked --format-version 1" && -n "${PREFLIGHT_REAL_CARGO:-}" ]]; then
+  exec "$PREFLIGHT_REAL_CARGO" metadata --locked --format-version 1
+fi
 if [[ "${0##*/} $*" == "cargo build --release --workspace --target aarch64-unknown-linux-musl" ]]; then
   printf 'aarch64-musl-env %s %s\n' "${CC_aarch64_unknown_linux_musl:-}" "${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER:-}" >> "$PREFLIGHT_CALLS"
 fi
@@ -49,8 +52,8 @@ if [[ "${0##*/} $*" == "${PREFLIGHT_FAIL:-}" ]]; then exit 1; fi
         self.executable('bin/git', '''#!/bin/bash
 if [[ "$1" == rev-parse ]]; then exit 1; fi
 ''')
-        for name in ('integration-install.sh', 'integration-update.sh',
-                     'integration-uninstall.sh', 'integration-network.sh',
+        for name in ('integration-install.sh', 'run-policy-integration.sh',
+                     'integration-network.sh',
                      'integration-proxy-forward.sh'):
             self.executable('tests/' + name, '''#!/bin/bash
 printf '%s\n' "${0##*/}" >> "$PREFLIGHT_CALLS"
@@ -74,12 +77,13 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
             '[[package]]\nname = "coop"\nversion = "9.8.7"\n'
             f'[[package]]\nname = "coop-proxy"\nversion = "{proxy}"\n')
 
-    def run_preflight(self, fail='', quick=True, remote=None, extra_env=None):
+    def run_preflight(self, fail='', quick=True, remote=None, extra_env=None, extra_args=()):
         args = ['bash', str(self.root / 'scripts/preflight-release.sh')]
         if quick:
             args.append('--quick')
         if remote:
             args.extend(['--remote', remote])
+        args.extend(extra_args)
         env = {**os.environ, 'PATH': str(self.root / 'bin'),
                'PREFLIGHT_CALLS': str(self.log), 'PREFLIGHT_FAIL': fail}
         for name in ('CC_x86_64_unknown_linux_musl',
@@ -102,14 +106,52 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
         self.assertIn('Version sources agree; tag v9.8.7 is free.', result.stdout)
         calls = self.log.read_text().splitlines()
         for call in ('cargo clippy --workspace --all-targets --all-features -- -D warnings',
+                     'cargo metadata --locked --format-version 1',
                      'cargo test --workspace', 'cargo deny --workspace check',
                      'cargo build --release --workspace --target aarch64-unknown-linux-musl',
                      'taplo format --check', 'test-integration-probes.py',
                      'test-preflight-release.py', 'integration-network.sh',
-                     'integration-proxy-forward.sh'):
+                     'integration-proxy-forward.sh', 'run-policy-integration.sh'):
             self.assertIn(call, calls)
         self.assertNotIn('Next: tag', result.stdout)
         self.assertIn('unrun gates before tagging', result.stdout)
+
+    def test_stale_lockfile_fails_before_unlocked_cargo_and_stays_unchanged(self):
+        real_cargo = subprocess.check_output(
+            ['rustup', 'which', 'cargo'], text=True).strip()
+        real_rustc = subprocess.check_output(
+            ['rustup', 'which', 'rustc'], text=True).strip()
+        (self.root / 'Cargo.toml').write_text(
+            '[workspace]\nmembers = ["coop-proxy"]\n'
+            '[workspace.package]\nversion = "9.8.7"\n'
+            '[package]\nname = "coop"\nversion.workspace = true\n')
+        (self.root / 'src').mkdir()
+        (self.root / 'src/lib.rs').write_text('pub fn coop() {}\n')
+        proxy = self.root / 'coop-proxy'
+        (proxy / 'src').mkdir(parents=True)
+        (proxy / 'Cargo.toml').write_text(
+            '[package]\nname = "coop-proxy"\nversion.workspace = true\n')
+        (proxy / 'src/lib.rs').write_text('pub fn proxy() {}\n')
+        subprocess.run([real_cargo, 'generate-lockfile'], cwd=self.root,
+                       check=True, capture_output=True, text=True)
+        helper = self.root / 'helper'
+        (helper / 'src').mkdir(parents=True)
+        (helper / 'Cargo.toml').write_text(
+            '[package]\nname = "helper"\nversion = "0.1.0"\n')
+        (helper / 'src/lib.rs').write_text('pub fn helper() {}\n')
+        with (self.root / 'Cargo.toml').open('a') as manifest:
+            manifest.write('[dependencies]\nhelper = { path = "helper" }\n')
+        original_lock = (self.root / 'Cargo.lock').read_bytes()
+
+        result = self.run_preflight(extra_env={
+            'PREFLIGHT_REAL_CARGO': real_cargo, 'RUSTC': real_rustc})
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FAIL: Cargo.lock consistency', result.stdout)
+        self.assertIn('cannot update the lock file', result.stderr)
+        self.assertEqual((self.root / 'Cargo.lock').read_bytes(), original_lock)
+        self.assertEqual(self.log.read_text().splitlines(),
+                         ['cargo metadata --locked --format-version 1'])
 
     def test_non_linux_namespace_gates_are_reported_as_unrun(self):
         self.executable('bin/uname', '#!/bin/bash\necho Darwin\n')
@@ -127,6 +169,12 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Cargo.lock coop-proxy version (9.8.6)', result.stdout)
 
+    def test_policy_integration_failure_is_fatal(self):
+        result = self.run_preflight(fail='run-policy-integration.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FAIL: Integration — update/uninstall policies and release smoke',
+                      result.stdout)
+
     def test_proxy_forward_failure_is_fatal(self):
         result = self.run_preflight(fail='integration-proxy-forward.sh')
         self.assertNotEqual(result.returncode, 0)
@@ -136,6 +184,16 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
         result = self.run_preflight(fail='cargo test --workspace')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('FAIL: Unit tests', result.stdout)
+
+    def test_fuzz_reports_build_and_first_target_failure(self):
+        self.executable('bin/cargo-fuzz', '#!/bin/bash\nexit 0\n')
+        for stage in ('build', 'run parse_repo_slug -- -max_total_time=30'):
+            with self.subTest(stage=stage):
+                result = self.run_preflight(
+                    fail='cargo +nightly fuzz ' + stage, extra_args=('--fuzz',),
+                    extra_env={'FUZZ_SECONDS': '30'})
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('FAIL: Fuzzing', result.stdout)
 
     def test_installed_musl_target_without_cross_toolchain_fails_before_build(self):
         (self.root / 'bin/aarch64-linux-musl-gcc').unlink()

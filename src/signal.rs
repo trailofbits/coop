@@ -1,6 +1,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HANDLER_STATE: Mutex<HandlerState> = Mutex::new(HandlerState {
+    users: 0,
+    previous: None,
+});
+
+struct HandlerState {
+    users: usize,
+    previous: Option<(libc::sighandler_t, libc::sighandler_t)>,
+}
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
@@ -8,34 +18,51 @@ extern "C" fn handle_signal(_sig: libc::c_int) {
 
 /// RAII guard that restores previous signal handlers on drop.
 pub struct SignalGuard {
-    prev: (libc::sighandler_t, libc::sighandler_t),
+    _private: (),
 }
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
-        restore_handlers(self.prev);
+        let mut state = handler_state();
+        state.users -= 1;
+        if state.users == 0
+            && let Some(previous) = state.previous.take()
+        {
+            restore_handlers(previous);
+        }
     }
 }
 
 /// Install SIGINT and SIGTERM handlers that set a shutdown flag
 /// instead of terminating the process immediately.
 ///
-/// Returns a guard that restores the previous handlers on drop.
+/// Returns a guard that restores the previous handlers after the last nested
+/// or concurrent guard is dropped.
 pub fn install_handlers() -> SignalGuard {
-    // SAFETY: `handle_signal` only performs an atomic store, which is
-    // async-signal-safe. We read the previous handlers to restore later.
-    let prev = unsafe {
-        let prev_int = libc::signal(
-            libc::SIGINT,
-            handle_signal as *const () as libc::sighandler_t,
-        );
-        let prev_term = libc::signal(
-            libc::SIGTERM,
-            handle_signal as *const () as libc::sighandler_t,
-        );
-        (prev_int, prev_term)
-    };
-    SignalGuard { prev }
+    let mut state = handler_state();
+    if state.users == 0 {
+        // SAFETY: `handle_signal` only performs an atomic store, which is
+        // async-signal-safe. We read the previous handlers to restore later.
+        state.previous = Some(unsafe {
+            let prev_int = libc::signal(
+                libc::SIGINT,
+                handle_signal as *const () as libc::sighandler_t,
+            );
+            let prev_term = libc::signal(
+                libc::SIGTERM,
+                handle_signal as *const () as libc::sighandler_t,
+            );
+            (prev_int, prev_term)
+        });
+    }
+    state.users += 1;
+    SignalGuard { _private: () }
+}
+
+fn handler_state() -> MutexGuard<'static, HandlerState> {
+    HANDLER_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn restore_handlers(prev: (libc::sighandler_t, libc::sighandler_t)) {
@@ -57,4 +84,104 @@ pub fn check_shutdown() -> anyhow::Result<()> {
         anyhow::bail!("Interrupted by signal — cleaning up");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HELPER: &str = "COOP_SIGNAL_GUARD_HELPER";
+
+    extern "C" fn sentinel_int(_signal: libc::c_int) {}
+    extern "C" fn sentinel_term(_signal: libc::c_int) {}
+
+    fn run_nested_guard_assertions() -> anyhow::Result<()> {
+        // SAFETY: this helper runs in an isolated child process and restores
+        // both handlers before returning.
+        let original = unsafe {
+            (
+                libc::signal(
+                    libc::SIGINT,
+                    sentinel_int as *const () as libc::sighandler_t,
+                ),
+                libc::signal(
+                    libc::SIGTERM,
+                    sentinel_term as *const () as libc::sighandler_t,
+                ),
+            )
+        };
+        anyhow::ensure!(
+            original.0 != libc::SIG_ERR,
+            "failed to install SIGINT sentinel"
+        );
+        anyhow::ensure!(
+            original.1 != libc::SIG_ERR,
+            "failed to install SIGTERM sentinel"
+        );
+
+        let first = install_handlers();
+        let second = install_handlers();
+        {
+            let state = handler_state();
+            anyhow::ensure!(state.users == 2, "both guards should be registered");
+            anyhow::ensure!(state.previous.is_some(), "sentinels should be saved");
+        }
+
+        drop(first);
+        {
+            let state = handler_state();
+            anyhow::ensure!(state.users == 1, "one guard should remain registered");
+            anyhow::ensure!(state.previous.is_some(), "sentinels should remain saved");
+        }
+
+        drop(second);
+        {
+            let state = handler_state();
+            anyhow::ensure!(state.users == 0, "all guards should be unregistered");
+            anyhow::ensure!(
+                state.previous.is_none(),
+                "saved sentinels should be cleared"
+            );
+        }
+
+        // SAFETY: querying with signal() returns the current handler and
+        // restores the process's original handler in the same operation.
+        let restored = unsafe {
+            (
+                libc::signal(libc::SIGINT, original.0),
+                libc::signal(libc::SIGTERM, original.1),
+            )
+        };
+        anyhow::ensure!(
+            restored
+                == (
+                    sentinel_int as *const () as libc::sighandler_t,
+                    sentinel_term as *const () as libc::sighandler_t,
+                ),
+            "sentinel handlers should be restored after the last guard"
+        );
+        Ok(())
+    }
+
+    fn run_isolated_helper() -> anyhow::Result<()> {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "signal::tests::nested_guards_restore_handlers_only_after_the_last_drop",
+            ])
+            .env(HELPER, "1")
+            .status()?;
+        anyhow::ensure!(status.success(), "isolated signal-handler helper failed");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_guards_restore_handlers_only_after_the_last_drop() {
+        let result = if std::env::var_os(HELPER).is_some() {
+            run_nested_guard_assertions()
+        } else {
+            run_isolated_helper()
+        };
+        assert!(result.is_ok(), "{result:?}");
+    }
 }

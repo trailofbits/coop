@@ -33,55 +33,63 @@ Once a directory has more than one instance, `coop up ./my-project` can no longe
 
 Instance names must satisfy all of the following:
 
-- 1 to 64 characters long
-- Characters limited to `a-z`, `A-Z`, `0-9`, `-`, `_`
+- 1 to 58 characters long
+- ASCII letters (`a-z`, `A-Z`) and digits (`0-9`), with single `-` separators between alphanumeric runs
 
-Names that violate these rules are rejected at creation time.
+Names that violate these rules are rejected when provided or loaded.
+Workspace and repository basenames are normalized to this form when coop
+generates a name. If a generated name is already in use, coop appends a
+collision suffix such as `-2`. This is a breaking change: saved instances with
+underscores, adjacent hyphens, trailing hyphens, or names longer than 58
+characters no longer load. Destroy those instances with the previous coop
+version before upgrading.
 
 ## Addressing instances
 
-Most commands accept an optional instance name. Resolution follows three cases:
-
-- **Zero instances exist.** The command fails with a message to run `coop up`.
-- **Exactly one instance exists.** The name is optional. coop auto-selects it.
-- **Multiple instances exist.** The name is required. coop lists the available names in the error if you omit it.
-
-```
-# With one instance, these are equivalent:
-coop shell
-coop shell my-project
-
-# With multiple instances, you must specify:
-coop shell my-project
-coop shell another-project
-```
-
-This applies to `shell`, `stop`, `destroy`, `status <name>`, `logs`, `push`, `pull`, `exec`, `editor`, `resize`, `model`, `claude`, and `codex`.
+With one running VM and several stopped VMs, bare `coop shell` connects to
+the running VM. With two running VMs, give the name, for example
+`coop shell my-project`. Bare `coop start` similarly selects the only stopped
+VM. Commands such as `coop destroy` and `coop editor --web` select from all
+registered instances. Browser editing then requires the selected VM to be
+running. See [instance name resolution](commands.md#instance-name-resolution).
 
 ## Checking status
 
 ### Just the names
 
-`coop list` (alias `ls`) prints a minimal name/state table. It reads from local on-disk state only, so it's fast and works even when VMs are unreachable. Use it when you just need to remember what's available:
+`coop list` groups instances by state and shows the selected network mode. It checks local backend state without probing over SSH.
 
 ```
 $ coop list
-NAME             STATE
-another-project  stopped
-my-project       running
+Running
+NAME             NETWORK
+my-project       n/a
+
+Stopped
+NAME             NETWORK
+another-project  n/a
 ```
 
 ### All instances
 
-`coop status` with no arguments lists every instance in a richer table, including image, backend, and resource usage for running instances:
+`coop status` shows running instances first, followed by stopped instances.
+Each group is sorted alphabetically by name.
 
 ```
 $ coop status
-my-project       running    default    lima       load=0.42 mem=50% disk=25%
-another-project  stopped    default    lima
+lima · 1 running · 1 stopped
+
+Running
+NAME        IMAGE    LOAD (1M)  MEM  DISK
+my-project  default       0.42  50%   25%
+
+Stopped
+NAME             IMAGE
+another-project  default
 ```
 
-Each row shows the instance name, state (`running` or `stopped`), the image it was created from, the backend (`firecracker` or `lima`), and a resource usage summary for running instances: 1-minute load average, memory percentage, and disk percentage.
+On Firecracker, both tables include the selected network mode. A dash in a
+running instance's resource columns indicates that usage is unavailable.
 
 ### Single instance
 
@@ -121,7 +129,7 @@ The instance disk grows from the template size when the requested size is larger
 
 ### After creation
 
-`coop resize` changes the disk size, memory, or vCPU count of a stopped instance:
+`coop resize` changes the disk size, memory, or vCPU count of an instance:
 
 ```
 # Absolute disk size
@@ -138,7 +146,12 @@ coop resize my-project --mem 8192 --vcpus 4
 coop resize my-project --mem 4096 --start
 ```
 
-The instance must be stopped first. coop rejects the resize and tells you to stop the instance if it is running. Memory and vCPU changes persist in the instance's backend config (authoritative over the global `[vm]` defaults, which only apply to new instances) and take effect on the next `coop start`, or immediately with `--start`.
+Coop stops a running instance for the resize and restarts it afterward. A
+stopped instance stays stopped unless `--start` is provided. On Firecracker,
+disk growth uses a temporary guest boot even when the instance began stopped.
+Memory and vCPU changes persist in the instance's backend config (authoritative
+over the global `[vm]` defaults, which only apply to new instances) and take
+effect on the next boot if the instance remains stopped.
 
 ## Independent lifecycle
 
@@ -167,14 +180,17 @@ All instance data lives under `~/.coop/instances/<name>/`. Each instance directo
 | `rootfs.ext4` | Instance root filesystem (Firecracker) |
 | `firecracker.pid` | PID of the running Firecracker process |
 | `firecracker.socket` | Legacy Firecracker API socket (only for VMs started by older versions) |
-| `firecracker.log` | Serial console log |
+| `firecracker.log` | Active jail marker; a bounded recent journal copy after stop (legacy VMs retain their file log) |
+| `firecracker.runtime.json` | Versioned jailed-launch selection, atomically published on the first stopped start with this version of coop |
 | `vm_config.json` | Firecracker VM configuration |
 | `workspace.json` | Workspace sync state (host path, guest path, source) |
-| `vsock.sock` | Firecracker base vsock socket (inside the private instance directory) |
+| `vsock.sock` | Bind mount of the pinned Firecracker base vsock socket inode in the current jail generation |
 
 Older stopped Firecracker VMs can retain root-owned API and base vsock socket
-entries after their PID file is removed. Coop checks both with a privileged,
-nonblocking connection probe. It removes them on the next start or stopped-VM
+entries after their PID file is removed. Coop checks systemd service state and
+both sockets with a privileged, nonblocking connection probe. For jailed VMs,
+the instance's socket mount pins the active jail generation's socket inode.
+Coop removes stale socket entries on the next start or stopped-VM
 cleanup only when neither socket is listening. A live listener, a non-socket
 entry, or an uncertain probe blocks the operation. In that case, inspect the
 path from the error with `sudo lsof -nP <socket-path>` and verify and stop any

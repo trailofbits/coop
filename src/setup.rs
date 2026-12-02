@@ -1,39 +1,48 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::cmd::{Cmd, command_exists};
+use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::config::Instance;
 use crate::config::{CoopConfig, ImageName, InstanceName};
 use crate::guest::{
-    BASE_PACKAGES, DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_CLAUDE_CODE,
-    SCRIPT_CODEX, SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK,
-    resolve_profiles,
+    DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_CLAUDE_CODE, SCRIPT_CODEX,
+    SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK, resolve_profiles,
 };
+use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
+
+// A generous cap keeps routine package/image builds compatible while ensuring
+// an unattended stuck setup child eventually releases its process group.
+pub(crate) const SETUP_TOOL_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60);
 
 // Path-style URL: the bucket name contains dots, so virtual-hosted HTTPS
 // (`https://spec.ccfc.min.s3.amazonaws.com`) fails TLS wildcard-cert matching.
 const S3_BUCKET: &str = "https://s3.amazonaws.com/spec.ccfc.min";
 const GH_RELEASES: &str = "https://github.com/firecracker-microvm/firecracker/releases";
+const FIRECRACKER_ARCHIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Monotonic version bumped when the base install script changes
 /// in a way that requires rebuilding templates.
-pub const TEMPLATE_VERSION: u32 = 2;
+pub const TEMPLATE_VERSION: u32 = 3;
 
 // ── Public types ──────────────────────────────────────────────
 
 pub struct SetupOptions {
     pub skip_confirm: bool,
     pub rebuild: bool,
+    pub agents: Option<crate::agents::AgentSet>,
     pub profiles: Vec<ProfileDef>,
     pub extra_packages: Vec<String>,
     pub post_install: Option<PathBuf>,
@@ -99,12 +108,14 @@ pub(crate) fn validate_explicit_setup_inputs<T>(
 ///
 /// `guest_user` is set at setup time and immutable for the image's
 /// lifetime — `coop start`/`shell`/`exec` read it from here rather
-/// than accepting a flag. Existing `template_config.json` files
+/// than accepting a flag. Existing `template-config.json` files
 /// without the field deserialize via `GuestUser::default()` to the
 /// historical `ubuntu` user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateConfig {
     pub version: u32,
+    #[serde(default)]
+    pub(crate) agents: crate::agents::AgentSet,
     pub created: String,
     pub install_script_hash: Sha256Hash,
     pub profiles: Vec<String>,
@@ -155,6 +166,9 @@ pub enum ImageCapability {
     /// dependencies are present. Runtime health is still proved by SSH
     /// readiness when the VM boots.
     FirecrackerVsockSsh,
+    /// The published image has an executable guest resize2fs at the fixed
+    /// path used by Firecracker's online root growth gate.
+    FirecrackerOnlineExt4Growth,
 }
 
 impl TemplateConfig {
@@ -179,26 +193,209 @@ impl TemplateConfig {
     }
 }
 
+/// Resolve a setup selector while the image publication lock is held.
+/// A readable legacy record defaults to all agents; a damaged record for an
+/// existing disk cannot safely tell us which agents to preserve.
+pub(crate) fn resolve_image_agents(
+    cfg: &CoopConfig,
+    image: &ImageName,
+    disk_exists: bool,
+    requested: Option<&crate::agents::AgentSet>,
+    rebuild: bool,
+) -> Result<crate::agents::AgentSet> {
+    if !disk_exists {
+        return Ok(requested.cloned().unwrap_or_default());
+    }
+    match TemplateConfig::load_for(cfg, image) {
+        Ok(existing) => {
+            if let Some(requested) = requested {
+                if disk_exists && !rebuild && requested != &existing.agents {
+                    bail!(
+                        "Image '{image}' contains {}; changing its agent set requires \
+                         `coop setup --image {image} --agent {} --rebuild` or a new image name",
+                        existing.agents.names(),
+                        requested.names().replace(',', " --agent "),
+                    );
+                }
+                Ok(requested.clone())
+            } else {
+                Ok(existing.agents)
+            }
+        }
+        Err(error) if disk_exists && !rebuild => {
+            bail!(
+                "Image '{image}' exists but its metadata cannot be read ({error:#}); \
+                 use `coop setup --image {image} --rebuild` to replace it"
+            )
+        }
+        Err(_) => Ok(requested.cloned().unwrap_or_default()),
+    }
+}
+
+/// Early, read-only selection check. The image lock path repeats this check
+/// immediately before any build or publication side effect.
+pub(crate) fn preflight_setup_agent_selection(
+    cfg: &CoopConfig,
+    opts: &SetupOptions,
+) -> Result<crate::agents::AgentSet> {
+    #[cfg(target_os = "macos")]
+    let disk_exists = cfg.lima_base_path(&opts.image).exists();
+    #[cfg(not(target_os = "macos"))]
+    let disk_exists = cfg.template_path_for(&opts.image).exists();
+    resolve_image_agents(
+        cfg,
+        &opts.image,
+        disk_exists,
+        opts.agents.as_ref(),
+        opts.rebuild,
+    )
+}
+
 // ── Public entry points ───────────────────────────────────────
 
 /// Run the full setup: check prerequisites, install Firecracker,
 /// fetch kernel, and build template rootfs.
 #[cfg(target_os = "linux")]
 pub fn run(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
-    crate::fs_util::private_dir(&cfg.data_dir).context("Failed to create data directory")?;
-
-    check_host_requirements()?;
-    install_system_packages(cfg, opts.skip_confirm)?;
-    ensure_kvm_access(opts.skip_confirm)?;
-    install_firecracker(cfg, opts.skip_confirm)?;
-    fetch_kernel(cfg, opts.skip_confirm)?;
-    build_or_check_template(cfg, opts)?;
+    preflight_setup_agent_selection(cfg, opts)?;
+    execute_setup_phases(
+        || preflight_bootstrap(cfg),
+        || {
+            crate::fs_util::private_dir(&cfg.data_dir)
+                .context("Failed to create data directory")?;
+            let lock = crate::fs_util::lock_sibling_bounded(
+                &cfg.data_dir.join("setup"),
+                Duration::from_secs(30),
+            )?;
+            check_host_requirements()?;
+            install_system_packages(cfg, opts.skip_confirm)?;
+            Ok(lock)
+        },
+        |_| preflight_image_tools(cfg),
+        |_| {
+            for prefix in [
+                ".coop-firecracker-download-",
+                ".coop-firecracker-extract-",
+                ".coop-firecracker-stage-",
+                ".coop-rootfs-download-",
+            ] {
+                cleanup_stale_staging(&cfg.data_dir, prefix)?;
+            }
+            crate::private_storage::prepare(cfg)
+                .context("Failed to prepare private coop storage")?;
+            ensure_kvm_access(opts.skip_confirm)?;
+            install_firecracker(cfg, opts.skip_confirm)?;
+            fetch_kernel(cfg, opts.skip_confirm)?;
+            build_or_check_template(cfg, opts)
+        },
+    )?;
 
     eprintln!(
-        "\nSetup complete. All artifacts are in {}/",
-        cfg.data_dir.display()
+        "\nSetup complete. VM artifacts are in {}/; the managed Firecracker/jailer pair is in {}/.",
+        cfg.data_dir.display(),
+        crate::firecracker_install::release_dir().display()
     );
     eprintln!("Run `coop up` in a project directory to launch a VM.");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn execute_setup_phases<Bootstrap>(
+    bootstrap_preflight: impl FnOnce() -> Result<()>,
+    bootstrap_effect: impl FnOnce() -> Result<Bootstrap>,
+    image_preflight: impl FnOnce(&Bootstrap) -> Result<()>,
+    image_effect: impl FnOnce(&Bootstrap) -> Result<()>,
+) -> Result<()> {
+    bootstrap_preflight()?;
+    crate::signal::check_shutdown()?;
+    let bootstrap = bootstrap_effect()?;
+    crate::signal::check_shutdown()?;
+    image_preflight(&bootstrap)?;
+    crate::signal::check_shutdown()?;
+    image_effect(&bootstrap)
+}
+
+#[cfg(target_os = "linux")]
+const BOOTSTRAP_TOOLS: &[SetupTool] = &[SetupTool::Sudo, SetupTool::Curl, SetupTool::Timeout];
+
+#[cfg(target_os = "linux")]
+const PACKAGE_PREREQUISITES: &[SetupTool] = &[
+    SetupTool::Setfacl,
+    SetupTool::Unsquashfs,
+    SetupTool::MkfsExt4,
+];
+
+#[cfg(target_os = "linux")]
+const IMAGE_TOOLS: &[SetupTool] = &[
+    SetupTool::Sudo,
+    SetupTool::Timeout,
+    SetupTool::Curl,
+    SetupTool::Tar,
+    SetupTool::Gzip,
+    SetupTool::Chmod,
+    SetupTool::Rm,
+    SetupTool::Unsquashfs,
+    SetupTool::SshKeygen,
+    SetupTool::Mkdir,
+    SetupTool::Install,
+    SetupTool::Mv,
+    SetupTool::Tee,
+    SetupTool::Chroot,
+    SetupTool::Rmdir,
+    SetupTool::MkfsExt4,
+    SetupTool::E2fsck,
+    SetupTool::Resize2fs,
+];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn preflight_bootstrap(cfg: &CoopConfig) -> Result<()> {
+    crate::firecracker_install::require_managed_path(&cfg.firecracker_bin)?;
+    for tool in BOOTSTRAP_TOOLS {
+        tool.resolve()?;
+    }
+    // Check package prerequisites without granting PATH lookup authority.
+    let missing = PACKAGE_PREREQUISITES
+        .iter()
+        .map(|tool| tool.resolve_if_present().map_err(anyhow::Error::from))
+        .collect::<Result<Vec<_>>>()?
+        .iter()
+        .any(Option::is_none);
+    let missing_transport = [
+        crate::openssh::OpenSshTool::Ssh,
+        crate::openssh::OpenSshTool::Scp,
+        crate::openssh::OpenSshTool::Rsync,
+    ]
+    .into_iter()
+    .map(|tool| crate::openssh::prerequisite_available(tool, &cfg.ssh.host_tools))
+    .collect::<Result<Vec<_>>>()?
+    .iter()
+    .any(|available| !available);
+    if missing || missing_transport {
+        SetupTool::AptGet
+            .resolve()
+            .context("Install the missing packages manually if apt-get is unavailable")?;
+        crate::setup_tool::validate_apt_configuration()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn preflight_image_tools(cfg: &CoopConfig) -> Result<()> {
+    for tool in IMAGE_TOOLS {
+        tool.resolve()?;
+    }
+    for tool in [
+        crate::openssh::OpenSshTool::Ssh,
+        crate::openssh::OpenSshTool::Scp,
+        crate::openssh::OpenSshTool::Rsync,
+    ] {
+        crate::openssh::resolve(tool, &cfg.ssh.host_tools)?;
+    }
+    if !has_kvm_access(Path::new("/dev/kvm")) && SetupTool::Setfacl.resolve_if_present()?.is_none()
+    {
+        SetupTool::Usermod.resolve()?;
+        SetupTool::Id.resolve()?;
+    }
     Ok(())
 }
 
@@ -225,18 +422,30 @@ pub fn create_instance(
         );
     }
 
+    let template_bytes = std::fs::metadata(&template)
+        .with_context(|| format!("Failed to stat {}", template.display()))?
+        .len();
+    if disk_gib.is_some_and(|size| size.as_bytes() > template_bytes)
+        && !TemplateConfig::load_for(cfg, &inst.image)?
+            .capabilities
+            .contains(&ImageCapability::FirecrackerOnlineExt4Growth)
+    {
+        bail!(
+            "Image '{}' has not been verified to contain guest resize2fs; rebuild a base image, or boot a new instance at the image's own size, install e2fsprogs, and commit a new image before requesting a larger disk",
+            inst.image
+        );
+    }
+
     // Remove existing instance rootfs if present (may be root-owned)
     crate::privileged_disk::remove(&rootfs)?;
 
     tracing::info!("Creating instance '{}' from template", inst.name);
     reflink_copy(&template, &rootfs).context("Failed to copy template to instance")?;
+    crate::disk_growth::clear(inst)?;
 
     // The image file, including committed images, is authoritative. Config
     // describes the setup default and may differ from this image's length.
     if let Some(requested) = disk_gib {
-        let template_bytes = std::fs::metadata(&rootfs)
-            .with_context(|| format!("Failed to stat {}", rootfs.display()))?
-            .len();
         if requested.as_bytes() < template_bytes {
             tracing::warn!(
                 "Requested disk size ({}) < template image ({}), using image size",
@@ -245,9 +454,8 @@ pub fn create_instance(
             );
         } else if requested.as_bytes() > template_bytes {
             tracing::info!("Resizing instance to {requested} GiB");
+            crate::disk_growth::mark_pending(inst, requested.as_bytes())?;
             crate::privileged_disk::truncate_gib(&rootfs, requested.as_u32())?;
-            crate::privileged_disk::fsck_fix(&rootfs)?;
-            crate::privileged_disk::resize(&rootfs)?;
         }
     }
 
@@ -286,13 +494,12 @@ pub fn resize_rootfs(
             inst.name,
             crate::config::format_disk_bytes(current_bytes)
         );
+        crate::disk_growth::mark_pending(inst, requested_bytes)?;
         crate::privileged_disk::truncate_gib(&rootfs, new_size.as_u32())?;
+    } else {
+        crate::disk_growth::mark_pending(inst, requested_bytes)?;
     }
-
-    // A previous attempt may have extended the image before ext4 was grown.
-    crate::privileged_disk::fsck_fix(&rootfs)?;
-    crate::privileged_disk::resize(&rootfs)?;
-    tracing::info!("Filesystem resize complete");
+    tracing::info!("Disk image size is {new_size} GiB; ext4 growth is pending guest boot");
     Ok(())
 }
 
@@ -333,15 +540,21 @@ pub fn commit_instance_rootfs(
     let template = cfg.template_path_for(image);
     let staging = template.with_extension("ext4.new");
     tracing::info!("Committing instance '{}' to image '{image}'", inst.name);
-    // Repair a private staging disk before publishing it. The existing image
-    // and its metadata remain a matched pair if copying, repair, or unmounting
+    // Patch a private staging disk before publishing it. The existing image
+    // and its metadata remain a matched pair if copying, patching, or unmounting
     // fails; swap is the only operation that replaces the live disk.
     if let Err(error) = crate::privileged_disk::remove(&staging) {
         tracing::debug!("Failed to remove stale commit staging disk (non-fatal): {error}");
     }
     let result = (|| {
         reflink_copy(&rootfs, &staging)?;
-        patch_image_vsock_listener(&staging, &cfg.data_dir.join("rootfs-mount"))?;
+        let can_grow = patch_image_vsock_listener(&staging, &cfg.data_dir.join("rootfs-mount"))?;
+        let mut metadata = metadata.clone();
+        if can_grow {
+            metadata
+                .capabilities
+                .insert(ImageCapability::FirecrackerOnlineExt4Growth);
+        }
         begin_image_publication(cfg, image)?;
         crate::privileged_disk::swap(&staging).context("Failed to publish committed image disk")?;
         if std::env::var_os("COOP_TEST_INJECT_COMMIT_METADATA_FAILURE").is_some() {
@@ -428,19 +641,22 @@ pub(crate) fn cleanup_unpublished_image_dir(cfg: &CoopConfig, image: &ImageName)
 /// capability metadata cannot be inherited as proof. Patch the copied disk
 /// with canonical units before the caller publishes fresh metadata.
 #[cfg(target_os = "linux")]
-fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<()> {
+fn patch_image_vsock_listener(rootfs: &Path, mount_dir: &Path) -> Result<bool> {
     let rootfs_str = rootfs.display().to_string();
     let mount_str = mount_dir.display().to_string();
     let guard = MountGuard::simple(&rootfs_str, &mount_str)?;
-    Cmd::new(crate::privileged_disk::running_executable_path())
+    SetupTool::sudo_command(SETUP_TOOL_DEADLINE)?
+        .arg(crate::privileged_disk::running_executable_path())
         .arg("__patch-guest-vsock-listener")
         .arg(&mount_str)
-        .sudo()
-        .run()
+        .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Failed to restore Firecracker vsock listener in image")?;
+    let can_grow =
+        verify_guest_regular_file(mount_dir, &["usr", "sbin"], "resize2fs", true).is_ok();
     guard
         .finish()
-        .context("Failed to unmount repaired Firecracker image")
+        .context("Failed to unmount patched Firecracker image")?;
+    Ok(can_grow)
 }
 
 /// Replace a stopped instance's rootfs with image `image`'s template.
@@ -517,10 +733,14 @@ impl MountGuard {
 
     /// Tear down the mount while errors can still abort publication.
     fn finish(mut self) -> Result<()> {
-        let result = match self.kind {
-            MountKind::Chroot => unmount_chroot(&self.disk_path, &self.mount_path),
-            MountKind::Simple => unmount_simple(&self.disk_path, &self.mount_path),
-        };
+        match self.kind {
+            MountKind::Chroot => self.unmount_with(unmount_chroot),
+            MountKind::Simple => self.unmount_with(unmount_simple),
+        }
+    }
+
+    fn unmount_with(&mut self, unmount: impl FnOnce(&Path, &str) -> Result<()>) -> Result<()> {
+        let result = unmount(&self.disk_path, &self.mount_path);
         if result.is_ok() {
             self.mounted = false;
         }
@@ -551,7 +771,11 @@ impl Drop for MountGuard {
 fn unmount_simple(disk: &Path, mount_path: &str) -> Result<()> {
     crate::privileged_disk::unmount(disk)
         .with_context(|| format!("Failed to unmount {mount_path}"))?;
-    if let Err(error) = Cmd::new("rmdir").arg(mount_path).sudo().run() {
+    if let Err(error) = SetupTool::Rmdir
+        .elevated()?
+        .arg(mount_path)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+    {
         tracing::warn!("Failed to remove mount directory {mount_path} (non-fatal): {error}");
     }
     Ok(())
@@ -574,13 +798,13 @@ fn patch_guest_network(inst: &Instance) -> Result<()> {
 
     let guard = MountGuard::simple(&rootfs_str, &mount_str)?;
 
-    Cmd::new(crate::privileged_disk::running_executable_path())
+    SetupTool::sudo_command(SETUP_TOOL_DEADLINE)?
+        .arg(crate::privileged_disk::running_executable_path())
         .arg("__patch-guest-network")
         .arg(&mount_str)
         .arg(&hostname)
         .arg(inst.guest_ip().to_string())
-        .sudo()
-        .run()
+        .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Failed to patch guest network and identity")?;
 
     guard.finish()
@@ -596,25 +820,15 @@ const GUEST_HOSTS_ALIAS_IP: &str = "127.0.1.1";
 /// few hundred bytes.
 const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
-/// One byte under Linux's `HOST_NAME_MAX` of 64, which POSIX counts without
-/// the terminator. A 57-character instance name is already pathological, so
-/// the spare byte is free — and the clamp holds even where the limit is read
-/// as including the terminator.
+/// One byte under Linux's `HOST_NAME_MAX` of 64. `InstanceName` is limited to
+/// 58 ASCII bytes, so the `coop-` prefix always fits without truncation.
 const MAX_GUEST_HOSTNAME_LEN: usize = 63;
 
-/// The guest hostname for an instance: `claude-<name>`, clamped to fit
-/// `HOST_NAME_MAX`.
-///
-/// Instance names allow 64 characters, so the prefixed form reaches 71 — past
-/// the kernel's limit. An over-long name cannot reach
-/// the running hostname intact, so `/etc/hostname` and the `/etc/hosts` alias
-/// would then name different things. Deriving both from this one value is what
-/// keeps them equal.
+/// The guest hostname for an instance: `coop-<name>`. The validated name
+/// guarantees this is a portable static hostname that fits `HOST_NAME_MAX`.
 fn guest_hostname(name: &InstanceName) -> String {
-    // `truncate` is a byte index, and `InstanceName` is validated ASCII, so
-    // every index is a char boundary.
-    let mut hostname = format!("claude-{name}");
-    hostname.truncate(MAX_GUEST_HOSTNAME_LEN);
+    let hostname = format!("coop-{name}");
+    debug_assert!(hostname.len() <= MAX_GUEST_HOSTNAME_LEN);
     hostname
 }
 
@@ -623,7 +837,7 @@ fn guest_hostname(name: &InstanceName) -> String {
 ///
 /// `sudo` resolves the machine's own hostname on every invocation, so a
 /// hostname with no hosts entry makes it print `unable to resolve host` ahead
-/// of each `sudo` command in the guest. The template ships `claude-vm`
+/// of each `sudo` command in the guest. The template ships `coop-vm`
 /// (`scripts/guest/guest-config.sh`) while each instance gets its own name, so
 /// the two files have to move together.
 #[cfg(target_os = "linux")]
@@ -1015,6 +1229,13 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     if !opts.rebuild {
         validate_image_publication(cfg, image)?;
     }
+    let agents = resolve_image_agents(
+        cfg,
+        image,
+        template.exists(),
+        opts.agents.as_ref(),
+        opts.rebuild,
+    )?;
     // A legacy checkpoint must not be replaced implicitly, even when its
     // recipe hashes differ from today's setup inputs.
     if template.exists()
@@ -1031,9 +1252,11 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         );
     }
     let (profiles, extra_packages) = resolve_template_config(cfg, opts)?;
+    report_skipped_claude_profile_plugins(image, &profiles, &agents);
 
     // Compose the install recipe and compute its hashes.
-    let recipe_script = compose_recipe(&profiles, &extra_packages, &opts.guest_user);
+    let recipe_script =
+        compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
     let post_install_content = load_post_install(opts.post_install.as_ref())?;
     let recipe = BuildRecipe {
         profiles: &profiles,
@@ -1058,6 +1281,13 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // so a crash mid-build leaves the old image intact.
     let staging = template.with_extension("ext4.new");
 
+    // SIGKILL can bypass MountGuard while a chroot child is still running.
+    // Reap the fixed shared mount tree before replacing any staging disk.
+    crate::fs_util::private_dir(&cfg.image_dir(image))
+        .context("Failed to create image directory")?;
+    crate::privileged_disk::recover_stale_template_mount(&staging)
+        .context("Failed to recover interrupted template mount")?;
+
     // Clean up leftover staging artifact from a previous failed build
     if let Err(e) = crate::privileged_disk::remove(&staging) {
         tracing::debug!("Failed to remove stale staging image (non-fatal): {e}");
@@ -1068,6 +1298,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // swap. Constructing it once also pins a single `created` timestamp.
     let template_config = TemplateConfig {
         version: TEMPLATE_VERSION,
+        agents: agents.clone(),
         created: utc_timestamp(),
         install_script_hash: recipe.script_hash,
         profiles: profile_names(recipe.profiles),
@@ -1080,7 +1311,10 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
-        capabilities: BTreeSet::from([ImageCapability::FirecrackerVsockSsh]),
+        capabilities: BTreeSet::from([
+            ImageCapability::FirecrackerVsockSsh,
+            ImageCapability::FirecrackerOnlineExt4Growth,
+        ]),
     };
 
     let result = build_template(cfg, opts, image, &recipe, &template_config, &staging);
@@ -1194,7 +1428,7 @@ fn build_template(
         "    3. Create a {} GiB ext4 template image",
         cfg.vm.template_size_gib
     );
-    eprintln!("    4. Install Docker, Claude Code, Codex, Grok Build, and profile packages");
+    eprintln!("    4. Install Docker, selected coding agents, and profile packages");
     eprintln!("  Image: {image}");
     eprintln!("  Output: {}", cfg.template_path_for(image).display());
     eprintln!();
@@ -1204,7 +1438,7 @@ fn build_template(
         bail!("Template build cancelled");
     }
 
-    download_and_unpack_rootfs(cfg, &rootfs_url, rootfs_name)?;
+    download_and_unpack_rootfs(cfg, &rootfs_url)?;
     crate::signal::check_shutdown()?;
 
     inject_ssh_keys(cfg)?;
@@ -1221,6 +1455,7 @@ fn build_template(
         output_path,
         &full_script,
         &opts.guest_user,
+        &template_config.agents,
         opts.builder_timeout,
     )?;
     // A root post-install script can replace or disable the control listener.
@@ -1231,11 +1466,14 @@ fn build_template(
     // Clean up intermediate files
     eprintln!("  Cleaning up...");
     let unpack_dir = cfg.data_dir.join("squashfs-root");
-    if let Err(e) = Cmd::new("rm").arg("-rf").arg(&unpack_dir).sudo().run() {
+    if let Err(e) = SetupTool::Rm
+        .elevated()?
+        .arg("-rf")
+        .arg("--")
+        .arg(&unpack_dir)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+    {
         tracing::debug!("Failed to clean up squashfs-root (non-fatal): {e}");
-    }
-    if let Err(e) = fs::remove_file(cfg.data_dir.join(rootfs_name)) {
-        tracing::debug!("Failed to clean up rootfs download (non-fatal): {e}");
     }
 
     eprintln!(
@@ -1250,7 +1488,7 @@ fn build_template(
 /// If CLI flags provide profiles or packages, use those.
 /// Otherwise, reuse the previous template config (resolving the persisted
 /// profile names against the current builtin/custom set).
-fn resolve_template_config(
+pub(crate) fn resolve_template_config(
     cfg: &CoopConfig,
     opts: &SetupOptions,
 ) -> Result<(Vec<ProfileDef>, Vec<String>)> {
@@ -1264,6 +1502,23 @@ fn resolve_template_config(
     }
 
     Ok((Vec::new(), Vec::new()))
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "setup reports skipped profile plugins to the user"
+)]
+pub(crate) fn report_skipped_claude_profile_plugins(
+    image: &ImageName,
+    profiles: &[ProfileDef],
+    agents: &crate::agents::AgentSet,
+) {
+    if agents.contains(crate::agents::AgentId::Claude) {
+        return;
+    }
+    for plugin in profiles.iter().flat_map(|profile| &profile.plugins) {
+        eprintln!("Skipping Claude plugin {plugin}: Claude is not in image '{image}'");
+    }
 }
 
 fn load_post_install(path: Option<&PathBuf>) -> Result<Option<String>> {
@@ -1283,10 +1538,25 @@ fn load_post_install(path: Option<&PathBuf>) -> Result<Option<String>> {
 ///
 /// This portion is hashed for staleness detection.
 /// Does NOT include version marker, post-install script, or cleanup.
+#[cfg(test)]
 fn compose_recipe(
     profiles: &[ProfileDef],
     extra_packages: &[String],
     guest_user: &GuestUser,
+) -> String {
+    compose_recipe_for_agents(
+        profiles,
+        extra_packages,
+        guest_user,
+        &crate::agents::AgentSet::default(),
+    )
+}
+
+fn compose_recipe_for_agents(
+    profiles: &[ProfileDef],
+    extra_packages: &[String],
+    guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
 ) -> String {
     // Collect and deduplicate profile + extra apt packages
     let mut extra_apt: Vec<&str> = profiles
@@ -1319,6 +1589,7 @@ fn compose_recipe(
     s.push_str("\nexport GUEST_USER='");
     s.push_str(guest_user.as_str());
     s.push_str("'\n");
+    append_agent_exports(&mut s, agents);
 
     // Install base packages first (provides curl/gpg for repo setup)
     s.push_str("echo '  [guest] Installing core tools...'\n");
@@ -1326,7 +1597,8 @@ fn compose_recipe(
         "apt-get install -y -qq \"${APT_OPTS[@]}\" \
          --no-install-recommends \\\n    ",
     );
-    s.push_str(&BASE_PACKAGES.join(" "));
+    s.push_str(&crate::guest::base_packages_for_agents(agents).join(" "));
+    s.push_str(" e2fsprogs");
     s.push_str(" < /dev/null\n\n");
 
     // Profile pre-install (repo additions like NodeSource)
@@ -1385,17 +1657,38 @@ fn compose_recipe(
         s.push_str("exit 1\n");
     }
 
-    // Guest config configures the guest user — must come before claude-code.
+    // Guest config sets the user and shortcuts before selected installers run.
     s.push_str(SCRIPT_GUEST_CONFIG);
     // Direct binary download (runs as root in chroot, installs for guest user).
-    s.push_str(SCRIPT_CLAUDE_CODE);
+    if agents.contains(crate::agents::AgentId::Claude) {
+        s.push_str(SCRIPT_CLAUDE_CODE);
+    }
     // Codex's native installer keeps the full package under the guest user's home.
-    s.push_str(SCRIPT_CODEX);
-    s.push_str(SCRIPT_CODEX_ACCOUNT);
+    if agents.contains(crate::agents::AgentId::Codex) {
+        s.push_str(SCRIPT_CODEX);
+        s.push_str(SCRIPT_CODEX_ACCOUNT);
+    }
     // Grok Build installs under ~/.grok/bin for the guest user.
-    s.push_str(SCRIPT_GROK);
+    if agents.contains(crate::agents::AgentId::Grok) {
+        s.push_str(SCRIPT_GROK);
+    }
 
     s
+}
+
+fn append_agent_exports(script: &mut String, agents: &crate::agents::AgentSet) {
+    use crate::agents::AgentId;
+    for (name, agent) in [
+        ("CLAUDE", AgentId::Claude),
+        ("CODEX", AgentId::Codex),
+        ("GROK", AgentId::Grok),
+    ] {
+        script.push_str("export COOP_HAS_");
+        script.push_str(name);
+        script.push('=');
+        script.push(if agents.contains(agent) { '1' } else { '0' });
+        script.push('\n');
+    }
 }
 
 /// Compose the full chroot script from recipe + marker + post-install + cleanup.
@@ -1446,7 +1739,7 @@ fn check_host_requirements() -> Result<()> {
     let arch = Architecture::current()?;
     eprintln!("  Architecture: {arch}");
 
-    require_command("curl", "Required for downloading artifacts")?;
+    SetupTool::Curl.resolve()?;
 
     Ok(())
 }
@@ -1485,31 +1778,35 @@ fn has_kvm_access(kvm: &Path) -> bool {
 
 fn fix_kvm_access(skip_confirm: bool) -> Result<()> {
     // Prefer setfacl (immediate, no re-login needed)
-    if command_exists("setfacl") {
-        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
-        let cmd = format!("sudo setfacl -m u:{user}:rw /dev/kvm");
+    if SetupTool::Setfacl.resolve_if_present()?.is_some() {
+        let uid = unsafe { libc::getuid() }; // SAFETY: getuid has no preconditions.
+        let cmd = format!("sudo setfacl -m u:{uid}:rw /dev/kvm");
         if !confirm(&cmd, skip_confirm)? {
             bail!("Cannot proceed without /dev/kvm access");
         }
-        Cmd::new("setfacl")
-            .args(["-m", &format!("u:{user}:rw"), "/dev/kvm"])
-            .sudo()
-            .run()?;
+        SetupTool::Setfacl
+            .elevated()?
+            .args(["-m", &format!("u:{uid}:rw"), "/dev/kvm"])
+            .run_bounded(SETUP_TOOL_DEADLINE)?;
         return Ok(());
     }
 
     // Fall back to adding user to kvm group
-    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
+    let user = SetupTool::Id
+        .command()?
+        .arg("-run")
+        .capture_bounded(SETUP_TOOL_DEADLINE, 4096)?;
+    let user = user.trim();
     let cmd = format!("sudo usermod -aG kvm {user}");
     eprintln!("  setfacl not available, will add you to the kvm group instead.");
     eprintln!("  NOTE: group changes require re-login to take effect.");
     if !confirm(&cmd, skip_confirm)? {
         bail!("Cannot proceed without /dev/kvm access");
     }
-    Cmd::new("usermod")
-        .args(["-aG", "kvm", &user])
-        .sudo()
-        .run()?;
+    SetupTool::Usermod
+        .elevated()?
+        .args(["-aG", "kvm", "--", user])
+        .run_bounded(SETUP_TOOL_DEADLINE)?;
 
     if !has_kvm_access(Path::new("/dev/kvm")) {
         bail!(
@@ -1530,7 +1827,13 @@ fn install_system_packages(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
         ("unsquashfs", "squashfs-tools"),
         ("mkfs.ext4", "e2fsprogs"),
     ] {
-        if !command_exists(tool) {
+        let role = match tool {
+            "setfacl" => SetupTool::Setfacl,
+            "unsquashfs" => SetupTool::Unsquashfs,
+            "mkfs.ext4" => SetupTool::MkfsExt4,
+            _ => unreachable!("fixed package prerequisite"),
+        };
+        if role.resolve_if_present()?.is_none() {
             missing.push(package);
             missing_tools.push(tool);
         }
@@ -1563,10 +1866,10 @@ fn install_system_packages(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     }
 
     step("Missing system packages");
-    if !command_exists("apt-get") {
+    if SetupTool::AptGet.resolve_if_present()?.is_none() {
         bail!(
             "Missing host tools: {}.\n\
-             Automatic host package installation requires apt-get, which was not found on PATH.\n\
+             Automatic host package installation requires a trusted system apt-get.\n\
              Install the packages providing these tools with your host's package manager, \
              then rerun `coop setup`.",
             missing_tools.join(", "),
@@ -1581,21 +1884,22 @@ fn install_system_packages(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
         bail!("Cannot proceed without required packages: {pkg_list}");
     }
 
-    Cmd::new("apt-get")
+    SetupTool::apt_install_command()?
         .args(["install", "-y"])
         .args(&missing)
-        .sudo()
-        .run()
+        .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Package installation failed")?;
 
     Ok(())
 }
 
 fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
-    let fc_path = cfg.data_dir.join("firecracker");
-    if fc_path.exists() {
+    let fc_path = crate::firecracker_install::firecracker_path();
+    if managed_release_exists()? {
+        crate::firecracker_install::verify_pair()
+            .context("Managed Firecracker installation is incomplete or untrusted")?;
         step(&format!(
-            "Firecracker binary: already at {}",
+            "Firecracker/jailer pair: already at {}",
             fc_path.display()
         ));
         return Ok(());
@@ -1605,13 +1909,11 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
 
     let arch = Architecture::current()?;
 
-    eprintln!("  Discovering latest Firecracker release...");
-    let latest = discover_latest_fc_version()?;
-    eprintln!("  Latest version: {latest}");
+    let latest = FirecrackerRelease::parse(crate::firecracker_install::RELEASE)?;
+    eprintln!("  Managed version: {latest}");
 
     let tarball_name = format!("firecracker-{latest}-{arch}.tgz");
     let url = format!("{GH_RELEASES}/download/{latest}/{tarball_name}");
-    let tarball_path = cfg.data_dir.join(&tarball_name);
 
     eprintln!("  Download URL: {url}");
     eprintln!("  Install to:   {}", fc_path.display());
@@ -1623,76 +1925,314 @@ fn install_firecracker(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
         bail!("Firecracker installation cancelled");
     }
 
-    Cmd::new("curl")
-        .args(["-fSL", "-o"])
-        .arg(&tarball_path)
-        .arg(&url)
-        .run()
-        .context("Failed to download Firecracker tarball")?;
+    let tarball = tempfile::Builder::new()
+        .prefix(".coop-firecracker-download-")
+        .tempfile_in(&cfg.data_dir)
+        .context("Failed to stage Firecracker download")?;
 
-    let strip_prefix = format!("release-{latest}-{arch}/firecracker-{latest}-{arch}");
-    Cmd::new("tar")
-        .args(["-xzf"])
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&cfg.data_dir)
-        .arg("--strip-components=1")
-        .arg(&strip_prefix)
-        .run()
-        .context("Failed to extract Firecracker binary")?;
+    curl_output(
+        &SetupTool::Curl
+            .command()?
+            .args(["-fSL", "--max-filesize"])
+            .arg(FIRECRACKER_ARCHIVE_MAX_BYTES.to_string())
+            .arg("-o")
+            .arg(tarball.path())
+            .arg(&url),
+        Duration::from_secs(3600),
+        64 * 1024,
+    )
+    .context("Failed to download Firecracker tarball")?;
 
-    let extracted = cfg.data_dir.join(format!("firecracker-{latest}-{arch}"));
-    if extracted.exists() {
-        fs::rename(&extracted, &fc_path).context("Failed to rename Firecracker binary")?;
-    }
+    let expected = crate::firecracker_install::expected_archive_hash()?;
+    let extracted =
+        extract_firecracker_archive(tarball.path(), &cfg.data_dir, &latest, arch, expected)?;
+    publish_managed_firecracker_pair(extracted.path(), &latest, arch)?;
+    crate::firecracker_install::verify_pair()
+        .context("Published Firecracker/jailer pair failed verification")?;
 
-    // Also extract the jailer
-    let jailer_prefix = format!("release-{latest}-{arch}/jailer-{latest}-{arch}");
-    if let Err(e) = Cmd::new("tar")
-        .args(["-xzf"])
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&cfg.data_dir)
-        .arg("--strip-components=1")
-        .arg(&jailer_prefix)
-        .run()
-    {
-        tracing::debug!("Failed to extract jailer from tarball (non-fatal): {e}");
-    }
-    let jailer_extracted = cfg.data_dir.join(format!("jailer-{latest}-{arch}"));
-    let jailer_target = cfg.data_dir.join("jailer");
-    if jailer_extracted.exists()
-        && let Err(e) = fs::rename(&jailer_extracted, &jailer_target)
-    {
-        tracing::debug!("Failed to rename jailer binary (non-fatal): {e}");
-    }
-
-    Cmd::new("chmod")
-        .arg("+x")
-        .arg(&fc_path)
-        .run()
-        .context("Failed to make Firecracker executable")?;
-    if jailer_target.exists()
-        && let Err(e) = Cmd::new("chmod").arg("+x").arg(&jailer_target).run()
-    {
-        tracing::debug!("Failed to make jailer executable (non-fatal): {e}");
-    }
-
-    if let Err(e) = fs::remove_file(&tarball_path) {
-        tracing::debug!("Failed to remove tarball (non-fatal): {e}");
-    }
-
-    let output = Command::new(&fc_path)
-        .arg("--version")
-        .output()
-        .context("Failed to run Firecracker")?;
-    let version = String::from_utf8_lossy(&output.stdout);
-    eprintln!("  Installed: {}", version.trim());
+    // Do not execute a network artifact merely to print a version string.
+    eprintln!("  Installed Firecracker {latest}");
 
     Ok(())
 }
 
+fn managed_release_exists() -> Result<bool> {
+    path_exists_without_following_links(&crate::firecracker_install::release_dir())
+}
+
+fn path_exists_without_following_links(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
+fn extract_firecracker_archive(
+    tarball: &Path,
+    data_dir: &Path,
+    latest: &FirecrackerRelease,
+    arch: Architecture,
+    expected: Sha256Hash,
+) -> Result<tempfile::TempDir> {
+    verify_firecracker_archive(tarball, expected, FIRECRACKER_ARCHIVE_MAX_BYTES)?;
+    let strip_prefix = format!("release-{latest}-{arch}/firecracker-{latest}-{arch}");
+    let gzip = SetupTool::Gzip.resolve()?;
+    let extracted_dir = tempfile::Builder::new()
+        .prefix(".coop-firecracker-extract-")
+        .tempdir_in(data_dir)
+        .context("Failed to stage Firecracker extraction")?;
+    SetupTool::Tar
+        .command()?
+        .args(["-xf"])
+        .arg(tarball)
+        .arg("--use-compress-program")
+        .arg(gzip.launch_path())
+        .arg("-C")
+        .arg(extracted_dir.path())
+        .arg("--strip-components=1")
+        .arg(&strip_prefix)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+        .context("Failed to extract Firecracker binary")?;
+
+    let extracted = extracted_dir
+        .path()
+        .join(format!("firecracker-{latest}-{arch}"));
+    ensure_extracted_regular_file(&extracted)?;
+    let jailer_prefix = format!("release-{latest}-{arch}/jailer-{latest}-{arch}");
+    SetupTool::Tar
+        .command()?
+        .args(["-xf"])
+        .arg(tarball)
+        .arg("--use-compress-program")
+        .arg(gzip.launch_path())
+        .arg("-C")
+        .arg(extracted_dir.path())
+        .arg("--strip-components=1")
+        .arg(&jailer_prefix)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+        .context("Failed to extract matching Firecracker jailer")?;
+    let jailer_extracted = extracted_dir.path().join(format!("jailer-{latest}-{arch}"));
+    ensure_extracted_regular_file(&jailer_extracted)?;
+    for component in [&extracted, &jailer_extracted] {
+        SetupTool::Chmod
+            .command()?
+            .arg("+x")
+            .arg(component)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to make Firecracker release component executable")?;
+    }
+    Ok(extracted_dir)
+}
+
+fn verify_firecracker_archive(tarball: &Path, expected: Sha256Hash, max_bytes: u64) -> Result<()> {
+    use sha2::Digest as _;
+
+    let mut file = fs::File::open(tarball).context("Failed to open Firecracker archive")?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut size = 0_u64;
+    loop {
+        let count =
+            io::Read::read(&mut file, &mut buffer).context("Failed to read Firecracker archive")?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        if size > max_bytes {
+            bail!("Firecracker release archive exceeds the download size limit");
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual: Sha256Hash = hex::encode(hasher.finalize()).parse()?;
+    if actual != expected {
+        bail!("Firecracker release archive checksum does not match the pinned digest");
+    }
+    Ok(())
+}
+
+fn publish_managed_firecracker_pair(
+    extracted: &Path,
+    release: &FirecrackerRelease,
+    arch: Architecture,
+) -> Result<()> {
+    use crate::host_tool::{TrustedToolPolicy, validate_trusted_path};
+
+    let policy = TrustedToolPolicy::new("/", [], 0);
+    validate_trusted_path(Path::new("/var/lib"), &policy)
+        .map_err(anyhow::Error::msg)
+        .context("Firecracker installation requires a trusted /var/lib")?;
+    if path_exists_without_following_links(Path::new("/var/lib/coop"))? {
+        validate_trusted_path(Path::new("/var/lib/coop"), &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Existing /var/lib/coop is not trusted")?;
+    }
+    let root = crate::firecracker_install::install_root();
+    if path_exists_without_following_links(root)? {
+        validate_trusted_path(root, &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Firecracker installation root is not trusted")?;
+    } else {
+        SetupTool::Mkdir
+            .elevated()?
+            .args(["-p", "-m", "0755"])
+            .arg(root)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to create root-owned Firecracker installation root")?;
+        validate_trusted_path(root, &policy)
+            .map_err(anyhow::Error::msg)
+            .context("Created Firecracker installation root is not trusted")?;
+    }
+    let _installation_lock =
+        crate::fs_util::lock_existing_dir_bounded(root, Duration::from_secs(30))?;
+    cleanup_stale_managed_firecracker_staging(root, &policy)?;
+    if managed_release_exists()? {
+        return crate::firecracker_install::verify_pair()
+            .context("Concurrent managed Firecracker installation is not trusted");
+    }
+
+    let parent = extracted
+        .parent()
+        .context("Firecracker extraction has no parent directory")?;
+    let random_name = tempfile::Builder::new()
+        .prefix(".coop-firecracker-stage-")
+        .tempfile_in(parent)
+        .context("Failed to choose Firecracker installation staging name")?;
+    let stage_name = random_name
+        .path()
+        .file_name()
+        .context("Firecracker installation staging name is missing")?;
+    let stage = root.join(stage_name);
+    SetupTool::Mkdir
+        .elevated()?
+        .args(["-m", "0700"])
+        .arg(&stage)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+        .context("Failed to create root-owned Firecracker staging directory")?;
+
+    let result = (|| {
+        for (name, source) in [
+            ("firecracker", format!("firecracker-{release}-{arch}")),
+            ("jailer", format!("jailer-{release}-{arch}")),
+        ] {
+            let source = open_extracted_regular_file(&extracted.join(source))?;
+            SetupTool::Install
+                .elevated()?
+                .args(["-m", "0755"])
+                .arg("/dev/stdin")
+                .arg(stage.join(name))
+                .run_bounded_with_file(source, SETUP_TOOL_DEADLINE)
+                .with_context(|| format!("Failed to stage managed {name}"))?;
+        }
+        SetupTool::Chmod
+            .elevated()?
+            .arg("0755")
+            .arg(&stage)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to make Firecracker staging directory readable")?;
+        crate::firecracker_install::verify_pair_at(&stage)
+            .context("Staged Firecracker/jailer pair is not trusted")?;
+        let destination = crate::firecracker_install::release_dir();
+        let publish = SetupTool::Mv
+            .elevated()?
+            .args(["-T", "--"])
+            .arg(&stage)
+            .arg(&destination)
+            .run_bounded(SETUP_TOOL_DEADLINE);
+        if let Err(error) = publish {
+            // A previous coop process may have exited while its privileged
+            // writer was still publishing. Its rename can win this race after
+            // our parent-only lock was acquired. Accept only the verified pair.
+            crate::firecracker_install::verify_pair().with_context(|| {
+                format!("Failed to publish the managed Firecracker/jailer pair: {error:#}")
+            })?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })();
+    if stage.exists() {
+        let cleanup = SetupTool::Rm
+            .elevated()?
+            .args(["-rf", "--"])
+            .arg(&stage)
+            .run_bounded(SETUP_TOOL_DEADLINE);
+        if let Err(error) = cleanup {
+            return Err(error).context("Failed to remove incomplete Firecracker staging directory");
+        }
+    }
+    result
+}
+
+fn cleanup_stale_managed_firecracker_staging(
+    root: &Path,
+    policy: &crate::host_tool::TrustedToolPolicy,
+) -> Result<()> {
+    let safe_age = SETUP_TOOL_DEADLINE + Duration::from_secs(60);
+    for entry in fs::read_dir(root).context("Cannot inspect managed Firecracker staging")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(suffix) = name.strip_prefix(".coop-firecracker-stage-") else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_dir()
+            || !metadata
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age >= safe_age)
+        {
+            continue;
+        }
+        crate::host_tool::validate_trusted_path(&path, policy)
+            .map_err(anyhow::Error::msg)
+            .context("Stale Firecracker staging directory is not trusted")?;
+        SetupTool::Rm
+            .elevated()?
+            .args(["-rf", "--"])
+            .arg(&path)
+            .run_bounded(SETUP_TOOL_DEADLINE)
+            .context("Failed to remove stale Firecracker staging directory")?;
+    }
+    Ok(())
+}
+
+fn ensure_extracted_regular_file(path: &Path) -> Result<()> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        bail!("Extracted Firecracker component is not a regular file");
+    }
+    Ok(())
+}
+
+fn open_extracted_regular_file(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "Cannot open extracted Firecracker component {}",
+                path.display()
+            )
+        })?;
+    if !file.metadata()?.is_file() {
+        bail!("Extracted Firecracker component is not a regular file");
+    }
+    Ok(file)
+}
+
 fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
+    let _kernel_lock =
+        crate::fs_util::lock_sibling_bounded(&cfg.vm.kernel_path, Duration::from_secs(30))?;
+    let kernel_prefix = kernel_staging_prefix(&cfg.vm.kernel_path);
+    if let Some(parent) = cfg.vm.kernel_path.parent() {
+        cleanup_stale_staging(parent, &kernel_prefix)?;
+    }
     if cfg.vm.kernel_path.exists() {
         step(&format!(
             "Kernel: already at {}",
@@ -1704,10 +2244,10 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     step("Fetching guest kernel");
 
     let arch = Architecture::current()?;
-    let start = FcVersion::parse(&discover_latest_fc_version()?)?;
+    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
     eprintln!(
-        "  Looking for kernels in CI bucket (latest: {})...",
+        "  Looking for kernels in CI bucket (managed release: {})...",
         start.ci_dirname()
     );
 
@@ -1734,16 +2274,31 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
         bail!("Kernel download cancelled");
     }
 
-    if let Some(parent) = cfg.vm.kernel_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = cfg
+        .vm
+        .kernel_path
+        .parent()
+        .context("Kernel path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let staged = tempfile::Builder::new()
+        .prefix(&kernel_prefix)
+        .tempfile_in(parent)
+        .context("Failed to stage kernel download")?;
 
-    Cmd::new("curl")
-        .args(["-fSL", "-o"])
-        .arg(&cfg.vm.kernel_path)
-        .arg(&kernel_url)
-        .run()
-        .context("Failed to download kernel")?;
+    curl_output(
+        &SetupTool::Curl
+            .command()?
+            .args(["-fSL", "-o"])
+            .arg(staged.path())
+            .arg(&kernel_url),
+        Duration::from_secs(3600),
+        64 * 1024,
+    )
+    .context("Failed to download kernel")?;
+    staged
+        .persist(&cfg.vm.kernel_path)
+        .map_err(|error| error.error)
+        .context("Failed to publish downloaded kernel")?;
 
     eprintln!("  Kernel downloaded");
     Ok(())
@@ -1753,10 +2308,10 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
 
 fn discover_ci_rootfs() -> Result<String> {
     let arch = Architecture::current()?;
-    let start = FcVersion::parse(&discover_latest_fc_version()?)?;
+    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
     eprintln!(
-        "  Looking for rootfs in CI bucket (latest: {})...",
+        "  Looking for rootfs in CI bucket (managed release: {})...",
         start.ci_dirname()
     );
 
@@ -1794,10 +2349,12 @@ const FC_CI_FALLBACK_MINORS: u16 = 4;
 /// an empty Vec rather than an error.
 fn s3_list_keys(prefix: &str) -> Result<Vec<String>> {
     let list_url = format!("{S3_BUCKET}/?prefix={prefix}&list-type=2");
-    let output = Command::new("curl")
-        .args(["-sf", &list_url])
-        .output()
-        .with_context(|| format!("Failed to list S3 artifacts under {prefix}"))?;
+    let output = curl_output(
+        &SetupTool::Curl.command()?.args(["-sf", &list_url]),
+        Duration::from_secs(60),
+        1024 * 1024,
+    )
+    .with_context(|| format!("Failed to list S3 artifacts under {prefix}"))?;
     let body = String::from_utf8_lossy(&output.stdout);
     Ok(body
         .split("<Key>")
@@ -1839,7 +2396,7 @@ fn find_latest_ci_assets(
         let prefix = format!("firecracker-ci/{ci_dir}/{arch}/{prefix_suffix}");
         let matches: Vec<String> = list_keys(&prefix)?
             .into_iter()
-            .filter(|k| filter(k))
+            .filter(|k| valid_ci_key(k, &prefix) && filter(k))
             .collect();
         if !matches.is_empty() {
             if back > 0 {
@@ -1866,42 +2423,197 @@ fn find_latest_ci_assets(
     );
 }
 
-fn download_and_unpack_rootfs(cfg: &CoopConfig, rootfs_url: &str, rootfs_name: &str) -> Result<()> {
-    let squashfs_path = cfg.data_dir.join(rootfs_name);
-    let unpack_dir = cfg.data_dir.join("squashfs-root");
+/// S3 keys become URL paths. CI assets use one flat object name below the
+/// version/architecture prefix.
+fn valid_ci_key(key: &str, prefix: &str) -> bool {
+    let Some(suffix) = key.strip_prefix(prefix) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Keep the unmodified CI artifact across image builds. The setup lock covers
+/// both publication and validation. Extraction attempts to remove the previous
+/// working tree first, but cleanup failures are non-fatal and can leave stale files.
+#[derive(Serialize, Deserialize)]
+struct RootfsCacheManifest {
+    source_url: String,
+    sha256: String,
+}
+
+fn rootfs_cache_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
+    (
+        data_dir.join("rootfs-cache.squashfs"),
+        data_dir.join("rootfs-cache.json"),
+    )
+}
+
+fn cached_rootfs(
+    data_dir: &Path,
+    rootfs_url: &str,
+    download: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let (cache, manifest_path) = rootfs_cache_paths(data_dir);
+    if rootfs_cache_valid(&cache, &manifest_path, rootfs_url) {
+        eprintln!("  Reusing verified rootfs download");
+        return Ok(cache);
+    }
+
+    let staged = tempfile::Builder::new()
+        .prefix(".coop-rootfs-download-")
+        .tempfile_in(data_dir)
+        .context("Failed to stage rootfs download")?;
 
     eprintln!("  Downloading rootfs...");
-    Cmd::new("curl")
-        .args(["-fSL", "-o"])
-        .arg(&squashfs_path)
-        .arg(rootfs_url)
-        .run()
-        .context("Failed to download rootfs")?;
-
-    eprintln!("  Unpacking squashfs...");
-    if let Err(e) = Cmd::new("rm").arg("-rf").arg(&unpack_dir).sudo().run() {
-        tracing::debug!("Failed to remove old unpack dir (non-fatal): {e}");
+    download(staged.path())?;
+    let digest = rootfs_file_hash(staged.path()).context("Failed to hash rootfs download")?;
+    if fs::metadata(staged.path())?.len() == 0 {
+        bail!("Downloaded rootfs is empty");
     }
-    Cmd::new("unsquashfs")
-        .arg("-d")
-        .arg(&unpack_dir)
-        .arg(&squashfs_path)
-        .sudo()
-        .run()
-        .context("Failed to unpack squashfs image")?;
+    staged
+        .persist(&cache)
+        .map_err(|error| error.error)
+        .context("Failed to publish rootfs download")?;
 
-    Ok(())
+    let manifest = tempfile::Builder::new()
+        .prefix(".coop-rootfs-download-")
+        .tempfile_in(data_dir)
+        .context("Failed to stage rootfs cache manifest")?;
+    let metadata = RootfsCacheManifest {
+        source_url: rootfs_url.to_owned(),
+        sha256: digest,
+    };
+    fs::write(manifest.path(), serde_json::to_vec(&metadata)?)
+        .context("Failed to write rootfs cache manifest")?;
+    manifest
+        .persist(&manifest_path)
+        .map_err(|error| error.error)
+        .context("Failed to publish rootfs cache manifest")?;
+    Ok(cache)
+}
+
+fn rootfs_cache_valid(cache: &Path, manifest_path: &Path, rootfs_url: &str) -> bool {
+    let Ok(cache_meta) = fs::symlink_metadata(cache) else {
+        return false;
+    };
+    let Ok(manifest_meta) = fs::symlink_metadata(manifest_path) else {
+        return false;
+    };
+    if !cache_meta.file_type().is_file()
+        || cache_meta.len() == 0
+        || !manifest_meta.file_type().is_file()
+        || manifest_meta.len() > 4096
+    {
+        return false;
+    }
+    let Ok(bytes) = fs::read(manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<RootfsCacheManifest>(&bytes) else {
+        return false;
+    };
+    if manifest.source_url != rootfs_url {
+        return false;
+    }
+    let Ok(actual) = rootfs_file_hash(cache) else {
+        return false;
+    };
+    actual == manifest.sha256
+}
+
+/// An unpack failure can mean the downloaded bytes are invalid. Do not make
+/// every later setup retry the same artifact indefinitely.
+fn unpack_cached_rootfs(
+    data_dir: &Path,
+    rootfs_url: &str,
+    download: impl FnOnce(&Path) -> Result<()>,
+    unpack: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let cache = cached_rootfs(data_dir, rootfs_url, download)?;
+    let result = unpack(&cache);
+    if result.is_err() {
+        let (_, manifest_path) = rootfs_cache_paths(data_dir);
+        for path in [&manifest_path, &cache] {
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!("Failed to discard invalid rootfs cache entry: {error}");
+            }
+        }
+    }
+    result
+}
+
+fn rootfs_file_hash(path: &Path) -> Result<String> {
+    use sha2::Digest as _;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let count = io::Read::read(&mut file, &mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn download_and_unpack_rootfs(cfg: &CoopConfig, rootfs_url: &str) -> Result<()> {
+    let unpack_dir = cfg.data_dir.join("squashfs-root");
+    unpack_cached_rootfs(
+        &cfg.data_dir,
+        rootfs_url,
+        |path| {
+            curl_output(
+                &SetupTool::Curl
+                    .command()?
+                    .args(["-fSL", "-o"])
+                    .arg(path)
+                    .arg(rootfs_url),
+                Duration::from_secs(3600),
+                64 * 1024,
+            )
+            .context("Failed to download rootfs")?;
+            Ok(())
+        },
+        |squashfs| {
+            eprintln!("  Unpacking squashfs...");
+            if let Err(e) = SetupTool::Rm
+                .elevated()?
+                .arg("-rf")
+                .arg("--")
+                .arg(&unpack_dir)
+                .run_bounded(SETUP_TOOL_DEADLINE)
+            {
+                tracing::debug!("Failed to remove old unpack dir (non-fatal): {e}");
+            }
+            SetupTool::Unsquashfs
+                .elevated()?
+                .arg("-d")
+                .arg(&unpack_dir)
+                .arg(squashfs)
+                .run_bounded(SETUP_TOOL_DEADLINE)
+                .context("Failed to unpack squashfs image")?;
+            Ok(())
+        },
+    )
 }
 
 fn inject_ssh_keys(cfg: &CoopConfig) -> Result<()> {
     let ssh_key_path = cfg.ssh_key_path();
     if !ssh_key_path.exists() {
         eprintln!("  Generating SSH key pair for VM access...");
-        Cmd::new("ssh-keygen")
+        SetupTool::SshKeygen
+            .command()?
             .args(["-t", "ed25519", "-f"])
             .arg(&ssh_key_path)
             .args(["-N", "", "-q"])
-            .run()
+            .run_bounded(SETUP_TOOL_DEADLINE)
             .context("Failed to generate SSH key")?;
     }
 
@@ -1916,17 +2628,17 @@ fn inject_ssh_keys(cfg: &CoopConfig) -> Result<()> {
 
     let unpack_dir = cfg.data_dir.join("squashfs-root");
     let auth_keys_dir = unpack_dir.join("root/.ssh");
-    Cmd::new("mkdir")
+    SetupTool::Mkdir
+        .elevated()?
         .arg("-p")
         .arg(&auth_keys_dir)
-        .sudo()
-        .run()?;
+        .run_bounded(SETUP_TOOL_DEADLINE)?;
 
     let auth_keys_path = auth_keys_dir.join("authorized_keys");
-    Cmd::new("tee")
+    SetupTool::Tee
+        .elevated()?
         .arg(&auth_keys_path)
-        .sudo()
-        .stdin_write(pubkey.as_bytes())
+        .stdin_write_bounded(pubkey.as_bytes(), SETUP_TOOL_DEADLINE)
         .context("Failed to write authorized_keys")?;
 
     Ok(())
@@ -1958,9 +2670,10 @@ fn install_guest_packages(
     image_path: &Path,
     script: &str,
     guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
-    eprintln!("  Installing guest packages (Docker, Claude Code, Codex, Grok Build)...");
+    eprintln!("  Installing guest packages (Docker and selected coding agents)...");
     eprintln!("  This requires sudo and may take several minutes.");
 
     let template_str = image_path.display().to_string();
@@ -1969,41 +2682,75 @@ fn install_guest_packages(
 
     let guard = MountGuard::chroot(&template_str, &mount_str)?;
 
-    let mut command = Cmd::new("chroot").arg(&mount_str);
+    let host_deadline = chroot_host_deadline(builder_timeout);
+    let mut command = SetupTool::Chroot
+        .elevated_with_deadline(host_deadline)?
+        .arg(&mount_str);
     if let Some(timeout) = builder_timeout {
         let timeout_arg = crate::format_duration(timeout);
-        command = command.args(["timeout", timeout_arg.as_str()]);
+        command = command.args(["/usr/bin/timeout", timeout_arg.as_str()]);
     }
     command
-        .args(["bash", "-c", script])
-        .sudo()
-        .run()
+        .args(["/bin/bash", "-c"])
+        .redacted_arg(script)
+        .run_bounded(host_deadline)
         .context("Guest package installation failed")?;
 
-    verify_chroot_binaries(&mount_str, guest_user)?;
+    verify_chroot_binaries(&mount_str, guest_user, agents)?;
 
     guard.finish()
 }
 
+fn chroot_host_deadline(builder_timeout: Option<Duration>) -> Duration {
+    builder_timeout.map_or(SETUP_TOOL_DEADLINE, |timeout| {
+        timeout.saturating_add(Duration::from_secs(60))
+    })
+}
+
 /// Verify critical binaries exist in the chroot after provisioning.
 ///
-/// Runs `test -x` inside the chroot so absolute symlink targets resolve against
-/// the guest root. Checking from the host with either `exists` or `lstat` would
-/// respectively reject valid absolute guest symlinks or accept dangling ones.
-fn verify_chroot_binaries(mount_str: &str, guest_user: &GuestUser) -> Result<()> {
-    crate::guest::verify_required_binaries(
+/// The fixed resize2fs path is checked without following guest symlinks.
+/// Other agent binaries are tested inside the newly built chroot so their
+/// absolute symlink targets resolve against the guest root.
+fn verify_chroot_binaries(
+    mount_str: &str,
+    guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    verify_guest_regular_file(Path::new(mount_str), &["usr", "sbin"], "resize2fs", true)
+        .context("New Firecracker image lacks guest resize2fs")?;
+    crate::guest::verify_required_binaries_for_agents(
         guest_user,
+        agents,
         "install script",
         |path| {
             let path = path.to_string();
-            Cmd::new("chroot")
-                .args([mount_str, "/usr/bin/test", "-x", path.as_str()])
-                .sudo()
-                .run()
-                .is_ok()
+            let status = chroot_test_executable(mount_str, &path)?;
+            if status.success() {
+                return Ok(true);
+            }
+            if status.code() != Some(1)
+                || !chroot_test_executable(mount_str, "/usr/bin/test")?.success()
+            {
+                bail!("Could not verify guest binary {path}: chroot probe failed with {status}");
+            }
+            Ok(false)
         },
         String::new,
     )
+}
+
+fn chroot_test_executable(mount_str: &str, path: &str) -> Result<std::process::ExitStatus> {
+    let mut command = SetupTool::Chroot
+        .elevated()?
+        .args([mount_str, "/usr/bin/test", "-x", path])
+        .build();
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::process_output::run_status_bounded(&mut command, Duration::from_secs(30), None)
+        .with_context(|| format!("Failed to run guest binary probe for {path}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -2038,50 +2785,152 @@ fn unmount_chroot(disk: &Path, mount_str: &str) -> Result<()> {
     if let Err(e) = crate::privileged_disk::unmount(disk) {
         first_error.get_or_insert_with(|| anyhow::anyhow!("Failed to unmount {mount_str}: {e}"));
     }
-    if let Err(error) = Cmd::new("rmdir").arg(mount_str).sudo().run() {
+    if first_error.is_some() {
+        // A child can briefly retain cwd or an open descriptor after its
+        // parent exits. Retry only the mounts still present, while the guard
+        // continues to hold the shared mount lock.
+        crate::privileged_disk::recover_template_mount_under_lock(disk)
+            .context("Failed to finish chroot mount cleanup")?;
+    }
+    if let Err(error) = SetupTool::Rmdir
+        .elevated()?
+        .arg(mount_str)
+        .run_bounded(SETUP_TOOL_DEADLINE)
+    {
         tracing::warn!("Failed to remove mount directory {mount_str} (non-fatal): {error}");
     }
-    first_error.map_or(Ok(()), Err)
+    Ok(())
 }
 
 // ── General helpers ───────────────────────────────────────────
 
-pub fn utc_timestamp() -> String {
-    Command::new("date")
-        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+fn kernel_staging_prefix(path: &Path) -> String {
+    use sha2::Digest as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let digest = sha2::Sha256::digest(path.as_os_str().as_bytes());
+    format!(".coop-kernel-download-{}-", hex::encode(&digest[..8]))
 }
 
-fn discover_latest_fc_version() -> Result<String> {
-    let output = Command::new("curl")
-        .args([
-            "-fsSLI",
-            "-o",
-            "/dev/null",
-            "-w",
-            "%{url_effective}",
-            &format!("{GH_RELEASES}/latest"),
-        ])
-        .output()
-        .context("Failed to discover latest Firecracker version")?;
+/// Retry removes names matching tempfile's setup-stage naming pattern.
+/// The setup or target lock must be held while this scans and removes them.
+fn cleanup_stale_staging(parent: &Path, prefix: &str) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
 
-    let url = String::from_utf8_lossy(&output.stdout);
-    let version = url
-        .trim()
-        .rsplit('/')
-        .next()
-        .context("Could not parse version from redirect URL")?
-        .to_string();
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Failed to inspect setup staging directory"),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.as_bytes().strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        if suffix.len() != 6 || !suffix.iter().all(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path)?.file_type().is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
 
-    if !version.starts_with('v') {
-        bail!("Unexpected version format: {version}");
+fn curl_output(
+    command: &Cmd,
+    deadline: Duration,
+    stdout_max: usize,
+) -> Result<crate::process_output::BoundedOutput> {
+    let output = crate::process_output::run_bounded(
+        &mut command.build(),
+        crate::process_output::CapturePolicy {
+            stdout_max,
+            stderr_max: 64 * 1024,
+            completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+        },
+    )?;
+    if output.status.code() == Some(28) {
+        bail!("curl transfer timed out");
+    }
+    if !output.status.success() {
+        bail!(
+            "curl exited with {}: {}",
+            output.status,
+            curl_exit_hint(output.status.code())
+        );
+    }
+    Ok(output)
+}
+
+fn curl_exit_hint(code: Option<i32>) -> &'static str {
+    match code {
+        Some(5) => "could not resolve the configured proxy",
+        Some(6) => "could not resolve the download host",
+        Some(7) => "could not connect to the download host or proxy",
+        Some(22) => "the server returned an HTTP error",
+        Some(35) => "the TLS connection failed",
+        Some(63) => "the download exceeded its size limit",
+        Some(60 | 77) => "the certificate trust configuration failed",
+        _ => "check the host network and certificate configuration",
+    }
+}
+
+pub fn utc_timestamp() -> String {
+    let Ok(seconds) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return "unknown".into();
+    };
+    let Ok(seconds) = seconds.as_secs().try_into() else {
+        return "unknown".into();
+    };
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: seconds and tm are valid pointers. gmtime_r writes the tm before
+    // returning non-null and does not share a static buffer across threads.
+    let converted = unsafe { libc::gmtime_r(&raw const seconds, tm.as_mut_ptr()) };
+    if converted.is_null() {
+        return "unknown".into();
+    }
+    let tm = unsafe { tm.assume_init() }; // SAFETY: gmtime_r succeeded.
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// Stable release tag safe to use in a URL segment and host filename.
+struct FirecrackerRelease(String);
+
+impl FirecrackerRelease {
+    fn parse(value: &str) -> Result<Self> {
+        let numeric = value
+            .strip_prefix('v')
+            .context("Firecracker release tag must start with 'v'")?;
+        let version = semver::Version::parse(numeric)
+            .context("Firecracker release tag is not a semantic version")?;
+        if !version.pre.is_empty() || !version.build.is_empty() {
+            bail!("Firecracker latest release must be a stable version");
+        }
+        Ok(Self(format!("v{version}")))
     }
 
-    Ok(version)
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FirecrackerRelease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Parsed Firecracker release version (e.g. `v1.15`).
@@ -2171,29 +3020,23 @@ impl fmt::Display for Architecture {
     }
 }
 
-fn require_command(name: &str, purpose: &str) -> Result<()> {
-    if command_exists(name) {
-        eprintln!("  {name}: OK");
-        Ok(())
-    } else {
-        bail!("{name} not found. {purpose}.");
-    }
-}
-
 fn step(msg: &str) {
     eprintln!("\n=> {msg}");
 }
 
 fn confirm(action: &str, skip: bool) -> Result<bool> {
+    confirm_with(action, skip, crate::prompt::confirm)
+}
+
+fn confirm_with(
+    action: &str,
+    skip: bool,
+    prompt: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
     if skip {
         return Ok(true);
     }
-    eprint!("  {action}? [Y/n] ");
-    io::stderr().flush()?;
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-    let trimmed = input.trim().to_lowercase();
-    Ok(trimmed.is_empty() || trimmed == "y" || trimmed == "yes")
+    prompt(&format!("  {action}?"))
 }
 
 #[cfg(test)]
@@ -2203,10 +3046,57 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_guard_unmount_preserves_error_and_mounted_state_on_ebusy() {
+        let root = tempfile::tempdir().unwrap();
+        let mount_path = root.path().join("rootfs-mount");
+        let mut guard = MountGuard {
+            mount_path: mount_path.display().to_string(),
+            disk_path: root.path().join("rootfs.ext4"),
+            kind: MountKind::Simple,
+            mounted: true,
+            _mount_lock: crate::fs_util::lock_sibling(&mount_path).unwrap(),
+        };
+        let result =
+            guard.unmount_with(|_, _| Err(io::Error::from_raw_os_error(libc::EBUSY).into()));
+        let still_mounted = guard.mounted;
+        // Disarm the synthetic guard before assertions so a regression cannot
+        // invoke real privileged cleanup while the test is unwinding.
+        guard.unmount_with(|_, _| Ok(())).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        assert!(still_mounted);
+        assert!(!guard.mounted);
+    }
+
+    #[test]
+    fn setup_confirmation_uses_prompt_unless_explicitly_skipped() {
+        let mut prompts = 0;
+        let declined = confirm_with("Proceed", false, |message| {
+            prompts += 1;
+            assert_eq!(message, "  Proceed?");
+            Ok(false)
+        })
+        .unwrap();
+        assert!(!declined);
+        assert_eq!(prompts, 1);
+
+        let skipped = confirm_with("Proceed", true, |_| -> Result<bool> {
+            unreachable!("--yes must not consult stdin")
+        })
+        .unwrap();
+        assert!(skipped);
+    }
+
     fn setup_options(extra_packages: &[&str], post_install: Option<PathBuf>) -> SetupOptions {
         SetupOptions {
             skip_confirm: true,
             rebuild: false,
+            agents: None,
             profiles: Vec::new(),
             extra_packages: extra_packages
                 .iter()
@@ -2304,7 +3194,7 @@ mod tests {
     }
 
     #[test]
-    fn system_packages_without_apt() {
+    fn system_packages_reject_bad_transport_overrides_before_install() {
         const CHILD: &str = "COOP_TEST_SYSTEM_PACKAGES";
         const ROOT: &str = "COOP_TEST_SYSTEM_PACKAGES_ROOT";
         if let Ok(scenario) = std::env::var(CHILD) {
@@ -2318,7 +3208,6 @@ mod tests {
             .unwrap();
             let result = install_system_packages(&cfg, true);
             match scenario.as_str() {
-                "present" => result.unwrap(),
                 "missing" => {
                     let error = format!("{:#}", result.unwrap_err());
                     assert!(
@@ -2340,31 +3229,22 @@ mod tests {
             return;
         }
 
-        // Isolate PATH in child processes instead of mutating the test runner's
-        // environment. No fixture can invoke a real package manager or sudo.
-        for scenario in ["present", "missing", "rejected"] {
+        // A failed exact transport override must stop before apt-get, even
+        // when PATH contains lookalike tools.
+        for scenario in ["missing", "rejected"] {
             let bin = crate::host_tool::trusted_test_tempdir();
-            std::os::unix::fs::symlink("/bin/sh", bin.path().join("sh")).unwrap();
-            for tool in ["setfacl", "unsquashfs", "mkfs.ext4", "ssh", "scp", "rsync"] {
-                if scenario == "present" || matches!(tool, "setfacl" | "mkfs.ext4") {
-                    std::os::unix::fs::symlink("/bin/sh", bin.path().join(tool)).unwrap();
-                } else if scenario == "rejected" {
-                    if tool == "ssh" {
-                        fs::write(bin.path().join(tool), "#!/bin/sh\nexit 0\n").unwrap();
-                        fs::set_permissions(
-                            bin.path().join(tool),
-                            fs::Permissions::from_mode(0o777),
-                        )
-                        .unwrap();
-                    } else {
-                        std::os::unix::fs::symlink("/bin/sh", bin.path().join(tool)).unwrap();
-                    }
-                }
+            for tool in ["scp", "rsync"] {
+                std::os::unix::fs::symlink("/bin/sh", bin.path().join(tool)).unwrap();
+            }
+            if scenario == "rejected" {
+                fs::write(bin.path().join("ssh"), "#!/bin/sh\nexit 0\n").unwrap();
+                fs::set_permissions(bin.path().join("ssh"), fs::Permissions::from_mode(0o777))
+                    .unwrap();
             }
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "setup::tests::system_packages_without_apt",
+                    "setup::tests::system_packages_reject_bad_transport_overrides_before_install",
                     "--nocapture",
                 ])
                 .env("PATH", bin.path())
@@ -2428,6 +3308,63 @@ mod tests {
             "base recipe should use the official Grok installer",
         );
         no_consecutive_concat(&script);
+    }
+
+    #[test]
+    fn codex_only_recipe_excludes_other_installers() {
+        let agents = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Codex]).unwrap();
+        let script = compose_recipe_for_agents(&[], &[], &GuestUser::default(), &agents);
+        assert!(script.contains(SCRIPT_CODEX));
+        assert!(script.contains(SCRIPT_CODEX_ACCOUNT));
+        assert!(!script.contains(SCRIPT_CLAUDE_CODE));
+        assert!(!script.contains(SCRIPT_GROK));
+        assert!(script.contains("COOP_HAS_CLAUDE=0"));
+        assert!(script.contains("COOP_HAS_CODEX=1"));
+        assert!(script.contains("COOP_HAS_GROK=0"));
+    }
+
+    #[test]
+    fn setup_preserves_existing_agent_set_and_rejects_implicit_changes() {
+        use crate::agents::{AgentId, AgentSet};
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("codex-only").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&image)).unwrap();
+        std::fs::write(cfg.template_path_for(&image), b"disk").unwrap();
+        let mut metadata: TemplateConfig = serde_json::from_value(serde_json::json!({
+            "version": TEMPLATE_VERSION,
+            "created": "2026-01-01T00:00:00Z",
+            "install_script_hash": Sha256Hash::of("fixture"),
+            "profiles": [],
+            "extra_packages": [],
+            "post_install_hash": null,
+        }))
+        .unwrap();
+        metadata.agents = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        metadata.save_for(&cfg, &image).unwrap();
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, true, None, false).unwrap(),
+            metadata.agents
+        );
+
+        let claude = AgentSet::new(vec![AgentId::Claude]).unwrap();
+        let error = resolve_image_agents(&cfg, &image, true, Some(&claude), false).unwrap_err();
+        assert!(error.to_string().contains("--rebuild"));
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, true, Some(&claude), true).unwrap(),
+            claude
+        );
+        assert_eq!(
+            resolve_image_agents(&cfg, &image, false, None, false).unwrap(),
+            AgentSet::default(),
+            "metadata without a disk is not an existing image"
+        );
+        std::fs::remove_file(cfg.template_config_path_for(&image)).unwrap();
+        assert!(resolve_image_agents(&cfg, &image, true, None, false).is_err());
     }
 
     #[test]
@@ -2504,6 +3441,59 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn old_image_cannot_expand_before_guest_tool_is_verified() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("old-image").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&image)).unwrap();
+        let template = cfg.template_path_for(&image);
+        let file = std::fs::File::create(&template).unwrap();
+        file.set_len(crate::config::GIB_BYTES).unwrap();
+        let metadata = TemplateConfig {
+            version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
+            created: "2026-01-01T00:00:00Z".into(),
+            install_script_hash: Sha256Hash::of("old image"),
+            profiles: Vec::new(),
+            extra_packages: Vec::new(),
+            post_install_hash: None,
+            marketplaces: Vec::new(),
+            plugins: Vec::new(),
+            codex_marketplaces: Vec::new(),
+            codex_plugins: Vec::new(),
+            grok_marketplaces: Vec::new(),
+            grok_plugins: Vec::new(),
+            guest_user: GuestUser::default(),
+            capabilities: BTreeSet::new(),
+        };
+        metadata.save_for(&cfg, &image).unwrap();
+        let inst = Instance {
+            name: InstanceName::new("old-instance").unwrap(),
+            index: crate::config::InstanceIndex::new(0).unwrap(),
+            dir: cfg.data_dir.join("instances/old-instance"),
+            image,
+            firecracker_control: crate::config::FirecrackerControlMode::LegacyTcp,
+        };
+        crate::fs_util::private_dir(&inst.dir).unwrap();
+        let error =
+            create_instance(&cfg, &inst, Some(crate::config::GiB::new(2).unwrap())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not been verified to contain guest resize2fs")
+        );
+        assert!(!inst.rootfs_path().exists());
+        assert_eq!(
+            std::fs::metadata(&template).unwrap().len(),
+            crate::config::GIB_BYTES
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn plain_setup_refuses_interrupted_publication_even_when_metadata_hashes_match() {
         let root = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -2518,6 +3508,7 @@ mod tests {
         let hash = Sha256Hash::of("matching recipe");
         let metadata = TemplateConfig {
             version: TEMPLATE_VERSION,
+            agents: crate::agents::AgentSet::default(),
             created: "2026-01-01T00:00:00Z".to_string(),
             install_script_hash: hash,
             profiles: Vec::new(),
@@ -2800,6 +3791,443 @@ mod tests {
     }
 
     #[test]
+    fn release_tag_cannot_become_a_host_path_or_url_escape() {
+        assert_eq!(
+            FirecrackerRelease::parse("v1.16.0").unwrap().as_str(),
+            "v1.16.0"
+        );
+        for value in [
+            "v1.16",
+            "v1.16.0/../../other",
+            "v1.16.0?query",
+            "v1.16.0-rc.1",
+        ] {
+            assert!(FirecrackerRelease::parse(value).is_err(), "{value}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_role_sets_cover_bootstrap_install_and_image_consumers() {
+        assert_eq!(
+            BOOTSTRAP_TOOLS,
+            [SetupTool::Sudo, SetupTool::Curl, SetupTool::Timeout]
+        );
+        assert_eq!(
+            PACKAGE_PREREQUISITES,
+            [
+                SetupTool::Setfacl,
+                SetupTool::Unsquashfs,
+                SetupTool::MkfsExt4
+            ]
+        );
+        assert_eq!(
+            IMAGE_TOOLS,
+            [
+                SetupTool::Sudo,
+                SetupTool::Timeout,
+                SetupTool::Curl,
+                SetupTool::Tar,
+                SetupTool::Gzip,
+                SetupTool::Chmod,
+                SetupTool::Rm,
+                SetupTool::Unsquashfs,
+                SetupTool::SshKeygen,
+                SetupTool::Mkdir,
+                SetupTool::Install,
+                SetupTool::Mv,
+                SetupTool::Tee,
+                SetupTool::Chroot,
+                SetupTool::Rmdir,
+                SetupTool::MkfsExt4,
+                SetupTool::E2fsck,
+                SetupTool::Resize2fs,
+            ]
+        );
+        assert!(!BOOTSTRAP_TOOLS.contains(&SetupTool::Unsquashfs));
+        assert!(IMAGE_TOOLS.contains(&SetupTool::Unsquashfs));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_rejects_custom_vmm_before_host_tool_preflight() {
+        let cfg = CoopConfig {
+            firecracker_bin: crate::config::ConfigPath::new("/tmp/custom-vmm"),
+            ..CoopConfig::default()
+        };
+        let error = preflight_bootstrap(&cfg).unwrap_err().to_string();
+        assert!(error.contains("Custom firecracker_bin"));
+        assert!(error.contains("Remove that override"));
+    }
+
+    #[test]
+    fn explicit_builder_timeout_extends_the_host_deadline() {
+        assert_eq!(chroot_host_deadline(None), SETUP_TOOL_DEADLINE);
+        assert_eq!(
+            chroot_host_deadline(Some(Duration::from_secs(8 * 60 * 60))),
+            Duration::from_secs(8 * 60 * 60 + 60)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_phases_preflight_before_each_effect() {
+        use std::cell::RefCell;
+
+        let events = RefCell::new(Vec::new());
+        execute_setup_phases(
+            || {
+                events.borrow_mut().push("bootstrap preflight");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("bootstrap effect");
+                Ok(())
+            },
+            |()| {
+                events.borrow_mut().push("image preflight");
+                Ok(())
+            },
+            |()| {
+                events.borrow_mut().push("image effect");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [
+                "bootstrap preflight",
+                "bootstrap effect",
+                "image preflight",
+                "image effect"
+            ]
+        );
+
+        let events = RefCell::new(Vec::new());
+        let failed = execute_setup_phases(
+            || {
+                events.borrow_mut().push("bootstrap preflight");
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("bootstrap effect");
+                Ok(())
+            },
+            |()| {
+                events.borrow_mut().push("missing image tool");
+                bail!("absent")
+            },
+            |()| {
+                events.borrow_mut().push("image effect");
+                Ok(())
+            },
+        );
+        assert!(failed.unwrap_err().to_string().contains("absent"));
+        assert_eq!(
+            events.into_inner(),
+            [
+                "bootstrap preflight",
+                "bootstrap effect",
+                "missing image tool"
+            ]
+        );
+
+        let events = RefCell::new(Vec::new());
+        let failed = execute_setup_phases(
+            || {
+                events.borrow_mut().push("missing bootstrap tool");
+                bail!("absent")
+            },
+            || {
+                events.borrow_mut().push("bootstrap effect");
+                Ok(())
+            },
+            |()| {
+                events.borrow_mut().push("image preflight");
+                Ok(())
+            },
+            |()| {
+                events.borrow_mut().push("image effect");
+                Ok(())
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(events.into_inner(), ["missing bootstrap tool"]);
+    }
+
+    #[test]
+    fn extracted_release_rejects_symlink_components() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::host_tool::trusted_test_tempdir();
+        let binary = fixture.path().join("firecracker");
+        fs::write(&binary, "fixture").unwrap();
+        let link = fixture.path().join("firecracker-link");
+        symlink(&binary, &link).unwrap();
+        assert!(ensure_extracted_regular_file(&binary).is_ok());
+        assert!(ensure_extracted_regular_file(&link).is_err());
+        assert!(open_extracted_regular_file(&binary).is_ok());
+        assert!(open_extracted_regular_file(&link).is_err());
+    }
+
+    #[test]
+    fn archive_verification_rejects_oversized_input_before_digest_match() {
+        let fixture = crate::test_support::private_tempdir().unwrap();
+        let tarball = fixture.path().join("release.tgz");
+        fs::write(&tarball, b"123456789").unwrap();
+        let expected = Sha256Hash::of(b"123456789");
+        assert!(verify_firecracker_archive(&tarball, expected, 9).is_ok());
+        assert!(
+            verify_firecracker_archive(&tarball, expected, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds the download size limit")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_archive_extraction_does_not_publish_and_retry_succeeds() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = crate::host_tool::trusted_test_tempdir();
+        let data_dir = fixture.path().join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let tarball = fixture.path().join("release.tgz");
+        let latest = FirecrackerRelease::parse("v1.2.3").unwrap();
+        let arch = Architecture::current().unwrap();
+        fs::write(&tarball, "truncated archive").unwrap();
+        let truncated_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
+        assert!(
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, truncated_hash)
+                .is_err()
+        );
+        assert!(!data_dir.join("firecracker").exists());
+
+        let release = format!("release-{latest}-{arch}");
+        let source = fixture.path().join(&release);
+        fs::create_dir(&source).unwrap();
+        let binary_name = format!("firecracker-{latest}-{arch}");
+        fs::write(source.join(&binary_name), "binary witness").unwrap();
+        let archive = |tarball: &Path| {
+            let output = Command::new("/usr/bin/tar")
+                .arg("-czf")
+                .arg(tarball)
+                .arg("-C")
+                .arg(fixture.path())
+                .arg(&release)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        archive(&tarball);
+        let vmm_only_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
+        assert!(
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, vmm_only_hash).is_err()
+        );
+        assert!(!data_dir.join("firecracker").exists());
+
+        fs::write(
+            source.join(format!("jailer-{latest}-{arch}")),
+            "jailer witness",
+        )
+        .unwrap();
+        archive(&tarball);
+        let archive_hash = Sha256Hash::of(fs::read(&tarball).unwrap());
+        assert!(
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, vmm_only_hash).is_err()
+        );
+        assert!(!data_dir.join("firecracker").exists());
+        let extracted =
+            extract_firecracker_archive(&tarball, &data_dir, &latest, arch, archive_hash).unwrap();
+        let staged_vmm = extracted.path().join(&binary_name);
+        assert_eq!(fs::read(&staged_vmm).unwrap(), b"binary witness");
+        assert_eq!(
+            fs::read(extracted.path().join(format!("jailer-{latest}-{arch}"))).unwrap(),
+            b"jailer witness"
+        );
+        assert_ne!(
+            fs::metadata(&staged_vmm).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        assert!(!data_dir.join("firecracker").exists());
+    }
+
+    #[test]
+    fn retry_removes_only_complete_setup_staging_names() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = crate::host_tool::trusted_test_tempdir();
+        let prefix = ".coop-firecracker-download-";
+        let stale = fixture.path().join(format!("{prefix}Ab12Cd"));
+        let unknown = fixture.path().join(format!("{prefix}Ab12Cd.keep"));
+        let unrelated = fixture.path().join("rootfs.squashfs");
+        fs::write(&stale, "old partial download").unwrap();
+        fs::write(&unknown, "keep").unwrap();
+        fs::write(&unrelated, "keep").unwrap();
+        let stale_dir = fixture.path().join(format!("{prefix}Xy98Zz"));
+        fs::create_dir(&stale_dir).unwrap();
+        fs::write(stale_dir.join("part"), "old").unwrap();
+        let stale_link = fixture.path().join(format!("{prefix}Lm34No"));
+        symlink(&unrelated, &stale_link).unwrap();
+        cleanup_stale_staging(fixture.path(), prefix).unwrap();
+        assert!(!stale.exists());
+        assert!(!stale_dir.exists());
+        assert!(!stale_link.exists());
+        assert_eq!(fs::read_to_string(&unknown).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&unrelated).unwrap(), "keep");
+
+        let first = kernel_staging_prefix(Path::new("/var/lib/coop/vmlinux"));
+        let second = kernel_staging_prefix(Path::new("/var/lib/coop/other"));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn rootfs_cache_reuses_only_verified_artifact_for_same_url() {
+        let fixture = tempfile::tempdir().unwrap();
+        let downloads = std::cell::Cell::new(0);
+        let fetch = |path: &Path| -> Result<()> {
+            downloads.set(downloads.get() + 1);
+            fs::write(path, b"squashfs fixture")?;
+            Ok(())
+        };
+
+        let first = cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
+        let reused = cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
+        assert_eq!(first, reused);
+        assert_eq!(downloads.get(), 1);
+
+        // Keep the byte length unchanged so the checksum, not just metadata,
+        // must detect the corruption.
+        fs::write(&first, b"tampered fixture").unwrap();
+        cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
+        assert_eq!(downloads.get(), 2);
+        assert_eq!(fs::read(&first).unwrap(), b"squashfs fixture");
+
+        let (_, manifest_path) = rootfs_cache_paths(fixture.path());
+        fs::remove_file(&manifest_path).unwrap();
+        cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
+        assert_eq!(downloads.get(), 3);
+
+        let other = cached_rootfs(fixture.path(), "https://example.test/b", fetch).unwrap();
+        assert_eq!(first, other);
+        assert_eq!(downloads.get(), 4);
+        let manifest: RootfsCacheManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.source_url, "https://example.test/b");
+
+        let failed =
+            unpack_cached_rootfs(fixture.path(), "https://example.test/c", fetch, |_path| {
+                anyhow::bail!("invalid squashfs")
+            });
+        assert!(failed.unwrap_err().to_string().contains("invalid squashfs"));
+        assert!(!first.exists());
+        assert!(!manifest_path.exists());
+        assert_eq!(downloads.get(), 5);
+        cached_rootfs(fixture.path(), "https://example.test/c", fetch).unwrap();
+        assert_eq!(downloads.get(), 6);
+
+        for _ in 0..2 {
+            unpack_cached_rootfs(fixture.path(), "https://example.test/c", fetch, |path| {
+                assert_eq!(fs::read(path).unwrap(), b"squashfs fixture");
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(first.exists());
+        assert_eq!(downloads.get(), 6);
+    }
+
+    #[test]
+    fn curl_runner_distinguishes_launch_exit_and_deadline_failures() {
+        let launch = curl_output(
+            &Cmd::new("/missing/coop-test-curl"),
+            Duration::from_secs(1),
+            32,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            launch.downcast_ref::<crate::process_output::CaptureError>(),
+            Some(crate::process_output::CaptureError::Spawn(_))
+        ));
+
+        let exit =
+            curl_output(&Cmd::new("/usr/bin/false"), Duration::from_secs(1), 32).unwrap_err();
+        assert!(exit.to_string().contains("curl exited"));
+        assert!(
+            exit.downcast_ref::<crate::process_output::CaptureError>()
+                .is_none()
+        );
+
+        let deadline = curl_output(
+            &Cmd::new("/bin/sleep").arg("2"),
+            Duration::from_millis(20),
+            32,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            deadline.downcast_ref::<crate::process_output::CaptureError>(),
+            Some(crate::process_output::CaptureError::Timeout(_))
+        ));
+        assert_eq!(
+            curl_exit_hint(Some(60)),
+            "the certificate trust configuration failed"
+        );
+        assert_eq!(
+            curl_exit_hint(Some(5)),
+            "could not resolve the configured proxy"
+        );
+    }
+
+    #[test]
+    fn ci_key_must_be_one_safe_object_under_the_queried_prefix() {
+        let prefix = "firecracker-ci/v1.16/x86_64/ubuntu-";
+        assert!(valid_ci_key(
+            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
+            prefix
+        ));
+        for key in [
+            "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
+            "firecracker-ci/v1.16/x86_64/ubuntu-../../escape.squashfs",
+            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs?x=1",
+            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs#fragment",
+        ] {
+            assert!(!valid_ci_key(key, prefix), "{key}");
+        }
+    }
+
+    #[test]
+    fn ci_asset_selection_discards_network_keys_outside_the_expected_object_name() {
+        let start = FcVersion {
+            major: 1,
+            minor: 16,
+        };
+        let (_, matches) = find_latest_ci_assets(
+            start,
+            Architecture::X86_64,
+            "ubuntu-",
+            |key| key.ends_with(".squashfs"),
+            |_| {
+                Ok(keys_with(&[
+                    "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
+                    "firecracker-ci/v1.16/x86_64/ubuntu-../../escape.squashfs",
+                    "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
+                ]))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            matches,
+            ["firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs"]
+        );
+    }
+
+    #[test]
     fn find_latest_ci_assets_returns_first_when_present() {
         let start = FcVersion {
             major: 1,
@@ -2963,44 +4391,44 @@ mod tests {
     }
 
     #[test]
-    fn hosts_with_hostname_replaces_stale_guest_alias() {
+    fn hosts_with_hostname_replaces_legacy_guest_alias() {
         let existing = "127.0.0.1 localhost\n127.0.1.1 claude-vm\n::1 localhost\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-auditor-1"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-auditor-1\n::1 localhost\n"
+            hosts_with_hostname(existing, "coop-auditor-1"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-auditor-1\n::1 localhost\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_adds_missing_guest_alias() {
         assert_eq!(
-            hosts_with_hostname("127.0.0.1 localhost\n", "claude-auditor-1"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-auditor-1\n"
+            hosts_with_hostname("127.0.0.1 localhost\n", "coop-auditor-1"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-auditor-1\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_replaces_the_whole_matched_line() {
         assert_eq!(
-            hosts_with_hostname("127.0.1.1 claude-vm claude-vm.local # old\n", "claude-a"),
-            "127.0.1.1 claude-a\n"
+            hosts_with_hostname("127.0.1.1 coop-vm coop-vm.local # old\n", "coop-a"),
+            "127.0.1.1 coop-a\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_collapses_duplicate_aliases() {
-        let existing = "127.0.1.1 claude-vm\n127.0.0.1 localhost\n127.0.1.1 claude-vm\n";
+        let existing = "127.0.1.1 coop-vm\n127.0.0.1 localhost\n127.0.1.1 coop-vm\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-a"),
-            "127.0.1.1 claude-a\n127.0.0.1 localhost\n"
+            hosts_with_hostname(existing, "coop-a"),
+            "127.0.1.1 coop-a\n127.0.0.1 localhost\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_normalizes_a_missing_trailing_newline() {
         assert_eq!(
-            hosts_with_hostname("127.0.0.1 localhost", "claude-a"),
-            "127.0.0.1 localhost\n127.0.1.1 claude-a\n"
+            hosts_with_hostname("127.0.0.1 localhost", "coop-a"),
+            "127.0.0.1 localhost\n127.0.1.1 coop-a\n"
         );
     }
 
@@ -3008,24 +4436,24 @@ mod tests {
     /// to be a usable hosts file — not one holding only the guest alias.
     #[test]
     fn hosts_with_hostname_synthesizes_a_default_from_blank_input() {
-        let expected = "127.0.0.1 localhost\n127.0.1.1 claude-a\n";
-        assert_eq!(hosts_with_hostname("", "claude-a"), expected);
-        assert_eq!(hosts_with_hostname(" \n\n", "claude-a"), expected);
+        let expected = "127.0.0.1 localhost\n127.0.1.1 coop-a\n";
+        assert_eq!(hosts_with_hostname("", "coop-a"), expected);
+        assert_eq!(hosts_with_hostname(" \n\n", "coop-a"), expected);
     }
 
     #[test]
     fn hosts_with_hostname_preserves_comments_and_blank_lines() {
         let existing = "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 old\n";
         assert_eq!(
-            hosts_with_hostname(existing, "claude-a"),
-            "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 claude-a\n"
+            hosts_with_hostname(existing, "coop-a"),
+            "# managed by post-install\n\n10.0.0.5 registry.internal\n127.0.1.1 coop-a\n"
         );
     }
 
     #[test]
     fn hosts_with_hostname_is_idempotent() {
-        let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 claude-vm\n", "claude-a");
-        assert_eq!(hosts_with_hostname(&once, "claude-a"), once);
+        let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 coop-vm\n", "coop-a");
+        assert_eq!(hosts_with_hostname(&once, "coop-a"), once);
     }
 
     #[cfg(target_os = "linux")]
@@ -3041,10 +4469,10 @@ mod tests {
         fs::set_permissions(etc.join("hosts"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::hard_link(etc.join("hosts"), root.path().join("original")).unwrap();
 
-        patch_guest_hosts(root.path(), "claude-a").unwrap();
+        patch_guest_hosts(root.path(), "coop-a").unwrap();
         assert_eq!(
             fs::read_to_string(etc.join("hosts")).unwrap(),
-            "127.0.0.1 localhost\n127.0.1.1 claude-a\n10.0.0.5 registry\n"
+            "127.0.0.1 localhost\n127.0.1.1 coop-a\n10.0.0.5 registry\n"
         );
         assert_eq!(
             fs::metadata(etc.join("hosts"))
@@ -3084,11 +4512,11 @@ mod tests {
         symlink(&sentinel, etc.join("hostname")).unwrap();
         symlink(&sentinel, etc.join("systemd/network/10-eth0.network")).unwrap();
 
-        patch_guest_network_files(root.path(), "claude-a", "172.16.0.2".parse().unwrap()).unwrap();
+        patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap()).unwrap();
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
         assert_eq!(
             fs::read_to_string(etc.join("hostname")).unwrap(),
-            "claude-a\n"
+            "coop-a\n"
         );
         assert!(
             fs::read_to_string(etc.join("systemd/network/10-eth0.network"))
@@ -3098,7 +4526,7 @@ mod tests {
         assert!(
             fs::read_to_string(etc.join("hosts"))
                 .unwrap()
-                .contains("127.0.1.1 claude-a")
+                .contains("127.0.1.1 coop-a")
         );
     }
 
@@ -3249,7 +4677,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            patch_guest_network_files(root.path(), "claude-a", "172.16.0.2".parse().unwrap())
+            patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap())
                 .is_err()
         );
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
@@ -3280,11 +4708,11 @@ mod tests {
                 "non-utf8" => fs::write(&hosts, [0xff]).unwrap(),
                 _ => {}
             }
-            patch_guest_hosts(root.path(), "claude-a").unwrap();
+            patch_guest_hosts(root.path(), "coop-a").unwrap();
             assert!(fs::symlink_metadata(&hosts).unwrap().is_file(), "{kind}");
             assert_eq!(
                 fs::read_to_string(&hosts).unwrap(),
-                "127.0.0.1 localhost\n127.0.1.1 claude-a\n",
+                "127.0.0.1 localhost\n127.0.1.1 coop-a\n",
                 "{kind}"
             );
             assert_eq!(
@@ -3304,12 +4732,12 @@ mod tests {
         let root = crate::test_support::private_tempdir().unwrap();
         let other = crate::test_support::private_tempdir().unwrap();
         symlink(other.path(), root.path().join("etc")).unwrap();
-        assert!(patch_guest_hosts(root.path(), "claude-a").is_err());
+        assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(other.path()).unwrap().count(), 0);
 
         fs::remove_file(root.path().join("etc")).unwrap();
         fs::create_dir_all(root.path().join("etc/hosts")).unwrap();
-        assert!(patch_guest_hosts(root.path(), "claude-a").is_err());
+        assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(root.path().join("etc")).unwrap().count(), 1);
     }
 
@@ -3321,29 +4749,28 @@ mod tests {
     fn guest_hostname_prefixes_the_instance_name() {
         assert_eq!(
             guest_hostname(&instance_name("auditor-1")),
-            "claude-auditor-1"
+            "coop-auditor-1"
         );
-    }
-
-    /// Asserted against literals, not `MAX_GUEST_HOSTNAME_LEN` — comparing the
-    /// output length to the constant that produced it passes for any bound.
-    #[test]
-    fn guest_hostname_clamps_the_longest_instance_name() {
-        let longest = instance_name(&"n".repeat(64));
         assert_eq!(
-            guest_hostname(&longest),
-            format!("claude-{}", "n".repeat(56))
+            guest_hostname(&instance_name("Dev-Box-01")),
+            "coop-Dev-Box-01"
         );
     }
 
-    /// The exact-fit boundary: 56 characters is the longest name that survives
-    /// the clamp untouched, so this pins which names the fix still reaches.
+    #[test]
+    fn guest_hostname_preserves_the_longest_instance_name() {
+        let longest = instance_name(&"n".repeat(58));
+        assert_eq!(guest_hostname(&longest), format!("coop-{}", "n".repeat(58)));
+    }
+
+    /// The exact-fit boundary pins the guest hostname length independently of
+    /// the constant used by production code.
     #[test]
     fn guest_hostname_leaves_an_exactly_fitting_name_intact() {
-        let name = "n".repeat(56);
+        let name = "n".repeat(58);
         assert_eq!(
             guest_hostname(&instance_name(&name)),
-            format!("claude-{name}")
+            format!("coop-{name}")
         );
         assert_eq!(guest_hostname(&instance_name(&name)).len(), 63);
     }

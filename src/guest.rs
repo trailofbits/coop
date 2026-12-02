@@ -6,7 +6,9 @@ use std::fmt;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{CoopConfig, CustomProfile};
+#[cfg(any(target_os = "macos", test))]
+use crate::config::CoopConfig;
+use crate::config::CustomProfile;
 use crate::paths::GuestPath;
 
 /// Default guest username.
@@ -167,49 +169,82 @@ impl From<GuestUser> for String {
 /// build shell commands or inspect the chroot get path semantics for
 /// free (and the `/usr/bin/docker`/`/usr/bin/gh` entries can't be
 /// mistaken for host paths).
-pub fn required_guest_binaries(user: &GuestUser) -> [GuestPath; 10] {
-    [
+#[cfg(test)]
+pub fn required_guest_binaries(user: &GuestUser) -> Vec<GuestPath> {
+    required_guest_binaries_for_agents(user, &crate::agents::AgentSet::default())
+}
+
+pub fn required_guest_binaries_for_agents(
+    user: &GuestUser,
+    agents: &crate::agents::AgentSet,
+) -> Vec<GuestPath> {
+    use crate::agents::AgentId;
+    let mut paths = vec![
         GuestPath::new("/usr/bin/docker"),
         GuestPath::new("/usr/bin/gh"),
-        user.claude_bin(),
-        user.grok_bin(),
-        codex_bin(),
-        codex_code_mode_host_bin(),
-        codex_account_bin(),
-        // The Secret Service stack `codex-account` drives. Checking the
-        // wrapper alone proves nothing — the provision script always writes
-        // it — so verify the three tools its BASE_PACKAGES entries install.
-        GuestPath::new("/usr/bin/dbus-run-session"),
-        GuestPath::new("/usr/bin/gnome-keyring-daemon"),
-        GuestPath::new("/usr/bin/secret-tool"),
-    ]
+    ];
+    if agents.contains(AgentId::Claude) {
+        paths.push(user.claude_bin());
+    }
+    if agents.contains(AgentId::Codex) {
+        paths.extend([
+            codex_bin(),
+            codex_code_mode_host_bin(),
+            codex_account_bin(),
+            GuestPath::new("/usr/bin/dbus-run-session"),
+            GuestPath::new("/usr/bin/gnome-keyring-daemon"),
+            GuestPath::new("/usr/bin/secret-tool"),
+        ]);
+    }
+    if agents.contains(AgentId::Grok) {
+        paths.push(user.grok_bin());
+    }
+    paths
 }
 
 /// Verify that every required guest binary is present, bailing with a
 /// uniform error if any are missing.
 ///
-/// `probe` answers "does this binary exist in the image?" — its mechanism
-/// differs per backend (`test -x` inside the chroot for Firecracker, or over
-/// `limactl shell` for Lima). `source_label` names what
-/// produced the image ("install script" vs "provision script"), and
-/// `diagnostics` supplies any trailing detail (e.g. a build-log tail),
-/// evaluated lazily only when something is missing.
+/// `probe` answers whether a binary exists in the image; its errors abort
+/// verification. Its mechanism differs per backend (`test -x` inside the
+/// chroot for Firecracker, or over `limactl shell` for Lima).
+/// `source_label` names what produced the image ("install script" vs
+/// "provision script"). `diagnostics` supplies trailing detail, such as a
+/// build-log tail, and is evaluated only when something is missing.
+#[cfg(test)]
+pub fn verify_required_binaries(
+    guest_user: &GuestUser,
+    source_label: &str,
+    probe: impl Fn(&GuestPath) -> Result<bool>,
+    diagnostics: impl FnOnce() -> String,
+) -> Result<()> {
+    verify_required_binaries_for_agents(
+        guest_user,
+        &crate::agents::AgentSet::default(),
+        source_label,
+        probe,
+        diagnostics,
+    )
+}
+
 #[expect(
     clippy::print_stderr,
     reason = "verification progress is interactive CLI — stderr is user communication"
 )]
-pub fn verify_required_binaries(
+pub fn verify_required_binaries_for_agents(
     guest_user: &GuestUser,
+    agents: &crate::agents::AgentSet,
     source_label: &str,
-    probe: impl Fn(&GuestPath) -> bool,
+    probe: impl Fn(&GuestPath) -> Result<bool>,
     diagnostics: impl FnOnce() -> String,
 ) -> Result<()> {
     eprintln!("  Verifying installed binaries...");
-    let missing: Vec<String> = required_guest_binaries(guest_user)
-        .into_iter()
-        .filter(|path| !probe(path))
-        .map(|path| path.to_string())
-        .collect();
+    let mut missing = Vec::new();
+    for path in required_guest_binaries_for_agents(guest_user, agents) {
+        if !probe(&path)? {
+            missing.push(path.to_string());
+        }
+    }
 
     if !missing.is_empty() {
         bail!(
@@ -230,17 +265,13 @@ pub const SCRIPT_CODEX: &str = include_str!("../scripts/guest/codex.sh");
 pub const SCRIPT_CODEX_ACCOUNT: &str = include_str!("../scripts/guest/codex-account.sh");
 pub const SCRIPT_GROK: &str = include_str!("../scripts/guest/grok.sh");
 
-/// Packages installed into every golden image.
+/// Candidate base packages for golden images.
 ///
 /// `dbus-user-session`, `gnome-keyring`, and `libsecret-tools` back the
 /// Secret Service that `codex-account` needs under `[codex] auth =
-/// "chatgpt"`. They are unconditional rather than gated on that config field
-/// on purpose: the golden image is built once by `coop setup` and reused
-/// across configs, so gating them would let a later `auth = "chatgpt"` edit
-/// meet an image that cannot serve it — a silent skew that surfaces only at
-/// `coop codex` time. The cost is the same for everyone (see
-/// `docs/images-and-profiles.md`); the wrapper stays a no-op passthrough
-/// unless the guest Codex config actually asks for the keyring.
+/// "chatgpt"`. Images containing Codex include them regardless of that
+/// config field because the image can be reused after an auth-mode change.
+/// [`base_packages_for_agents`] removes them when Codex is absent.
 pub const BASE_PACKAGES: &[&str] = &[
     "openssh-server",
     "dbus-user-session",
@@ -266,6 +297,21 @@ pub const BASE_PACKAGES: &[&str] = &[
     "less",
     "libsecret-tools",
 ];
+
+pub fn base_packages_for_agents(agents: &crate::agents::AgentSet) -> Vec<&'static str> {
+    use crate::agents::AgentId;
+    BASE_PACKAGES
+        .iter()
+        .copied()
+        .filter(|package| {
+            agents.contains(AgentId::Codex)
+                || !matches!(
+                    *package,
+                    "dbus-user-session" | "gnome-keyring" | "libsecret-tools"
+                )
+        })
+        .collect()
+}
 
 pub const GH_PACKAGES: &[&str] = &["gh"];
 
@@ -442,6 +488,7 @@ pub fn lookup_profile(name: &str, custom: &HashMap<String, CustomProfile>) -> Re
 
 /// Collect combined marketplace and plugin lists from global config
 /// and all active profiles. Results are sorted and deduplicated.
+#[cfg(any(target_os = "macos", test))]
 pub fn collect_baked_lists(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
@@ -466,6 +513,7 @@ pub fn collect_baked_lists(
 /// Results are sorted and deduplicated. Unlike [`collect_baked_lists`],
 /// profiles contribute nothing here: profile plugin lists are
 /// Claude-only, so Codex plugins come solely from `[codex]`.
+#[cfg(any(target_os = "macos", test))]
 pub fn collect_codex_baked_lists(cfg: &CoopConfig) -> (Vec<String>, Vec<String>) {
     let mut marketplaces = cfg.codex.marketplaces.clone();
     let mut plugins = cfg.codex.plugins.clone();
@@ -481,6 +529,7 @@ pub fn collect_codex_baked_lists(cfg: &CoopConfig) -> (Vec<String>, Vec<String>)
 /// Collect Grok Build marketplace and plugin lists from global config.
 /// Results are sorted and deduplicated. Profiles contribute nothing here:
 /// profile plugin lists are Claude-only.
+#[cfg(any(target_os = "macos", test))]
 pub fn collect_grok_baked_lists(cfg: &CoopConfig) -> (Vec<String>, Vec<String>) {
     let mut marketplaces = cfg.grok.marketplaces.clone();
     let mut plugins = cfg.grok.plugins.clone();
@@ -734,10 +783,33 @@ mod tests {
             SCRIPT_GROK.contains("/.grok/bin/grok"),
             "Grok installer should verify ~/.grok/bin/grok",
         );
-        assert!(
-            !SCRIPT_GROK.contains("trap "),
-            "Grok installer must not replace the concatenated script's EXIT trap"
-        );
+    }
+
+    #[test]
+    fn agent_installers_clean_up_after_failure_and_preserve_outer_trap() {
+        for installer in [SCRIPT_CLAUDE_CODE, SCRIPT_GROK] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("outer-cleanup");
+            let script = format!(
+                r#"set -e
+mktemp() {{ command mktemp "$TMPDIR/installer.XXXXXX"; }}
+curl() {{ return 0; }}
+su() {{ return 42; }}
+trap 'touch "$MARKER"' EXIT
+{installer}"#
+            );
+            let status = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .env("GUEST_USER", "coop-installer-test")
+                .env("TMPDIR", dir.path())
+                .env("MARKER", &marker)
+                .status()
+                .unwrap();
+
+            assert_eq!(status.code(), Some(42));
+            assert!(marker.is_file());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -933,6 +1005,24 @@ mod tests {
     }
 
     #[test]
+    fn codex_only_build_plan_keeps_account_support_and_omits_other_binaries() {
+        let agents = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Codex]).unwrap();
+        let binaries = required_guest_binaries_for_agents(&GuestUser::default(), &agents);
+        let paths: Vec<String> = binaries.iter().map(ToString::to_string).collect();
+        assert!(paths.contains(&"/usr/local/bin/codex-account".to_string()));
+        assert!(paths.contains(&"/usr/bin/secret-tool".to_string()));
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.ends_with("/claude") || p.ends_with("/grok"))
+        );
+        let packages = base_packages_for_agents(&agents);
+        assert!(packages.contains(&"gnome-keyring"));
+        let claude = crate::agents::AgentSet::new(vec![crate::agents::AgentId::Claude]).unwrap();
+        assert!(!base_packages_for_agents(&claude).contains(&"gnome-keyring"));
+    }
+
+    #[test]
     fn base_packages_include_secret_service_support() {
         for expected in [
             "dbus-user-session",
@@ -954,7 +1044,7 @@ mod tests {
         let result = verify_required_binaries(
             &user,
             "install script",
-            |_path| true,
+            |_path| Ok(true),
             || {
                 diag_called.set(true);
                 String::new()
@@ -973,7 +1063,7 @@ mod tests {
         let result = verify_required_binaries(
             &user,
             "provision script",
-            |path| path.to_string() != "/usr/bin/docker",
+            |path| Ok(path.to_string() != "/usr/bin/docker"),
             || "\n\ntail of log".to_string(),
         );
         let err = result.unwrap_err().to_string();
@@ -994,7 +1084,8 @@ mod tests {
     #[test]
     fn verify_required_binaries_lists_every_missing_binary() {
         let user = GuestUser::default();
-        let result = verify_required_binaries(&user, "install script", |_path| false, String::new);
+        let result =
+            verify_required_binaries(&user, "install script", |_path| Ok(false), String::new);
         let err = result.unwrap_err().to_string();
         for expected in [
             "/usr/bin/docker",
@@ -1005,5 +1096,19 @@ mod tests {
         ] {
             assert!(err.contains(expected), "{expected} missing from: {err}");
         }
+    }
+
+    #[test]
+    fn binary_probe_failure_is_not_reported_as_a_missing_binary() {
+        let user = GuestUser::default();
+        let result = verify_required_binaries(
+            &user,
+            "install script",
+            |_path| anyhow::bail!("probe launcher failed"),
+            String::new,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("probe launcher failed"));
+        assert!(!error.contains("missing required binaries"));
     }
 }

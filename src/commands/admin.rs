@@ -10,19 +10,26 @@ use crate::cmd::Cmd;
 use crate::{backend, config, github_pat, prompt, update, workspace};
 
 pub(crate) fn cmd_init(config_path: &Path) -> Result<()> {
-    if config_path.exists() {
-        bail!(
-            "Config file already exists at {}. \
-             Edit it directly or remove it first.",
-            config_path.display()
-        );
+    let parent = config_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut starter = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a starter config in {}", parent.display()))?;
+    crate::fs_util::clear_private_acl(starter.as_file())?;
+    starter.write_all(include_bytes!("../../config.example.toml"))?;
+    if let Err(error) = starter.persist_noclobber(config_path) {
+        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            bail!(
+                "Config file already exists at {}. Edit it directly or remove it first.",
+                config_path.display()
+            );
+        }
+        return Err(error.error)
+            .with_context(|| format!("Failed to create {}", config_path.display()));
     }
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create {}", parent.display()))?;
-    }
-    std::fs::write(config_path, include_str!("../../config.example.toml"))
-        .with_context(|| format!("Failed to write {}", config_path.display()))?;
     writeln!(
         std::io::stdout(),
         "Created {}. Edit to customize, or leave as-is for defaults.",
@@ -48,7 +55,9 @@ pub(crate) fn cmd_validate(
     // Per-repo PAT validation
     if let Some(config::GitHubAuth::Pat(pat)) = cfg.github.as_ref() {
         for (repo, entry) in &pat.entries {
-            match config::resolve_cmd_value(entry.token.expose()) {
+            let resolved = config::resolve_cmd_value(entry.token.expose());
+            crate::signal::check_shutdown()?;
+            match resolved {
                 Ok(token) => {
                     if token.starts_with(github_pat::TOKEN_PREFIX) {
                         writeln!(
@@ -157,17 +166,21 @@ pub(crate) fn cmd_uninstall(
 
     if remove_data {
         purge_all_data(be, cfg)?;
-        wipe_data_dir(&cfg.data_dir);
+        wipe_data_dir(&cfg.data_dir)?;
         if let Err(e) = update::remove_state() {
             tracing::debug!("Failed to remove update-check state (non-fatal): {e}");
         }
-        if !config_path_is_under_data_dir(config_path, &cfg.data_dir) && config_path.exists() {
+        if config_path.exists() {
             tracing::info!(
                 "Config at {} is outside the data directory and was not removed",
                 config_path.display()
             );
         }
     } else {
+        for inst in cfg.list_instances()? {
+            let _operation = backend::lock_instance_operation(&inst)?;
+            crate::web_editor::stop(&inst)?;
+        }
         if let Err(e) = workspace::remove_all_ssh_config() {
             tracing::debug!("SSH config cleanup failed (non-fatal): {e}");
         }
@@ -225,37 +238,26 @@ fn decide_remove_data(
     ))
 }
 
-fn wipe_data_dir(data_dir: &Path) {
-    if !data_dir.exists() {
-        return;
-    }
+fn wipe_data_dir(data_dir: &Path) -> Result<()> {
     if let Err(e) = std::fs::remove_dir_all(data_dir) {
-        tracing::debug!("User remove_dir_all failed, trying sudo: {e}");
-        if let Err(e) = Cmd::new("rm").arg("-rf").arg(data_dir).sudo().run() {
-            tracing::warn!(
-                "Failed to remove data dir {} (non-fatal): {e}",
-                data_dir.display()
-            );
+        match e.kind() {
+            std::io::ErrorKind::NotFound => return Ok(()),
+            std::io::ErrorKind::PermissionDenied => {}
+            _ => {
+                return Err(e).with_context(|| {
+                    format!("Failed to remove data directory {}", data_dir.display())
+                });
+            }
         }
+        tracing::debug!("User remove_dir_all failed, trying sudo: {e}");
+        Cmd::new("rm")
+            .args(["-rf", "--"])
+            .arg(data_dir)
+            .sudo()
+            .run()
+            .with_context(|| format!("Failed to remove data directory {}", data_dir.display()))?;
     }
-}
-
-/// True when `config_path` lives inside `data_dir`.
-///
-/// Canonicalises both sides so `./`, symlinks, and macOS `/private/var` aliases
-/// don't produce false negatives. Falls back to a lexical comparison only when
-/// *both* sides fail to canonicalise — mixing canonical with lexical produced
-/// platform-dependent wrong answers (e.g. `/private/var/.coop` vs `/var/.coop`).
-fn config_path_is_under_data_dir(config_path: &Path, data_dir: &Path) -> bool {
-    match (config_path.canonicalize(), data_dir.canonicalize()) {
-        (Ok(c), Ok(d)) => c.starts_with(&d),
-        (Err(_), Err(_)) => config_path.starts_with(data_dir),
-        // Exactly one side resolved — canonicalisation diverged from lexical
-        // form, so the comparison would be apples-to-oranges. Treat as
-        // "we can't tell" and skip the informational notice rather than print
-        // a misleading one.
-        _ => true,
-    }
+    Ok(())
 }
 
 /// Resolved path is under `cargo` build output — almost certainly a dev build
@@ -443,45 +445,72 @@ mod tests {
     }
 
     #[test]
-    fn config_path_under_data_dir_recognises_nested() {
+    fn wipe_data_dir_rejects_a_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path();
-        let config = data.join("config.toml");
-        std::fs::write(&config, "").unwrap();
-        assert!(super::config_path_is_under_data_dir(&config, data));
+        let path = tmp.path().join("data");
+        std::fs::write(&path, b"existing file").unwrap();
+        assert!(super::wipe_data_dir(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing file");
     }
 
     #[test]
-    fn config_path_under_data_dir_rejects_sibling() {
+    fn init_publishes_a_private_config_once() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("data");
-        let other = tmp.path().join("elsewhere");
-        std::fs::create_dir(&data).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        let config = other.join("config.toml");
-        std::fs::write(&config, "").unwrap();
-        assert!(!super::config_path_is_under_data_dir(&config, &data));
+        let path = tmp.path().join("nested").join("config.toml");
+        super::cmd_init(&path).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            include_bytes!("../../config.example.toml")
+        );
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        fs::write(&path, "user configuration").unwrap();
+        assert!(super::cmd_init(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"user configuration");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn init_removes_inherited_read_acls() {
+        use std::process::Command;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        assert!(
+            Command::new("chmod")
+                .arg("+a")
+                .arg("everyone allow read,file_inherit,directory_inherit")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let inherited = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        let listing = Command::new("ls")
+            .arg("-le")
+            .arg(inherited.path())
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(String::from_utf8_lossy(&listing.stdout).contains("allow"));
+
+        let path = root.path().join("config.toml");
+        super::cmd_init(&path).unwrap();
+        let listing = Command::new("ls").arg("-le").arg(&path).output().unwrap();
+        assert!(listing.status.success());
+        assert!(!String::from_utf8_lossy(&listing.stdout).contains("allow"));
     }
 
     #[test]
-    fn config_path_under_data_dir_falls_back_lexically_when_both_missing() {
-        // Neither side exists — function falls back to lexical starts_with.
-        let config = std::path::Path::new("/nonexistent/data/config.toml");
-        let data = std::path::Path::new("/nonexistent/data");
-        assert!(super::config_path_is_under_data_dir(config, data));
-
-        let other = std::path::Path::new("/nonexistent/other/config.toml");
-        assert!(!super::config_path_is_under_data_dir(other, data));
-    }
-
-    #[test]
-    fn config_path_under_data_dir_skips_notice_on_half_canonical() {
-        // Data dir exists, config doesn't — historically this returned a wrong
-        // answer by mixing canonical/lexical forms. The function now treats it
-        // as "can't tell" and returns true to suppress the (potentially wrong)
-        // informational notice.
+    fn init_preserves_an_existing_dangling_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let config = std::path::Path::new("/nonexistent/path/config.toml");
-        assert!(super::config_path_is_under_data_dir(config, tmp.path()));
+        let target = tmp.path().join("missing");
+        let path = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(super::cmd_init(&path).is_err());
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        assert!(!target.exists());
     }
 }

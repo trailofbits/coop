@@ -13,23 +13,28 @@ pub(crate) fn cmd_github(
 ) -> Result<()> {
     match action {
         GithubAction::SetupPat { repo } => {
-            let opts = github_pat::SetupOpts { repo, config_path };
+            let opts = github_pat::SetupOpts {
+                repo,
+                vm: None,
+                config_path,
+            };
             github_pat::run_setup_pat(cfg, &opts)
         }
         GithubAction::RotatePat { repo } => {
             let opts = github_pat::SetupOpts {
                 repo: Some(repo),
+                vm: None,
                 config_path,
             };
             github_pat::run_rotate_pat(cfg, &opts)
         }
         GithubAction::AssignPat { vm, repo } => {
             let inst = cfg.resolve_instance(Some(&vm))?;
-            crate::github_assignment::Assignment { repo }.save(cfg, &inst)
+            crate::github_assignment::assign(cfg, &inst, repo)
         }
         GithubAction::UnassignPat { vm } => {
             let inst = cfg.resolve_instance(Some(&vm))?;
-            crate::github_assignment::Assignment::remove(&inst)
+            crate::github_assignment::unassign(cfg, &inst)
         }
         GithubAction::Status { probe, json, vm } => {
             let inst = vm

@@ -27,10 +27,10 @@ use anyhow::{Context, Result};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{AUTHORIZATION, HOST, HeaderMap, HeaderName, HeaderValue};
+use hyper::server::conn::http1::Builder as ServerBuilder;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -192,7 +192,10 @@ async fn accept_loop(
                         let ctx = ctx.clone();
                         async move { handle(req, ctx).await }
                     });
-                    if let Err(e) = ServerBuilder::new(TokioExecutor::new())
+                    // The guest-facing protocol is HTTP/1.1. The auto builder
+                    // also accepted HTTP/2 prior knowledge, exposing its H2
+                    // parser before the capability-token check.
+                    if let Err(e) = ServerBuilder::new()
                         .serve_connection(io, service)
                         .await
                     {
@@ -368,7 +371,7 @@ fn bad_gateway() -> Refusal {
 /// the token bytes so a timing side-channel cannot recover it.
 fn authorized(headers: &HeaderMap, expected: &str) -> bool {
     match presented_token(headers) {
-        Some(token) => constant_time_eq(&token, expected.as_bytes()),
+        Some(token) => constant_time_eq(token, expected.as_bytes()),
         None => false,
     }
 }
@@ -376,14 +379,14 @@ fn authorized(headers: &HeaderMap, expected: &str) -> bool {
 /// Extract the capability token the guest presented, from either
 /// `Authorization: Bearer <t>` (Claude Code with `ANTHROPIC_AUTH_TOKEN`) or
 /// `x-api-key: <t>`. Both slots are stripped before forwarding.
-fn presented_token(headers: &HeaderMap) -> Option<Vec<u8>> {
+fn presented_token(headers: &HeaderMap) -> Option<&[u8]> {
     if let Some(value) = headers.get(AUTHORIZATION)
         && let Ok(s) = value.to_str()
         && let Some(rest) = s.strip_prefix("Bearer ")
     {
-        return Some(rest.as_bytes().to_vec());
+        return Some(rest.as_bytes());
     }
-    headers.get(x_api_key()).map(|v| v.as_bytes().to_vec())
+    headers.get(x_api_key()).map(HeaderValue::as_bytes)
 }
 
 /// Constant-time byte equality. The early length check leaks only length,
@@ -787,14 +790,14 @@ mod tests {
     fn presented_token_reads_bearer() {
         let mut h = HeaderMap::new();
         h.insert(AUTHORIZATION, hv("Bearer tok-123"));
-        assert_eq!(presented_token(&h), Some(b"tok-123".to_vec()));
+        assert_eq!(presented_token(&h), Some(b"tok-123".as_slice()));
     }
 
     #[test]
     fn presented_token_reads_x_api_key() {
         let mut h = HeaderMap::new();
         h.insert(x_api_key(), hv("tok-456"));
-        assert_eq!(presented_token(&h), Some(b"tok-456".to_vec()));
+        assert_eq!(presented_token(&h), Some(b"tok-456".as_slice()));
     }
 
     #[test]
@@ -802,7 +805,7 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(AUTHORIZATION, hv("Bearer from-auth"));
         h.insert(x_api_key(), hv("from-xapi"));
-        assert_eq!(presented_token(&h), Some(b"from-auth".to_vec()));
+        assert_eq!(presented_token(&h), Some(b"from-auth".as_slice()));
     }
 
     #[test]

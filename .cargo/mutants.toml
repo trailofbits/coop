@@ -6,6 +6,8 @@
 # here are covered by `tests/integration.sh` (external processes, SSH, IO) or
 # by `cargo kani` (the proofs), neither of which a `cargo test` unit test can
 # stand in for. See issue #329 and the mutation-testing section of CLAUDE.md.
+# PAT assignment/selection IO stays in scope: focused lock-contention tests
+# directly observe its ordering and fail when the relevant locks are removed.
 #
 # What is NOT excluded: the pure-logic helpers the #321–#327 triage produced.
 # Those fixes EXTRACTED the testable logic out of shell-out/IO functions into
@@ -13,7 +15,7 @@
 # coverage regression: parse_curl_status_body, parse_user_login (split from
 # probe_user_login), render_status (split from run_status), pick_backend,
 # doc_contains_literal_token, the SSH-config marker-block helpers
-# (remove_marker_blocks / remove_named_marker_block / remove_*_ssh_config_at,
+# (remove_ssh_blocks / edit_ssh_config / remove_*_ssh_config_at,
 # split from remove_all_ssh_config / remove_ssh_config), CmdToken::from_words's
 # cross-platform op/file arms, atomic_write_with_mode, and the editor strategy helpers
 # (vscode_strategies / zed_strategies / editor_strategies / install_hints /
@@ -42,13 +44,9 @@ exclude_globs = [
   "src/cmd.rs",
   "src/ssh.rs",
   "src/vm.rs",
-  # Thin binary shim: `fn main() { coop::run() }`. All logic is in the lib.
+  # Binary-only guest exit-code mapping around `coop::run()` is covered by the
+  # CLI integration suite and cannot be reached by `cargo test --lib`.
   "src/main.rs",
-  # Interactive prompts (confirm / read_line) short-circuit off a TTY
-  # and otherwise reads stdin; the trailing match on the reply is only
-  # reachable behind a real terminal, so a `--lib` test cannot observe any of
-  # it. Whole-module exclude (cf. read_line added for #352, issue #373).
-  "src/prompt.rs",
 ]
 
 # Individual functions in otherwise-logic-bearing modules. Patterns match
@@ -57,6 +55,114 @@ exclude_globs = [
 # operator/value mutants inside that function, without catching longer names
 # that share a prefix (e.g. \bprobe_user\b leaves probe_user_login alone).
 exclude_re = [
+  # Private state IO is exercised by a filesystem-backed unit test; the
+  # exact enabled/disabled parser remains mutation-scoped.
+  "src/agent_boot_state\\.rs:.*AgentBootState::(load|save)",
+  # Guest grow is gated on real Firecracker SSH in the integration suite;
+  # marker persistence and capacity parsing have direct unit tests.
+  "src/disk_growth\\.rs:.*\\bcomplete_if_pending\\b",
+  "src/disk_growth\\.rs:.*\\bcomplete_pending\\b",
+  # Jail staging, root subprocesses, and NSS are host IO. Candidate UID and
+  # jailed-log path rules remain in mutation scope.
+  "src/firecracker_jail\\.rs:.*\\brequire_jail_tools\\b",
+  "src/firecracker_jail\\.rs:.*\\buid_for_instance\\b",
+  "src/firecracker_jail\\.rs:.*\\bnew\\b",
+  "src/firecracker_jail\\.rs:.*\\bdisk_descriptor_path\\b",
+  "src/firecracker_jail\\.rs:.*\\bprepare\\b",
+  "src/firecracker_jail\\.rs:.*\\bcleanup_unstarted\\b",
+  "src/firecracker_jail\\.rs:.*\\bassigned_uid\\b",
+  "src/firecracker_jail\\.rs:.*\\bregistered_uid\\b",
+  "src/firecracker_jail\\.rs:.*\\bexisting_uid\\b",
+  "src/firecracker_jail\\.rs:.*\\brelease_identity\\b",
+  "src/firecracker_jail\\.rs:.*\\bhas_jailed_log_link\\b",
+  "src/firecracker_jail\\.rs:.*\\bopen_log\\b",
+  "src/firecracker_jail\\.rs:.*\\bsnapshot_stopped_log\\b",
+  "src/firecracker_jail\\.rs:.*\\bpublish_vsock_mount\\b",
+  "src/firecracker_jail\\.rs:.*\\bunmount_vsock\\b",
+  "src/firecracker_jail\\.rs:.*\\bis_mountpoint\\b",
+  "src/firecracker_jail\\.rs:.*\\bverify_vmm\\b",
+  "src/firecracker_jail\\.rs:.*\\bgrant_owner_access\\b",
+  "src/firecracker_jail\\.rs:.*\\bgrant_owner_root_access\\b",
+  "src/firecracker_jail\\.rs:.*\\bcleanup_stopped\\b",
+  "src/firecracker_jail\\.rs:.*\\brevoke_disk_acl\\b",
+  "src/firecracker_jail\\.rs:.*\\bpreserve_log\\b",
+  "src/firecracker_jail\\.rs:.*\\bsaved_journal\\b",
+  # Migration state publication is host IO; its version parser stays in scope.
+  "src/firecracker_runtime\\.rs:.*\\bensure_jailed\\b",
+  # Systemd queries and mutations are host IO. Parsers and unit-name guards
+  # remain in scope.
+  "src/firecracker_service\\.rs:.*\\bnew_unit\\b",
+  "src/firecracker_service\\.rs:.*\\bverify_journal_policy\\b",
+  "src/firecracker_service\\.rs:.*\\bsystemctl_query\\b",
+  "src/firecracker_service\\.rs:.*\\blist_units\\b",
+  "src/firecracker_service\\.rs:.*\\brequire_system_manager\\b",
+  "src/firecracker_service\\.rs:.*\\bprobe\\b",
+  "src/firecracker_service\\.rs:.*\\blaunch\\b",
+  "src/firecracker_service\\.rs:.*\\bstop\\b",
+  "src/firecracker_service\\.rs:.*\\binspect_state\\b",
+  "src/firecracker_service\\.rs:.*\\bwait_for_exit\\b",
+  "src/firecracker_service\\.rs:.*\\bcontains_pid\\b",
+  # Root-owned binary verification is an IO boundary. Keep release identity
+  # and configured-path decisions in mutation scope.
+  "src/firecracker_install\\.rs:.*\\bverify_pair\\b",
+  "src/firecracker_install\\.rs:.*\\bverify_pair_at\\b",
+  "src/firecracker_install\\.rs:.*\\bverify_pair_at_with\\b",
+  "src/firecracker_install\\.rs:.*\\bconfigured_firecracker\\b",
+  # process_output.rs — status runner spawns and reaps real process groups.
+  # Its exit, timeout, cancellation, and stdin paths have direct process tests;
+  # pure capture/limit decisions remain in mutation scope.
+  "src/process_output\\.rs:.*\\brun_status_bounded\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_file\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_shutdown\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_tail\\b",
+  # Treating every read error as EINTR, or removing O_NONBLOCK, makes other
+  # process tests block forever before libtest can report the focused unit-test
+  # failure. Exclude only those structurally hanging mutations; the hard-error
+  # classifier and nonblocking flag composition remain directly tested.
+  "src/process_output\\.rs:.*replace match guard error\\.kind\\(\\) == std::io::ErrorKind::Interrupted with true in drain_available",
+  "src/process_output\\.rs:.*replace set_nonblocking -> std::io::Result<\\(\\)> with Ok\\(\\(\\)\\)",
+  "src/process_output\\.rs:.*replace \\| with & in with_nonblocking",
+  "src/process_output\\.rs:.*replace with_nonblocking -> i32 with [01]",
+  # Root-only apt fragments use bounded sudo/cat; the private-fragment test
+  # and deliberate-break probe exercise this IO adapter. Directive parsing
+  # and include-path decisions remain mutation-scoped.
+  "src/setup_tool\\.rs:.*\\bread_apt_configuration\\b",
+  # These wrappers resolve real Linux system tools and /etc/apt. Their host
+  # behavior is covered by the Linux setup integration path; the parser and
+  # trusted-tree traversal they invoke remain mutation-scoped below.
+  "src/setup_tool\\.rs:.*\\bvalidate_apt_configuration\\b",
+  "src/setup_tool\\.rs:.*SetupTool::sudo_command",
+  # Reversing or zeroing these byte-scanner cursor advances makes the focused
+  # boundary tests loop forever, so cargo-mutants can only classify them by its
+  # outer timeout. Exclude only those non-progressing operator mutations.
+  "src/setup_tool\\.rs:.*replace \\+= with (\\*=|-=) in apt_(block_comment_end|first_newline|directive_has_separator|directive_body|include_paths)",
+  "src/setup_tool\\.rs:.*replace apt_block_comment_end -> Option<usize> with Some\\(0\\)",
+  "src/setup_tool\\.rs:.*replace apt_quoted_advance -> usize with 0",
+  "src/setup_tool\\.rs:.*replace \\+ with \\* in apt_quoted_advance",
+  "src/setup_tool\\.rs:.*replace != with == in apt_include_paths",
+  # These mutations add one redundant empty/newline iteration; prefix-safe
+  # scanning then reaches the same cursor and returns the same result.
+  "src/setup_tool\\.rs:.*replace \\+ with \\* in apt_directive_has_separator",
+  "src/setup_tool\\.rs:.*replace < with <= in apt_include_paths",
+  # Ambient stdin/stderr adapters are covered through their injected helpers;
+  # the bounded parsing and terminal-control logic remains mutation-scoped.
+  "src/prompt\\.rs:.*\\bconfirm\\b",
+  "src/prompt\\.rs:.*\\bread_line\\b",
+  "src/prompt\\.rs:.*\\bread_line_any\\b",
+  "src/prompt\\.rs:.*\\bread_secret\\b",
+  # PAT prompt adapters inspect ambient terminal state, write user guidance,
+  # invoke the interactive wizard, or update the config file. Keep the pure
+  # prompt-decision logic in mutation scope.
+  "src/pat_prompt\\.rs:.*<impl PromptIo for SystemPromptIo>",
+  "src/pat_prompt\\.rs:.*\\bmaybe_prompt\\b",
+  "src/pat_prompt\\.rs:.*\\bfinish_choice\\b",
+  "src/pat_prompt\\.rs:.*\\bbind_after_wizard\\b",
+  "src/pat_prompt\\.rs:.*\\bfor_instance\\b",
+  "src/pat_prompt\\.rs:.*\\bprompt_state\\b",
+  "src/pat_prompt\\.rs:.*\\bsave_never\\b",
+  # Best-effort fallback for unwinding after an early return. Explicit restore
+  # and PTY tests cover the ordinary success/error paths.
+  "src/prompt\\.rs:.*<impl Drop for EchoGuard",
   # vsock_proxy.rs: Unix-socket readiness and stdio relay are syscall adapters.
   # Unit fixtures cover successful, malformed, oversized, and timed-out
   # handshakes; tests/vsock_proxy.rs covers interactive subprocess relay, and
@@ -72,6 +178,8 @@ exclude_re = [
   "src/vsock_proxy\\.rs:.*<impl Drop for NonblockingFd",
   "src/vsock_proxy\\.rs:.*\\b(read_fd|write_fd)\\b",
   "src/vsock_proxy\\.rs:.*Relay<.*>::(run|poll|read_stdin|write_guest|read_guest|check_guest_error|write_stdout|check_stdio_errors|finish_input)\\b",
+  # Web editor orchestration is exercised by direct SSH and real VM fixtures.
+  "src/web_editor\\.rs:.*\\b(control|control_request|load|stop|run|check_project|wait_attached|serve_session|show|ssh_launch|nonblocking_pipe|finish|drop)\\b",
   # Disk identity flags have disjoint bits; XOR and OR yield identical open flags.
   "fs_util.rs:.*replace \\| with \\^ in PrivateDir::pin_existing_regular",
   # Creation-hook SSH execution and lifecycle orchestration require a guest.
@@ -119,7 +227,6 @@ exclude_re = [
   "\\bprint_form_instructions\\b",
   "\\bprint_widen_instructions\\b",
   "\\bwarn_token_format\\b",
-  "impl Drop for EchoGuard",
   # PAT-wizard submodule orchestration: curl prefetch, then terminal prompts
   # (read_token_no_echo) and eprintln advice gated on the discovery result.
   # The classification logic (classify_urls / extract_urls / drop_public) is
@@ -158,7 +265,6 @@ exclude_re = [
   "\\bcopy_workspace\\b",
   "\\brsync_pull\\b",
   "\\bcheck_guest_dirty\\b",
-  "\\batomic_write\\b",
   "\\bwrite_ssh_config\\b",
   "\\brefresh_ssh_config_if_present\\b",
   "\\bupdate_ssh_config\\b",
@@ -171,7 +277,7 @@ exclude_re = [
   "WorkspaceState::try_load",
   # $HOME-resolving wrappers split out in #324; the read/clean/gated-write
   # logic lives in remove_all_ssh_config_at / remove_ssh_config_at (kept by
-  # the `_at` suffix defeating the `\b` boundary) and remove_named_marker_block.
+  # the `_at` suffix defeating the `\b` boundary) and remove_ssh_blocks.
   "\\bremove_all_ssh_config\\b",
   "\\bremove_ssh_config\\b",
 
@@ -207,6 +313,7 @@ exclude_re = [
   # fs_util.rs — flock syscall wrapper; callers always target existing dirs.
   "\\block_sibling\\b",
   "\\block_sibling_bounded\\b",
+  "\\block_existing_dir_bounded\\b",
 
   # network.rs — the guest-to-guest isolation shell-outs. Each drives `bridge`
   # or `iptables` against a live br0, so a `--lib` test cannot observe whether
@@ -243,7 +350,7 @@ exclude_re = [
   # Linux allocation tests pin the isolated comparison; the macOS test pins
   # that Lima ignores the Firecracker network default. A Darwin mutation run
   # cannot observe this operator even though cargo-mutants discovers it.
-  "src/config\\.rs:.*replace == with != in CoopConfig::allocate_instance",
+  "src/config\\.rs:.*replace == with != in CoopConfig::allocate_for_provisioning",
 
   # ---- src/commands/ and the lib.rs/main.rs shims ----
   # The #321-#327 refactor split every command handler out of lib.rs into
@@ -255,7 +362,7 @@ exclude_re = [
   # THOSE is a real coverage gap. NOT a blanket `src/commands/**` exclude.
 
   # All `coop <subcommand>` dispatch entrypoints across the command modules
-  # (lifecycle.rs, admin.rs, github.rs, profiles.rs, quickstart.rs).
+  # (lifecycle.rs, admin.rs, github.rs, profiles.rs).
   # Every `cmd_*` only parses the dispatch and
   # shells out to a backend; whole-body `-> Ok(())` mutants are unobservable.
   "\\bcmd_[a-z_]+\\b",
@@ -297,23 +404,31 @@ exclude_re = [
   # stop; a unit mutant cannot observe the VM lifecycle recovery context.
   "\\bprepare_reprovision_payload\\b",
   "\\bprovision_first_boot\\b",
+  # Restore-intent publication is host IO; the reprovision integration test
+  # checks that a failed creation hook leaves guest debugging available.
+  "\\bfinish_restore_provisioning\\b",
   "\\bwarn_on_live_git_mounts\\b",
   "\\bresolve_running\\b",
   "\\ballocate_and_start\\b",
   "\\bopen_ssh_session\\b",
+  "\\brecovery_shell_session\\b",
   "\\bpreflight_start_target\\b",
   "\\bresolve_project_dir\\b",
   # current_disk_bytes stats the disk image; GiB::from_bytes_ceil is the
   # pure conversion kernel (kept in scope, unit-tested).
   "\\bcurrent_disk_bytes\\b",
-  # instance_status (#385) queries usage over SSH.
+  # Status shape builders query usage over SSH.
   "\\binstance_status\\b",
+  "\\binstance_status_from_running\\b",
   # Network-mode lifecycle wrappers hold backend locks, drive cleanup/start,
   # or write stdout. Their extracted policy enums remain mutation-scoped.
   "\\bensure_isolated_agent_supported\\b",
   "\\bpreflight_isolated_bootstrap\\b",
   "\\bpreflight_isolated_bootstrap_for_network\\b",
   "\\bstop_confirmed\\b",
+  # A resize maintenance boot stops under the retained operation lock;
+  # Firecracker integration covers the guest and host cleanup effects.
+  "\\bfinish_temporary_resize_boot\\b",
   "\\brender_network_status\\b",
 
   # ---- src/commands/json.rs (#385): --json output ----
@@ -342,9 +457,8 @@ exclude_re = [
   "\\breport_setup\\b",
 
   # admin.rs — uninstall/init IO: terminal summary, recursive data-dir wipe,
-  # self-binary removal. The decide_remove_data / config_path_is_under_data_dir
-  # / is_dev_target_path / is_nix_store_path predicates are pure and stay in
-  # scope (unit-tested). The Nix install check exercises the early refusal.
+  # self-binary removal. The decide_remove_data, is_dev_target_path, and
+  # is_nix_store_path predicates stay in scope (unit-tested).
   "\\bprint_uninstall_summary\\b",
   "\\bwipe_data_dir\\b",
   "\\bremove_self_binary\\b",
@@ -358,11 +472,6 @@ exclude_re = [
   "\\bdir_size_bytes\\b",
   "\\bwrite_profiles_list\\b",
   "\\bwrite_profile_show\\b",
-
-  # quickstart.rs — cwd/TTY prompt resolution. is_sensitive_workspace (pure)
-  # stays in scope and is tested. quickstart_fresh_start has an
-  # in-source `#[mutants::skip]` for backend orchestration.
-  "\\bresolve_quickstart_workspace\\b",
 
   # lib.rs shim — tracing-subscriber install. (The `run` dispatch is scoped
   # out via an in-source `#[mutants::skip]`.)
@@ -379,7 +488,7 @@ exclude_re = [
   # commands/model.rs — stdout writers, the state-save + SSH-apply
   # orchestrators (set_local/set_remote, including set_local's `&&` endpoint
   # guard), the thin stdout wrapper over switch_report_lines (report_switch),
-  # the `&PlatformBackend` handler (apply_to_running), and the TTY prompt.
+  # the `&PlatformBackend` handler (save_and_apply), and the TTY prompt.
   # render_status is file-anchored because github_pat.rs has a *pure* (kept,
   # tested) render_status; a bare \brender_status\b would wrongly scope it out.
   "src/commands/model\\.rs:.*\\brender_status\\b",
@@ -387,7 +496,7 @@ exclude_re = [
   "\\bset_local\\b",
   "\\bset_remote\\b",
   "\\breport_switch\\b",
-  "\\bapply_to_running\\b",
+  "\\bsave_and_apply\\b",
   "\\bprompt_endpoint\\b",
 
   # (model_state.rs's load_or_default stays IN scope: it is tempdir-testable,
@@ -395,8 +504,8 @@ exclude_re = [
   # mutant — which load_or_default_is_remote_when_missing alone cannot, since
   # the default IS Remote on the missing-file path.)
 
-  # (prompt.rs — read_line and the other TTY prompts are scoped whole-module
-  # via exclude_globs above.)
+  # (prompt.rs — only the ambient-stdio adapters are excluded by the targeted
+  # patterns above; bounded parsing/pure helpers remain in scope.)
 
   # lifecycle.rs — backend-driving helpers: bootstrap_on_boot installs guest
   # agents, run_configured_post_start executes the configured guest hook, and
@@ -409,13 +518,14 @@ exclude_re = [
 
   # ---- coop agent update (#402): in-guest agent refresh ----
   # The pure logic is extracted and unit-tested in scope: AgentSelection
-  # (from_flags / agents), Agent (display / strategy), AgentVersion::parse
-  # (+ from_token), check_status, check_report / check_line, outcome_line,
-  # and selection_phrase. What is excluded below drives SSH into the guest,
-  # hits the GitHub release API, writes stdout, or resolves a guest binary
-  # path from a live session — none observable from a `--lib` test.
-  # (cmd_agent_update itself is covered by the module-wide `\bcmd_[a-z_]+\b`.)
-  # tests/integration.sh exercises the end-to-end update/check on both backends.
+  # (new / agents), Agent (display / strategy), AgentVersion::parse (+
+  # from_token), check_status, check_report / check_line, and outcome_line.
+  # What is excluded below drives SSH into the guest, hits the GitHub release
+  # API, writes stdout, or resolves a guest binary path from a live session —
+  # none observable from a `--lib` test. (The command entry points themselves
+  # are covered by the module-wide `\bcmd_[a-z_]+\b`.) tests/integration.sh
+  # exercises the end-to-end update/status paths on both backends.
+  "\\bagent_session\\b",
   "\\brun_updates\\b",
   "\\brun_check\\b",
   "\\bupdate_one\\b",
@@ -441,6 +551,15 @@ exclude_re = [
   # Startup composition keeps real cleanup/resolution; injected metadata and
   # process boundaries have focused regression and deliberate-mutation tests.
   "src/proxy\\.rs:.*\\bstart_provider_with\\b",
+  "src/proxy\\.rs:.*\\bstop_provider_unlocked\\b",
+  "src/proxy\\.rs:.*\\bstop_provider_checked\\b",
+  "src/proxy\\.rs:.*\\bstop_checked\\b",
+  "src/proxy\\.rs:.*\\block_transition\\b",
+  "src/proxy\\.rs:.*\\bstop_pid_file_checked\\b",
+  "src/proxy\\.rs:.*\\bwrite_process_record\\b",
+  "src/proxy\\.rs:.*\\bprocess_start_identity\\b",
+  "src/proxy\\.rs:.*\\bsignal_managed_process\\b",
+  "src/proxy\\.rs:.*\\bread_process_record\\b",
   "src/proxy\\.rs:.*\\bstop\\b",
   "src/proxy\\.rs:.*\\bstop_provider\\b",
   "src/proxy\\.rs:.*\\bkill_pid_file\\b",

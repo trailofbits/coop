@@ -2,6 +2,81 @@
 
 ## Unreleased
 
+### Changed
+
+- Simplify agent maintenance commands. Select agents with repeatable
+  `--agent <claude|codex|grok>` arguments, use `coop agent status` for the
+  former `agent update --check` report, and run `coop agent update`
+  immediately without a confirmation prompt. Remove the `--claude`, `--codex`,
+  `--grok`, `--check`, and `--yes` update flags.
+- Remove `coop quickstart`. Run `coop setup` once, then `coop up` from the
+  project directory and launch an agent with `coop codex`, `coop claude`, or
+  `coop grok` (pass the VM name when several are running). For a scratch VM,
+  use a dedicated empty directory with `coop up` so no project files are copied.
+
+### Removed
+
+- Remove the `coop ssh` and `coop ls` aliases. Use `coop shell` and `coop list`,
+  respectively.
+- Remove the `coop vscode` alias. Update scripts to use `coop editor` for
+  automatic editor selection or `coop editor --editor code` to select VS Code.
+- Remove `coop claude-agents` and `coop ca`. Open `coop claude` and press Left
+  Arrow for Agent View. Scripts can use `coop claude NAME -- agents` for direct
+  launch; this requires an explicit running instance name.
+
+## v0.10.0
+
+### Upgrading from v0.9.2
+
+- The new no-NIC `isolated` network mode requires a current image with the
+  vsock SSH listener and an instance created with
+  `firecracker_control = "vsock"`. Existing legacy-TCP instances are not
+  migrated automatically.
+
+### Security
+
+- Add an opt-in persistent Firecracker `isolated` network mode that boots
+  without a guest NIC or TAP, keeps coop control and managed Anthropic or
+  OpenAI proxies on vsock-backed SSH, and suppresses raw credentials.
+- Harden host-side process execution: resolve Firecracker setup tools and Lima
+  through trusted paths, fail closed on unreadable setup confirmation, close
+  child stdin by default, bound configurable input and output, hide secret
+  prompts, restrict credential-proxy arguments, and match Firecracker PIDs to
+  the expected instance launch.
+- Redact malformed guest-environment values from CLI diagnostics and require a
+  real instance before preparing any guest session.
+
+### New features
+
+- Add `coop editor --web`, which installs and runs code-server inside a running
+  VM and exposes it through a password-protected host-loopback URL. Projects,
+  settings, extensions, and terminals stay in the guest; repeated invocations
+  attach to the active session.
+- Add Homebrew installation support for `coop`, `coop-proxy`, shell
+  completions, and Lima on macOS. Homebrew builds delegate upgrades and
+  uninstall operations back to Homebrew.
+- Report agent-session state to supporting terminals with OSC 7501 sequences.
+
+### Changed
+
+- Release the per-instance operation lock while a creation hook runs so other
+  coop operations are not blocked for the duration of user-provided setup.
+- Batch Lima inventory queries and Claude managed-settings directory creation
+  to reduce command and bootstrap latency.
+
+### Fixed
+
+- Recover interrupted Firecracker template mounts and serialize disk
+  operations against active rootfs mounts, including failed-start cleanup.
+- Preserve the requested machine specification and lifecycle proofs across
+  failed or disk-only resize starts, and propagate probe failures during
+  automatic instance selection instead of treating them as a missing VM.
+- Retry public update downloads without ambient GitHub credentials and fetch
+  legacy release attestations anonymously by artifact digest when a bundled
+  attestation is unavailable.
+- Resolve `limactl` from supported trusted installation paths and update the
+  browser editor to code-server 4.145.2.
+
 ## v0.9.2
 
 ### Security
@@ -522,8 +597,7 @@
   step, so the human and JSON outputs cannot drift; absence is
   `null`/`[]` rather than sentinel strings. For `devcontainer check` and
   `up`/`start --dry-run` the JSON payload goes to stdout while the human
-  report stays on stderr, so `… --json | jq` stays clean. See
-  `docs/json-output-design.md`.
+  report stays on stderr, so `… --json | jq` stays clean.
 
 ### Fixes
 

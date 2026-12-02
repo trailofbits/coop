@@ -2,7 +2,7 @@
 
 coop reads configuration from `~/.coop/config.toml` by default. Pass `--config <path>` to use a different file. Files with a `.json` extension are parsed as JSON for backward compatibility.
 
-If the file does not exist, coop falls back to built-in defaults. A valid minimal config is an empty file.
+If the file does not exist, coop falls back to built-in defaults. The exception is `coop uninstall` with a missing custom `--config` path: it refuses to purge data because it cannot determine the configured data directory. Pass `--keep-data` to remove only the binary. A valid minimal config is an empty file.
 
 A leading `~` is expanded to the home directory in every path-valued field (`guest_files.source`, `data_dir`, `firecracker_bin`, `vm.kernel_path`, `claude.config_dir`, `codex.config_dir`, `grok.config_dir`, and the `claude.marketplaces` / `codex.marketplaces` / `grok.marketplaces` / `profiles.<name>.marketplaces` lists). The shell does not expand `~` inside config-file values, so coop does it when loading the file.
 
@@ -12,13 +12,21 @@ Run `coop validate` to surface errors and warnings before anything touches a VM.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `data_dir` | string (path) | `~/.coop` | Directory for VM artifacts: images, instances, keys, kernel, Firecracker binary. |
+| `data_dir` | string (path) | `~/.coop` | Directory for VM artifacts: images, instances, keys, and kernel. |
 | `ssh_port` | integer | `22` | SSH port for the legacy Firecracker TCP transport. Must be > 0. The opt-in vsock listener proxies fixed guest port 22; Lima uses its dynamically assigned host port. |
-| `firecracker_bin` | string (path) | `~/.coop/firecracker` | Path to the Firecracker binary. Linux only; ignored on macOS (Lima backend). |
+| `firecracker_bin` | string (path) | `/var/lib/coop/firecracker/v1.18.0/firecracker` | Managed root-owned Firecracker path. Linux validation, setup, and launch require this exact path; setup and launch verify the matching jailer. Remove an old or custom override and run `coop setup`. Ignored on macOS (Lima backend). |
 | `github` | string or table | unset (treated as `"off"`) | GitHub authentication strategy. See [GitHub auth](#github-auth). |
-| `guest_files` | array of tables | empty | Explicit files or directories copied before agent bootstrap on every boot. See [Guest files](#guest-files). |
+| `guest_files` | array of tables | empty | Explicit files or directories copied before agent bootstrap on `coop up`, `coop start`, and `restore --reprovision`. A resize restart keeps the files already on the guest. See [Guest files](#guest-files). |
 | `post_create` | string | unset | Global shell command run during VM creation, after workspace provisioning. Successful completion is recorded; failures retain the VM and block agent launch. See [Creation hooks](#creation-hooks). |
-| `post_start` | string | unset | Shell command run in the guest after every successful boot and workspace/mount provisioning, before any interactive `shell` / agent launch. Failure is logged at `WARN` and does not fail startup. Override per invocation with `coop up --post-start <cmd>` or `coop start --post-start <cmd>`. |
+| `post_start` | string | unset | Shell command run in the guest after successful `coop up`, `coop start`, and `restore --reprovision` provisioning, before interactive `shell` / agent launch. A resize maintenance boot skips it. Failure is logged at `WARN` and does not fail startup. Override per invocation with `coop up --post-start <cmd>` or `coop start --post-start <cmd>`. |
+
+On macOS, `coop setup` saves the image builder identity in the private
+`data_dir/lima-builder-id` file before it starts a builder VM. The ID is
+generated once per data directory and reused for later builds. A saved
+`lima.builder_id` value in an older TOML or JSON config is copied into this
+file on the next setup; after that, the data directory copy takes precedence.
+Coop does not edit the selected config file during setup.
+See [Lima builder recovery](backends.md#setup-process).
 
 ### Private host storage
 
@@ -28,6 +36,18 @@ backend tokens, SSH private keys, and VM disks use `0600`. Atomic writes create
 private temporary files before writing their contents. Lima runs with a `077`
 child umask, reapplies disk modes after startup, and protects its coop instance directories under `LIMA_HOME` (or
 `~/.lima`).
+
+On Lima, coop rejects writable mounts that cover the effective `--config`
+file, `data_dir` (including file-backed secrets), or Lima control state. This
+applies to requested mounts, Lima's global base, default, and override files,
+and saved project and builder specifications in the shared Lima home. Choose
+a narrower project mount or move protected state to a host-only directory. If
+an older live mount exposed state, inspect or restore it and rotate exposed
+credentials before retrying.
+Saved writable mount locations using Lima path templates and saved specifications
+with `base` imports are refused at boot because their effective host sources
+cannot be checked from the literal YAML. `coop stop`, instance `destroy`, `list`, and
+`status` remain available so an unsafe specification can be repaired or removed.
 
 Commands seal shared storage roots and migrate existing entries without walking
 mounted guest filesystems or workspaces. Entries removed during migration are
@@ -76,7 +96,7 @@ use image profiles for that purpose.
 
 If a creation command fails or is interrupted, coop returns an error and retains
 the VM. `post_start` waits until creation succeeds. `coop claude`, `coop codex`,
-`coop grok`, and `quickstart` do not launch an agent until setup completes.
+and `coop grok` do not launch an agent until setup completes.
 Use `coop shell <name>` or `coop exec <name> -- <command>` to investigate and fix
 guest state. Then repeat `coop up <project>` for a running VM, or stop it and run
 `coop start <name>`. A successful hook is skipped; an unfinished hook retries.
@@ -160,7 +180,7 @@ The `github` field determines how coop obtains a `GITHUB_TOKEN` for the guest:
 | `"auto"` | Checks `$GITHUB_TOKEN` first. Falls back to `gh auth token` if unset. |
 | `"env"` | Reads `$GITHUB_TOKEN` from the environment only. Warns if unset. |
 | `"off"` | No GitHub token forwarding. |
-| `"pat"` | Uses a per-repo fine-grained PAT recorded under `[github.pat]`. GitHub enforces the permissions and repositories selected for that token. |
+| `"pat"` | Forwards only the configured PAT entry explicitly bound to this VM. The entry key is a label, not proof of token scope. |
 
 When a token is present, coop runs `gh auth setup-git` inside the guest to wire up git credential helpers.
 
@@ -171,15 +191,15 @@ credentials and other configuration remain in effect, and the config file is
 not changed. `coop up` rejects this flag for an already-running instance;
 stop it first, then repeat `up` with the flag.
 
-This has the same scope as `github = "off"`: it disables strategy-based token
-forwarding, but does not block explicit `env_forward`, `guest_env`, or `--env`
-entries, or the one-shot host-token fallback used for `--git-repo` clones.
+This has the same scope as `github = "off"`: it disables managed GitHub
+credentials for sessions and `--git-repo` clones, but does not block explicit
+`env_forward`, `guest_env`, or `--env` entries.
 It does not erase credentials already stored in the guest. Later invocations
 (including `shell` and `exec`) use the configured strategy again.
 
 ### Fine-grained PAT (`github = "pat"`)
 
-In pat mode coop forwards a *per-repo* fine-grained personal access token: the resolved `owner/repo` at VM startup selects the matching entry in `[github.pat]`. Compared with `"auto"` / `"env"`, the effective reach of a leaked token is bounded by the repos and permissions GitHub recorded when it was created — GitHub rejects out-of-scope operations (REST and GraphQL) server-side, not in coop.
+In PAT mode coop forwards a fine-grained personal access token only when the host user has explicitly bound a `[github.pat]` entry to the VM. The saved entry key identifies the choice; Git origin and clone URL can suggest an entry but cannot authorize one. GitHub enforces the actual repositories and permissions recorded for the token server-side. The entry key alone does not establish that scope.
 
 Configure via the wizard:
 
@@ -187,7 +207,11 @@ Configure via the wizard:
 coop github setup-pat --repo trailofbits/coop
 ```
 
-The wizard opens the PAT-creation form in your browser, validates the token via `/user` and `/repos/<repo>`, stores the token in a secret manager you choose (macOS Keychain, Linux Secret Service, 1Password, or a `0600` file under `~/.coop/state/github-pat/`), and writes a `[github.pat."owner/repo"]` entry. The token itself is stored only in the chosen secret manager — the config file holds a `cmd:` invocation that retrieves it.
+The wizard opens a prefilled PAT-creation form in your browser, validates the pasted token via `/user` and `/repos/<repo>`, stores the token in a secret manager you choose (macOS Keychain, Linux Secret Service, 1Password, or a `0600` file under `~/.coop/state/github-pat/`), and writes a `[github.pat."owner/repo"]` entry. The token itself is stored only in the chosen secret manager — the config file holds a `cmd:` invocation that retrieves it.
+
+The form prefills the name, description, owner, 90-day expiration, and permissions: **Contents**, **Pull requests**, and **Issues** read/write; **Commit statuses** read-only. GitHub adds read-only **Metadata** automatically. If these permissions suit your needs, only set **Repository access** to **Only select repositories** and choose the listed repos. Otherwise, reduce permissions before generating and pasting the token.
+
+The description includes the VM name during startup or reprovisioning; standalone setup and rotation use a generic description.
 
 #### Submodule discovery
 
@@ -200,11 +224,12 @@ Discovery makes outbound network calls:
 
 The remaining (private) submodules are routed by resource owner:
 
-- **Same owner as the parent** — a single PAT can cover these, so they are added to the form's "Only select repositories" list alongside the parent. The wizard then re-probes the pasted token against each and re-prompts you to widen the token until all are covered.
+- **Same owner as the parent** — a single PAT can cover these, so the wizard lists them alongside the parent for you to select under "Only select repositories". The wizard then re-probes the pasted token against each and re-prompts you to widen the token until all are covered.
 - **Other owners** — a fine-grained PAT is scoped to one resource owner, so each needs its own token. The wizard prints a follow-up `coop github setup-pat --repo <slug>` line per repo, grouped by owner.
 - **Non-GitHub URLs** (e.g. GitLab) — listed as a warning; this token can't cover them.
 
 Only depth-1 submodules are inspected. Submodules of submodules are not expanded and need their own `setup-pat` runs.
+Coop forwards one selected `GITHUB_TOKEN` per session. Creating separate cross-owner entries does not route all of them into one VM clone; that requires separate credential setup.
 
 Multi-repo example:
 
@@ -233,6 +258,14 @@ token = "cmd:vault read -field=token secret/coop/github/trailofbits-coop"
 [github.pat."trailofbits/coop-plugins"]
 token = "cmd:op item get 'coop-github-pat (trailofbits-coop-plugins)' --fields credential --reveal"
 ```
+
+Every `cmd:` resolver independently limits stdout and stderr to 64 KiB while
+draining both concurrently. Resolvers may wait for user-mediated authorization,
+such as a macOS Keychain or 1Password prompt, without a wall-clock deadline.
+Pressing Ctrl-C interrupts resolution; interruption or output overflow kills
+the resolver's transient process group, reaps its direct child, and returns an
+error. The command text is not repeated in resolver errors; nonzero failures
+include only the bounded stderr diagnostic.
 
 The 1Password wizard creates **API Credential** items and stores the token in
 the `credential` field. Existing **Login** items with `--fields password`
@@ -264,25 +297,34 @@ may also authorize `myorg/backend`; assigning it to a VM whose workspace is a
 plain parent directory works without detecting either child repository.
 Different VMs can select different entries for the same workspace.
 
-Assignment is explicit opt-in and takes precedence over workspace detection.
-Only the validated key is saved in owner-only, atomically written
-`<instance>/github_pat.json`; the shared secret is resolved again for each
-subsequent session or clone. Assignment works while the VM is stopped.
+Assignment is explicit opt-in. Only the validated key is saved in owner-only,
+atomically written `<instance>/github_pat.json`;
+the shared secret is resolved again for each subsequent session or clone.
+Assignment and removal use the VM operation lock, so they cannot race with
+destroy. A same-name replacement has no assignment unless it is explicitly
+bound after creation. Credential reads wait for any sidecar replacement.
 Restart/bootstrap, shell, exec, agent sessions, and restore/reprovision use it.
 Existing shells, agents, and background processes are not updated. Restart
 without `--no-agents` to establish the git credential helper on a guest that
 has never had GitHub authentication bootstrapped.
+An in-flight session may finish with the previous binding after a rebind;
+rebind does not revoke credentials already delivered to the guest.
 
 `up --no-github` and `start --no-github` suppress assignment use and the PAT
 setup prompt for that invocation, without removing the saved association.
-The existing separate clone fallback remains: under opt-out, a GitHub HTTPS
-clone may still use host credentials. Without an assignment, normal auth-mode
-and repository selection are unchanged.
+Under opt-out, clones receive no managed GitHub credential. In PAT mode an
+unbound VM receives no configured PAT, even if the Git origin or clone URL
+matches a configured entry. `auto` and `env` clone credentials follow their
+explicit global mode. A private clone without credentials may fail. A failed
+new-VM clone normally removes that VM, so rerun `coop up --git-repo URL
+--pat-entry X/Y` with an existing entry. For a retained VM being reprovisioned,
+bind an entry with `assign-pat` and retry reprovisioning. `--pat-entry` binds
+before first boot for noninteractive creation.
 
 Missing entries, unreadable or malformed assignment state, and failed secret
 retrieval fail instead of falling back. Restore a forgotten entry with
 `setup-pat`, or remove the association with `unassign-pat`. Rotation affects
-subsequent resolutions. Unassigning restores normal selection and neither
+subsequent resolutions. Unassigning leaves the VM unbound and neither
 deletes the shared secret nor revokes it on GitHub. Destroying the VM removes
 its association with the VM state, leaving the shared PAT intact.
 
@@ -295,25 +337,46 @@ keys in `<instance>/guest_env.json`, or unassign the PAT. This controls coop's
 delivery; the guest can still change its own environment. The VM receives the
 token's actual authority over every repository it covers.
 
-#### Auto-prompt at VM startup
+#### VM binding prompt and recovery
 
-When `coop up` or `coop start` runs with a resolvable repo (usually the synced workspace's `origin`) and `github` is `"off"` (or `"pat"` with no matching entry), coop offers to run the wizard inline: `[y/N/never]`. Three answers:
+For an interactive new VM, `coop up` may suggest a PAT entry from the selected
+workspace's Git origin or the host-supplied `--git-repo` URL. For an existing
+VM, its recorded host workspace path identifies it; the current origin is
+labelled **unverified** because project metadata may be guest-writable. The
+prompt names the VM, escaped host path or redacted clone URL, suggestion
+source, and exact entry to forward. You can choose a different entry. A
+single affirmative answer binds an existing entry before VM boot. For a
+missing entry, a further confirmation discloses that the wizard will create
+it and change global `github.mode` to `pat`; binding happens after the wizard
+succeeds. The secret store, config, and VM binding are separate writes.
 
-- `y` — run the wizard, then continue the start.
-- `N` (default) — start unauthenticated, ask again next time.
-- `never` — record a skip marker under `[github.skip]` so coop won't ask again for this repo.
+An ordinary decline leaves the VM unbound and can be revisited on the next
+interactive start. `never` records a **per-VM** prompt preference; it does not
+write `[github.skip]`. Non-TTY/CI and `--no-prompt` suppress questions but
+preserve an existing binding. Explicit `github = "off"`, `"auto"`, or `"env"`
+do not offer PAT onboarding. `--no-agents` skips agent bootstrap but does not
+change clone authorization.
 
-Non-interactive contexts (`CI` is set, stdin is not a TTY) skip the prompt and log a one-line tip pointing at `coop github setup-pat`. The `--no-prompt` flag skips the prompt silently. Set `[setup] prompt_for_pat = false` in `config.toml` to disable the prompt globally.
+For a legacy unbound VM, use `coop github status --vm NAME` to see the recorded
+workspace, an unverified origin suggestion, configured entry keys, and a
+reviewable `assign-pat` command. Coop never runs that command from a hint.
+If the wizard stores an entry but binding fails during creation, repair invalid
+config first if the error calls for it. The failed VM is normally removed. If
+`coop list` still shows the incomplete instance, run `coop destroy NAME` and
+confirm that it disappears. If it remains, fix the cleanup problem and retry
+`coop destroy NAME`. Then rerun the original `coop up` command with
+`--pat-entry owner/name` to bind the stored entry before boot. Binding the
+incomplete record with `assign-pat` does not create a VM.
 
-#### Skip markers
+If binding fails while starting or reprovisioning an existing VM, use the
+printed `assign-pat` command instead.
 
-```toml
-[github]
-mode = "pat"
-skip = ["trailofbits/big-repo"]
-```
+A PAT created on GitHub but not stored locally may still need revocation.
+Rebinding cannot reclaim a token already delivered to a guest; rotate or
+revoke it if exposure is suspected.
 
-`coop github setup-pat --repo X/Y` removes any skip marker for `X/Y` when it adds a new entry.
+Older `[github.skip]` values continue to suppress prompts for matching
+suggestions, but new `never` choices are stored per VM.
 
 ## `vm` section
 
@@ -431,7 +494,7 @@ coop setup --guest-user vscode
 
 The name is validated against the POSIX-portable pattern `[a-z_][a-z0-9_-]{0,31}`; `root` is rejected because coop assumes an unprivileged uid-1000 account.
 
-The guest user is **baked into the image at setup time and immutable for the image's lifetime** — it is persisted in the image's `template_config.json`, and `up` / `start` / `shell` / `exec` read it back from there. To change it, destroy and recreate the image: `coop destroy && coop setup --guest-user <name>`.
+The guest user is baked into each image at setup time and recorded in its `template-config.json`. New instances copy that setting into their saved metadata, which coop reads when connecting to them. To use another account while keeping existing VMs accessible, build a separately named image with `coop setup --image vscode-dev --guest-user vscode` and select it when creating a new instance.
 
 ## Guest PATH
 
@@ -628,6 +691,11 @@ file) and fills in the `cmd:` reference. See the
 [credential proxy guide](credential-proxy.md) and
 [`coop proxy`](commands.md#proxy) for the workflow.
 
+The serialized credential-proxy startup document is limited to 64 KiB at both
+the coop producer and proxy consumer. Oversized credentials therefore fail VM
+startup instead of being passed to the proxy. Proxy and SSH-forward startup
+diagnostics are bounded and mark truncation or overflow explicitly.
+
 ## `profiles` section
 
 Custom installation profiles for `coop setup --profile <name>`. Each profile declares packages and scripts that run during rootfs template creation.
@@ -646,8 +714,8 @@ plugins = ["rust-analyzer-lsp@claude-plugins-official"]
 | `apt_packages` | array of strings | `[]` | Apt packages to install in the guest template. |
 | `pre_install` | string | unset | Shell commands to run before `apt-get install` (e.g., adding PPAs or GPG keys). |
 | `post_install` | string | unset | Shell commands to run after `apt-get install`. |
-| `marketplaces` | array of strings | `[]` | Plugin marketplace sources for this profile. Same format as `claude.marketplaces`. |
-| `plugins` | array of strings | `[]` | Plugins to install for this profile. Same format as `claude.plugins`. |
+| `marketplaces` | array of strings | `[]` | Claude plugin marketplace sources for this profile on Lima. Firecracker currently does not apply profile marketplace lists; add sources to `claude.marketplaces` there. |
+| `plugins` | array of strings | `[]` | Claude plugins for this profile on Lima when Claude is in the image. Firecracker currently does not apply profile plugin lists; add plugins to `claude.plugins` there. |
 
 Custom profiles compose with built-in ones (`python`, `node`, `c`, `fuzz`, `rust`, `go`). Combine them with commas: `coop setup --profile python,node,my-tools`.
 
@@ -657,14 +725,21 @@ Default host-to-guest TCP port forwards applied to every VM startup. Forwards ar
 
 Each entry accepts a bare port (host and guest match), a `"GUEST:HOST"` string, or a table.
 
+These are separate examples. An array can also mix bare ports and strings, as
+shown in the [full config](#full-config). Use the table form separately:
+
 ```toml
 # Bare port: host 3000 ⇒ guest 3000
 forward_ports = [3000]
+```
 
+```toml
 # String form: host 18080 ⇒ guest 8080
 forward_ports = ["8080:18080"]
+```
 
-# Table form (also supports an optional `label` for the user's own bookkeeping)
+```toml
+# Table form (also supports an optional `label` for your own bookkeeping)
 [[forward_ports]]
 guest = 5432
 host = 15432
@@ -715,8 +790,9 @@ An empty file gives you all defaults (2 vCPUs, 4 GiB RAM, 8 GiB disk).
 ```toml
 data_dir = "~/.coop"
 ssh_port = 22
-firecracker_bin = "~/.coop/firecracker"
+firecracker_bin = "/var/lib/coop/firecracker/v1.18.0/firecracker"
 github = "auto"  # must be set explicitly; default is off
+forward_ports = [3000, "8080:18080"]
 
 [vm]
 firecracker_control = "vsock"
@@ -761,6 +837,4 @@ args = ["-y", "@playwright/mcp@latest"]
 [profiles.my-tools]
 apt_packages = ["ripgrep", "fd-find"]
 post_install = "cargo install ast-grep"
-
-forward_ports = [3000, "8080:18080"]
 ```

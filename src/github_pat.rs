@@ -15,7 +15,7 @@
 )]
 
 use std::fs;
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -24,7 +24,7 @@ use thiserror::Error;
 
 use crate::cmd::Cmd;
 use crate::commands::json;
-use crate::config::{CoopConfig, GitHubAuth, resolve_cmd_value};
+use crate::config::{CoopConfig, GitHubAuth, InstanceName, resolve_cmd_value};
 use crate::github_repo::{RepoSlug, detect_workspace_repo};
 use crate::github_submodules::{SubmoduleDiscovery, classify_urls, extract_urls};
 use crate::secret_store::{
@@ -40,6 +40,7 @@ const PAT_NEW_URL: &str = "https://github.com/settings/personal-access-tokens/ne
 /// Options resolved by clap for `coop github setup-pat`.
 pub struct SetupOpts<'a> {
     pub repo: Option<RepoSlug>,
+    pub vm: Option<&'a InstanceName>,
     pub config_path: &'a Path,
 }
 
@@ -50,16 +51,17 @@ pub struct SetupOpts<'a> {
 pub fn run_setup_pat(cfg: &CoopConfig, opts: &SetupOpts<'_>) -> Result<()> {
     let repo = resolve_target_repo(opts.repo.as_ref())?;
 
+    let pat_url = pat_creation_url(&repo, opts.vm);
     let prediscovered = prefetch_submodules(&repo);
-    print_form_instructions(&repo, prediscovered.as_ref());
-    open_browser_best_effort(PAT_NEW_URL);
+    print_form_instructions(&repo, prediscovered.as_ref(), &pat_url);
+    open_browser_best_effort(&pat_url);
 
     let token = read_token_no_echo()?;
     warn_token_format(&token);
     eprintln!("\nValidating token against api.github.com…");
     probe_user(&token)?;
     probe_repo(&token, &repo)?;
-    let token = handle_submodules(token, &repo, prediscovered)?;
+    let token = handle_submodules(token, &repo, prediscovered, &pat_url)?;
 
     let backend = pick_backend()?;
     let account = AccountName::from_repo(&repo);
@@ -68,16 +70,25 @@ pub fn run_setup_pat(cfg: &CoopConfig, opts: &SetupOpts<'_>) -> Result<()> {
         .with_context(|| format!("Failed to create {}", state_dir.display()))?;
 
     let cmd_token = store_secret(backend, SERVICE, &account, &token, &state_dir)
-        .context("Failed to store secret in chosen backend")?;
+        .context("Failed to store secret in chosen backend; the PAT may still exist on GitHub and may need revocation")?;
 
-    upsert_pat_entry(opts.config_path, &repo, &cmd_token.to_string())?;
+    upsert_pat_entry(opts.config_path, &repo, &cmd_token.to_string()).context(
+        "PAT was stored, but global config was not updated; the token may need revocation",
+    )?;
 
+    let display_path = format!("{:?}", opts.config_path.display().to_string());
     eprintln!(
-        "\nWrote {}:\n  github.mode = \"pat\"\n  [github.pat.\"{repo}\"]\n  token = \"{}\"",
-        opts.config_path.display(),
-        cmd_token,
+        "\nWrote {display_path}:\n  github.mode = \"pat\"\n  [github.pat.\"{repo}\"]\n  token = \"{cmd_token}\"",
     );
-    eprintln!("\nDone. VM startups for https://github.com/{repo} will use this token.");
+    if let Some(vm) = opts.vm {
+        eprintln!(
+            "\nPAT entry stored. Binding to VM {vm} is the next write; if it fails, follow the recovery instructions in the error."
+        );
+    } else {
+        eprintln!(
+            "\nPAT entry stored. No VM was bound; use coop github assign-pat --vm NAME --repo {repo} to select it for a VM."
+        );
+    }
     Ok(())
 }
 
@@ -110,8 +121,8 @@ pub fn run_status(
     json_out: bool,
     inst: Option<&crate::config::Instance>,
 ) -> Result<()> {
-    let mut view = build_status(cfg, probe);
-    view.vm = inst.map(|inst| build_vm_status(cfg, inst)).transpose()?;
+    let mut view = build_status(cfg, probe)?;
+    view.vm = inst.map(|inst| build_vm_status(cfg, inst));
     if json_out {
         return json::render_json(&view);
     }
@@ -209,52 +220,56 @@ pub(crate) struct PatEntryView<'a> {
 // fully lib-tested; excluded in .cargo/mutants.toml. The pure projections
 // (GithubMode::of, ProbeStatus::from_resolved) and the non-probe shape are
 // covered by tests.
-fn build_status(cfg: &CoopConfig, probe: bool) -> GithubStatus<'_> {
+fn build_status(cfg: &CoopConfig, probe: bool) -> Result<GithubStatus<'_>> {
     let mode = GithubMode::of(cfg.github.as_ref());
     let (entries, skip) = match cfg.github.as_ref() {
         Some(GitHubAuth::Pat(c)) => {
             let entries = c
                 .entries
                 .iter()
-                .map(|(repo, entry)| PatEntryView {
-                    repo,
-                    storage: CmdToken::parse(entry.token.expose()).map(|t| t.backend()),
-                    probe: probe.then(|| {
-                        ProbeStatus::from_resolved(&resolve_cmd_value(entry.token.expose()))
-                    }),
+                .map(|(repo, entry)| {
+                    let probe = if probe {
+                        let resolved = resolve_cmd_value(entry.token.expose());
+                        crate::signal::check_shutdown()?;
+                        Some(ProbeStatus::from_resolved(&resolved))
+                    } else {
+                        None
+                    };
+                    Ok(PatEntryView {
+                        repo,
+                        storage: CmdToken::parse(entry.token.expose()).map(|t| t.backend()),
+                        probe,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
             let skip = c.skip.iter().collect();
             (entries, skip)
         }
         _ => (Vec::new(), Vec::new()),
     };
-    GithubStatus {
+    Ok(GithubStatus {
         vm: None,
         mode,
         entries,
         skip,
-    }
+    })
 }
 
-/// Render the status view as the plain-text report (unchanged output).
+/// Render the status view as the plain-text report.
 fn format_status(view: &GithubStatus<'_>) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     if let Some(vm) = &view.vm {
         let _ = writeln!(
             s,
-            "VM {}: selection {:?}; assigned entry: {}",
+            "VM {}: selection {:?}; assigned entry: {}; effective entry: {}",
             vm.name,
             vm.source,
-            vm.assigned_entry.as_ref().map_or("none", RepoSlug::as_str)
+            vm.assigned_entry.as_ref().map_or("none", RepoSlug::as_str),
+            vm.effective_entry.as_ref().map_or("none", RepoSlug::as_str)
         );
-        if vm.source == SelectionSource::MissingAssignment {
-            let _ = writeln!(
-                s,
-                "  Assigned entry unavailable: restore it with setup-pat or use unassign-pat --vm {}",
-                vm.name
-            );
+        if let Some(guidance) = &vm.guidance {
+            let _ = writeln!(s, "{guidance}");
         }
     }
     if view.mode != GithubMode::Pat {
@@ -290,58 +305,85 @@ fn format_status(view: &GithubStatus<'_>) -> String {
 pub(crate) enum SelectionSource {
     Assignment,
     MissingAssignment,
-    Repository,
+    Corrupt,
+    SelectionError,
+    Unbound,
+    Disabled,
     Auto,
     Env,
     Off,
-    NoMatchingEntry,
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct VmPatStatus {
     name: String,
     assigned_entry: Option<RepoSlug>,
+    effective_entry: Option<RepoSlug>,
+    suggested_entry: Option<RepoSlug>,
+    suggestion_source: String,
+    recorded_target: String,
     source: SelectionSource,
+    guidance: Option<String>,
 }
 
-fn build_vm_status(cfg: &CoopConfig, inst: &crate::config::Instance) -> Result<VmPatStatus> {
-    let assignment = crate::github_assignment::Assignment::load(inst)?;
-    let repo = if assignment.is_none() {
-        crate::backend::detect_instance_repo(inst)
-    } else {
-        None
-    };
-    let source = selection_source(cfg, assignment.as_ref(), repo.as_ref());
-    Ok(VmPatStatus {
-        name: inst.name.to_string(),
-        assigned_entry: assignment.map(|a| a.repo),
-        source,
-    })
-}
-
-fn selection_source(
-    cfg: &CoopConfig,
-    assignment: Option<&crate::github_assignment::Assignment>,
-    repo: Option<&RepoSlug>,
-) -> SelectionSource {
-    if let Some(assignment) = assignment {
-        return if assignment.available(cfg) {
-            SelectionSource::Assignment
-        } else {
-            SelectionSource::MissingAssignment
-        };
-    }
-    match cfg.github.as_ref() {
-        Some(GitHubAuth::Auto) => SelectionSource::Auto,
-        Some(GitHubAuth::Env) => SelectionSource::Env,
-        Some(GitHubAuth::Pat(auth)) => {
-            if repo.is_some_and(|repo| auth.entries.contains_key(repo)) {
-                SelectionSource::Repository
-            } else {
-                SelectionSource::NoMatchingEntry
-            }
+fn build_vm_status(cfg: &CoopConfig, inst: &crate::config::Instance) -> VmPatStatus {
+    use crate::github_assignment::GitHubSelection;
+    let hint = crate::pat_prompt::RepoHint::for_instance(inst)
+        .unwrap_or_else(|_| crate::pat_prompt::RepoHint::unrecorded());
+    let assignment = crate::github_assignment::Assignment::load(inst);
+    let selection = crate::github_assignment::select(cfg, inst);
+    let (source, effective_entry, selection_guidance) = match selection {
+        Ok(GitHubSelection::Disabled) => (SelectionSource::Disabled, None, None),
+        Ok(GitHubSelection::Off) => (SelectionSource::Off, None, None),
+        Ok(GitHubSelection::Auto) => (SelectionSource::Auto, None, None),
+        Ok(GitHubSelection::Env) => (SelectionSource::Env, None, None),
+        Ok(GitHubSelection::Unbound) => (SelectionSource::Unbound, None, None),
+        Ok(GitHubSelection::Bound(binding)) => (
+            SelectionSource::Assignment,
+            Some(binding.repo().clone()),
+            None,
+        ),
+        Err(_)
+            if assignment
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .is_some_and(|a| !a.available(cfg)) =>
+        {
+            (SelectionSource::MissingAssignment, None, None)
         }
-        _ => SelectionSource::Off,
+        Err(_) if assignment.is_err() => (SelectionSource::Corrupt, None, None),
+        Err(error) => (
+            SelectionSource::SelectionError,
+            None,
+            Some(format!("PAT selection failed: {error:#}")),
+        ),
+    };
+    let suggestion_source = hint.source_label().to_string();
+    let recorded_target = hint.target().to_string();
+    let assigned_entry = assignment.ok().flatten().map(|a| a.repo);
+    let guidance = match source {
+        SelectionSource::Unbound => Some(crate::pat_prompt::unbound_guidance(cfg, inst, &hint)),
+        SelectionSource::MissingAssignment => assigned_entry.as_ref().map(|key| format!(
+            "Assigned entry {key} unavailable; restore it with coop github setup-pat --repo {key} or run coop github unassign-pat --vm {}",
+            inst.name
+        )),
+        SelectionSource::Corrupt => Some(format!(
+            "PAT binding is corrupt or unreadable; inspect host-private state, then run coop github unassign-pat --vm {}",
+            inst.name
+        )),
+        SelectionSource::SelectionError => selection_guidance,
+        _ => None,
+    };
+    VmPatStatus {
+        name: inst.name.to_string(),
+        assigned_entry,
+        effective_entry,
+        suggested_entry: hint.repo,
+        suggestion_source,
+        recorded_target,
+        source,
+        guidance,
     }
 }
 
@@ -397,9 +439,33 @@ fn resolve_target_repo(repo_arg: Option<&RepoSlug>) -> Result<RepoSlug> {
     )
 }
 
-fn print_form_instructions(repo: &RepoSlug, discovery: Option<&SubmoduleDiscovery>) {
-    eprint!("{}", build_form_instructions(repo, discovery));
+fn print_form_instructions(repo: &RepoSlug, discovery: Option<&SubmoduleDiscovery>, pat_url: &str) {
+    eprint!("{}", build_form_instructions(repo, discovery, pat_url));
     std::io::stderr().flush().ok();
+}
+
+/// Prefill GitHub's supported fields; repository selection remains manual.
+fn pat_creation_url(repo: &RepoSlug, vm: Option<&InstanceName>) -> String {
+    let mut name = format!("coop-{}-{}", repo.owner(), repo.repo());
+    // RepoSlug is ASCII; GitHub limits token names to 40 characters.
+    name.truncate(40);
+    let description = vm.map_or_else(
+        || "GitHub access for coop".to_owned(),
+        |vm| format!("GitHub access for coop VM {vm}"),
+    );
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("name", name.as_str()),
+            ("description", description.as_str()),
+            ("target_name", repo.owner()),
+            ("expires_in", "90"),
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("issues", "write"),
+            ("statuses", "read"),
+        ])
+        .finish();
+    format!("{PAT_NEW_URL}?{query}")
 }
 
 /// Render the wizard's form instructions as a string.
@@ -410,23 +476,20 @@ fn print_form_instructions(repo: &RepoSlug, discovery: Option<&SubmoduleDiscover
 /// paste prompt so the user can plan their token scope up front. With
 /// `None` (no pre-discovery credential available) the original
 /// single-repo instructions are produced.
-fn build_form_instructions(repo: &RepoSlug, discovery: Option<&SubmoduleDiscovery>) -> String {
+fn build_form_instructions(
+    repo: &RepoSlug,
+    discovery: Option<&SubmoduleDiscovery>,
+    pat_url: &str,
+) -> String {
     use std::fmt::Write as _;
     let mut s = String::new();
     let extras = discovery.map_or(&[][..], |d| d.same_owner.as_slice());
 
-    let _ = writeln!(s, "\nConfigure the form at {PAT_NEW_URL}:");
+    let _ = writeln!(s, "\nOpen the prefilled form at {pat_url}:");
     let _ = writeln!(
         s,
-        "  Token name:        coop-{}-{}",
-        repo.owner(),
-        repo.repo()
+        "  Token name, description, resource owner, and 90-day expiration are prefilled."
     );
-    let _ = writeln!(
-        s,
-        "  Expiration:        (your choice — 90 days is a reasonable default)"
-    );
-    let _ = writeln!(s, "  Resource owner:    {}", repo.owner());
     if extras.is_empty() {
         let _ = writeln!(s, "  Repository access: Only select repositories → {repo}");
     } else {
@@ -436,12 +499,17 @@ fn build_form_instructions(repo: &RepoSlug, discovery: Option<&SubmoduleDiscover
             let _ = writeln!(s, "                       - {slug}");
         }
     }
-    let _ = writeln!(s, "  Repository permissions:");
+    let _ = writeln!(s, "  Suggested repository permissions (prefilled):");
     let _ = writeln!(s, "    Contents:        Read and write");
     let _ = writeln!(s, "    Pull requests:   Read and write");
     let _ = writeln!(s, "    Issues:          Read and write");
     let _ = writeln!(s, "    Commit statuses: Read-only");
     let _ = writeln!(s, "    Metadata:        Read-only (auto-included)");
+    let _ = writeln!(
+        s,
+        "\nIf these read/write permissions suit your needs, only update Repository access.\n\
+         Otherwise, restrict the permissions further to what you need."
+    );
 
     if let Some(d) = discovery {
         if !d.cross_owner.is_empty() {
@@ -487,68 +555,17 @@ fn open_browser_best_effort(url: &str) {
         // xdg-open on Linux; Windows uses `start` but coop is unix-only.
         "xdg-open"
     };
-    let _ = Command::new(opener).arg(url).spawn();
+    let _ = Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Read a pasted secret from the terminal without echoing it. Shared with
 /// `coop proxy setup` (issue #411).
 pub(crate) fn read_token_no_echo() -> Result<String> {
-    eprint!("Paste token: ");
-    std::io::stderr().flush().ok();
-    let guard = EchoGuard::off();
-    let stdin = std::io::stdin();
-    let mut buf = String::new();
-    stdin
-        .lock()
-        .read_line(&mut buf)
-        .context("Failed to read token from stdin")?;
-    // Print a newline because the user's RET wasn't echoed.
-    if guard.is_active() {
-        eprintln!();
-    }
-    drop(guard);
-    let trimmed = buf.trim().to_string();
-    if trimmed.is_empty() {
-        bail!("No token entered");
-    }
-    Ok(trimmed)
-}
-
-/// RAII guard that turns terminal echo off via `stty -echo` and restores
-/// it on drop. Disabling fails silently if no controlling TTY exists or
-/// `stty` is unavailable (`is_active` then returns false, so the caller
-/// can skip the trailing newline).
-///
-/// `Drop` runs on normal scope exit but **not** when the process is killed
-/// by an uncaught signal (Ctrl-C / SIGTERM). Users who interrupt the
-/// wizard mid-paste can restore echo with `stty echo`. A `tcsetattr`-based
-/// implementation would let the kernel handle restoration via terminal
-/// reset, but the shell-out keeps the dependency footprint minimal.
-struct EchoGuard {
-    active: bool,
-}
-
-impl EchoGuard {
-    fn off() -> Self {
-        let active = Command::new("stty")
-            .arg("-echo")
-            .status()
-            .is_ok_and(|s| s.success());
-        Self { active }
-    }
-
-    #[mutants::skip] // equivalent: trivial accessor over self.active
-    fn is_active(&self) -> bool {
-        self.active
-    }
-}
-
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = Command::new("stty").arg("echo").status();
-        }
-    }
+    crate::prompt::read_secret("Paste token", crate::prompt::SECRET_MAX_BYTES)?
+        .ok_or_else(|| anyhow!("No token entered"))
 }
 
 fn warn_token_format(token: &str) {
@@ -892,6 +909,7 @@ fn handle_submodules(
     token: String,
     parent: &RepoSlug,
     prediscovered: Option<SubmoduleDiscovery>,
+    pat_url: &str,
 ) -> Result<String> {
     let source = match prediscovered {
         Some(d) => DiscoverySource::PreDiscovered(d),
@@ -911,7 +929,7 @@ fn handle_submodules(
                 eprintln!("  ✓ all same-owner submodule repos covered");
                 break;
             }
-            print_widen_instructions(parent, &discovery.same_owner, &failed);
+            print_widen_instructions(parent, &discovery.same_owner, &failed, pat_url);
             token = read_token_no_echo()?;
             warn_token_format(&token);
             eprintln!("\nValidating widened token against api.github.com…");
@@ -966,7 +984,12 @@ fn discover_from_pasted_token(token: &str, parent: &RepoSlug) -> Result<Submodul
     Ok(discovery)
 }
 
-fn print_widen_instructions(parent: &RepoSlug, expected: &[RepoSlug], failed: &[RepoSlug]) {
+fn print_widen_instructions(
+    parent: &RepoSlug,
+    expected: &[RepoSlug],
+    failed: &[RepoSlug],
+    pat_url: &str,
+) {
     eprintln!(
         "\n{} submodule repo(s) under '{}' are not covered by this token:",
         failed.len(),
@@ -976,7 +999,7 @@ fn print_widen_instructions(parent: &RepoSlug, expected: &[RepoSlug], failed: &[
         eprintln!("  - {slug}");
     }
     eprintln!(
-        "\nRe-open {PAT_NEW_URL} (or edit the existing token), keep \
+        "\nRe-open {pat_url} (or edit the existing token), keep \
          Resource owner '{}', and under 'Only select repositories' \
          include all of:",
         parent.owner(),
@@ -985,7 +1008,10 @@ fn print_widen_instructions(parent: &RepoSlug, expected: &[RepoSlug], failed: &[
     for slug in expected {
         eprintln!("  - {slug}");
     }
-    eprintln!("Generate a fresh token, then paste it below. (Empty input aborts.)");
+    eprintln!(
+        "Restrict permissions to what you need, then generate a fresh token and paste it below. \
+         (Empty input aborts.)"
+    );
 }
 
 /// Prompt the user to choose a secret-storage backend. Shared with
@@ -996,17 +1022,9 @@ pub(crate) fn pick_backend() -> Result<crate::secret_store::Backend> {
     for (i, b) in backends.iter().enumerate() {
         eprintln!("  {}) {}", i + 1, b.label());
     }
-    eprint!("> ");
-    std::io::stderr().flush().ok();
-    let mut buf = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut buf)
-        .context("Failed to read backend choice")?;
-    let n: usize = buf
-        .trim()
-        .parse()
-        .context("Backend choice must be a number")?;
+    let choice = crate::prompt::read_line_any("Choice", crate::prompt::CONFIRM_MAX_BYTES)?
+        .ok_or_else(|| anyhow!("Backend choice must be a number"))?;
+    let n: usize = choice.parse().context("Backend choice must be a number")?;
     select_backend(n, &backends)
 }
 
@@ -1116,44 +1134,6 @@ fn remove_pat_entry(path: &Path, repo: &RepoSlug) -> Result<()> {
     write_doc(path, &doc)
 }
 
-/// Mark `repo` in `[github] skip`. Used by the auto-prompt's `never` answer.
-///
-/// Always forces `mode = "pat"`. Without this, a skip marker recorded
-/// against `github = "off"` (or unset) would be silently dropped on the
-/// next config load: the deserializer only reads the `skip` field for
-/// pat-mode. The prompt itself is gated to only fire when the mode is
-/// already "off" / unset / "pat" with no entry, so promoting to "pat"
-/// (with no entries) here is a no-op for token forwarding — pat-mode
-/// with no entries forwards no token, same as "off" — while making
-/// per-repo skip state survive a config reload.
-pub fn add_skip_marker(path: &Path, repo: &RepoSlug) -> Result<()> {
-    let _lock = crate::fs_util::lock_sibling(path)?;
-    let mut doc = read_or_init_doc(path)?;
-    let github = doc
-        .as_table_mut()
-        .context("Config root is not a table")?
-        .entry("github".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if !github.is_table() {
-        *github = toml::Value::Table(toml::Table::new());
-    }
-    let github_tbl = github
-        .as_table_mut()
-        .context("github value is not a table")?;
-    github_tbl.insert("mode".to_string(), toml::Value::String("pat".to_string()));
-    let skip = github_tbl
-        .entry("skip".to_string())
-        .or_insert_with(|| toml::Value::Array(Vec::new()));
-    if !skip.is_array() {
-        *skip = toml::Value::Array(Vec::new());
-    }
-    let arr = skip.as_array_mut().context("github.skip is not an array")?;
-    if !arr.iter().any(|v| v.as_str() == Some(repo.as_str())) {
-        arr.push(toml::Value::String(repo.as_str().to_string()));
-    }
-    write_doc(path, &doc)
-}
-
 fn read_or_init_doc(path: &Path) -> Result<toml::Value> {
     if path.exists() {
         let s = fs::read_to_string(path)
@@ -1251,29 +1231,17 @@ mod tests {
         };
         assignment.save(&cfg, &inst).unwrap();
         assert_eq!(
-            selection_source(&cfg, None, Some(&assignment.repo)),
-            SelectionSource::Repository
-        );
-        assert_eq!(
-            selection_source(&cfg, None, Some(&RepoSlug::new("org/unknown").unwrap())),
-            SelectionSource::NoMatchingEntry
-        );
-        assert_eq!(
-            selection_source(
-                &cfg,
-                Some(&assignment),
-                Some(&RepoSlug::new("org/unknown").unwrap())
-            ),
+            build_vm_status(&cfg, &inst).source,
             SelectionSource::Assignment
         );
 
-        let mut view = build_status(&cfg, false);
-        view.vm = Some(build_vm_status(&cfg, &inst).unwrap());
+        let mut view = build_status(&cfg, false).unwrap();
+        view.vm = Some(build_vm_status(&cfg, &inst));
         let json = serde_json::to_value(&view).unwrap();
-        assert_eq!(
-            json["vm"],
-            serde_json::json!({"name":"projects", "assigned_entry":"org/entry", "source":"assignment"})
-        );
+        assert_eq!(json["vm"]["name"], "projects");
+        assert_eq!(json["vm"]["assigned_entry"], "org/entry");
+        assert_eq!(json["vm"]["effective_entry"], "org/entry");
+        assert_eq!(json["vm"]["source"], "assignment");
         assert_eq!(json["entries"][0]["repo"], "org/entry");
         assert!(!json.to_string().contains("never_print"));
         let text = format_status(&view);
@@ -1281,29 +1249,86 @@ mod tests {
             text.contains("projects") && text.contains("org/entry") && text.contains("Assignment")
         );
         cfg.github = None;
-        let mut view = build_status(&cfg, false);
-        view.vm = Some(build_vm_status(&cfg, &inst).unwrap());
-        assert_eq!(
-            serde_json::to_value(&view).unwrap()["vm"]["source"],
-            "missing_assignment"
-        );
-        assert!(format_status(&view).contains("unassign-pat --vm projects"));
+        let mut view = build_status(&cfg, false).unwrap();
+        view.vm = Some(build_vm_status(&cfg, &inst));
+        assert_eq!(serde_json::to_value(&view).unwrap()["vm"]["source"], "off");
+        assert!(format_status(&view).contains("effective entry: none"));
         crate::github_assignment::Assignment::remove(&inst).unwrap();
-        assert_eq!(
-            build_vm_status(&cfg, &inst).unwrap().source,
-            SelectionSource::Off
-        );
+        assert_eq!(build_vm_status(&cfg, &inst).source, SelectionSource::Off);
         for (auth, source) in [
             (GitHubAuth::Auto, SelectionSource::Auto),
             (GitHubAuth::Env, SelectionSource::Env),
             (
                 GitHubAuth::Pat(crate::config::PatConfig::default()),
-                SelectionSource::NoMatchingEntry,
+                SelectionSource::Unbound,
             ),
         ] {
             cfg.github = Some(auth);
-            assert_eq!(build_vm_status(&cfg, &inst).unwrap().source, source);
+            assert_eq!(build_vm_status(&cfg, &inst).source, source);
         }
+    }
+
+    #[test]
+    fn vm_status_distinguishes_missing_and_corrupt_binding() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let mut cfg: CoopConfig = toml::from_str(
+            "[github]\nmode = 'pat'\n[github.pat.'org/entry']\ntoken = 'github_pat_example'\n",
+        )
+        .unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(tmp.path());
+        let inst = cfg
+            .allocate_instance(
+                Some(&crate::config::InstanceName::new("status").unwrap()),
+                &crate::config::ImageName::new("default").unwrap(),
+                None,
+            )
+            .unwrap();
+        crate::github_assignment::assign(&cfg, &inst, slug("org/entry")).unwrap();
+        cfg.github = Some(GitHubAuth::Pat(crate::config::PatConfig::default()));
+        let missing = build_vm_status(&cfg, &inst);
+        assert_eq!(missing.source, SelectionSource::MissingAssignment);
+        assert_eq!(missing.effective_entry, None);
+        std::fs::write(inst.dir.join("github_pat.json"), "{").unwrap();
+        let corrupt = build_vm_status(&cfg, &inst);
+        assert_eq!(corrupt.source, SelectionSource::Corrupt);
+        assert_eq!(corrupt.effective_entry, None);
+        cfg.github = Some(GitHubAuth::Off);
+        assert_eq!(build_vm_status(&cfg, &inst).source, SelectionSource::Off);
+    }
+
+    #[test]
+    fn vm_status_preserves_managed_token_conflict() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let mut cfg: CoopConfig = toml::from_str(
+            "[github]\nmode = 'pat'\n[github.pat.'org/entry']\ntoken = 'github_pat_example'\n",
+        )
+        .unwrap();
+        cfg.data_dir = crate::config::ConfigPath::new(tmp.path());
+        let inst = cfg
+            .allocate_instance(
+                Some(&crate::config::InstanceName::new("status").unwrap()),
+                &crate::config::ImageName::new("default").unwrap(),
+                None,
+            )
+            .unwrap();
+        crate::github_assignment::assign(&cfg, &inst, slug("org/entry")).unwrap();
+        cfg.guest_env.insert(
+            crate::guest_env_state::EnvVarName::new("GH_TOKEN").unwrap(),
+            "managed-override".to_string(),
+        );
+
+        let status = build_vm_status(&cfg, &inst);
+        assert_eq!(status.source, SelectionSource::SelectionError);
+        assert_eq!(
+            status.assigned_entry.as_ref().map(RepoSlug::as_str),
+            Some("org/entry")
+        );
+        assert_eq!(status.effective_entry, None);
+        let guidance = status.guidance.unwrap();
+        assert!(guidance.contains("conflicts with managed GH_TOKEN"));
+        assert!(guidance.contains("remove it from guest_env"));
+        assert!(!guidance.contains("corrupt"));
+        assert!(!guidance.contains("managed-override"));
     }
 
     #[test]
@@ -1440,55 +1465,6 @@ mod tests {
     }
 
     #[test]
-    fn skip_marker_replaces_non_array_skip_value() {
-        // A pre-existing `github.skip` that isn't an array must be replaced
-        // with one before the marker is appended.
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "[github]\nmode = \"pat\"\nskip = \"garbage\"\n").unwrap();
-        add_skip_marker(&path, &slug("a/b")).unwrap();
-        let cfg = pat_config_at(&path).unwrap().unwrap();
-        assert_eq!(cfg.skip, vec![slug("a/b")]);
-    }
-
-    #[test]
-    fn skip_marker_added_idempotent() {
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        add_skip_marker(&path, &slug("a/b")).unwrap();
-        add_skip_marker(&path, &slug("a/b")).unwrap();
-        let cfg = pat_config_at(&path).unwrap().unwrap();
-        assert_eq!(cfg.skip, vec![slug("a/b")]);
-    }
-
-    #[test]
-    fn skip_marker_survives_when_starting_mode_is_off() {
-        // Regression: previously the marker was written under
-        // `[github] mode = "off"`, and the deserializer dropped it.
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "github = \"off\"\n").unwrap();
-        add_skip_marker(&path, &slug("a/b")).unwrap();
-        let cfg = pat_config_at(&path).unwrap().unwrap();
-        assert_eq!(cfg.skip, vec![slug("a/b")]);
-    }
-
-    #[test]
-    fn upsert_removes_skip_marker_after_starting_from_off() {
-        // Regression: full sequence — start at "off", record skip, then
-        // run setup-pat. The skip marker must be cleared, and the new
-        // entry must be present.
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let path = tmp.path().join("config.toml");
-        std::fs::write(&path, "github = \"off\"\n").unwrap();
-        add_skip_marker(&path, &slug("a/b")).unwrap();
-        upsert_pat_entry(&path, &slug("a/b"), "cmd:echo x").unwrap();
-        let cfg = pat_config_at(&path).unwrap().unwrap();
-        assert!(!cfg.skip.contains(&slug("a/b")));
-        assert!(cfg.entries.contains_key(&slug("a/b")));
-    }
-
-    #[test]
     fn missing_entry_error_mentions_repo_and_command() {
         let msg = missing_entry_error(&slug("trailofbits/coop"));
         assert!(msg.contains("trailofbits/coop"));
@@ -1516,8 +1492,56 @@ mod tests {
     }
 
     #[test]
+    fn pat_url_prefills_suggested_fields_without_repository_access() {
+        let url = url::Url::parse(&pat_creation_url(&slug("acme/project.v1_test"), None)).unwrap();
+        assert_eq!(url.origin().ascii_serialization(), "https://github.com");
+        assert_eq!(url.path(), "/settings/personal-access-tokens/new");
+        let params: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        let expected = [
+            ("name", "coop-acme-project.v1_test"),
+            ("description", "GitHub access for coop"),
+            ("target_name", "acme"),
+            ("expires_in", "90"),
+            ("contents", "write"),
+            ("pull_requests", "write"),
+            ("issues", "write"),
+            ("statuses", "read"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into();
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn pat_url_description_includes_resolved_vm_name() {
+        let repo = slug("acme/parent");
+        let vm = InstanceName::new("parent-2").unwrap();
+        let pat_url = pat_creation_url(&repo, Some(&vm));
+        let url = url::Url::parse(&pat_url).unwrap();
+        let params: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params["description"], "GitHub access for coop VM parent-2");
+        assert_eq!(params["name"], "coop-acme-parent");
+        assert!(build_form_instructions(&repo, None, &pat_url).contains(&pat_url));
+    }
+
+    #[test]
+    fn pat_url_limits_token_name_without_truncating_resource_owner() {
+        let owner = "a".repeat(39);
+        let url =
+            url::Url::parse(&pat_creation_url(&slug(&format!("{owner}/repo")), None)).unwrap();
+        let params: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params["name"], format!("coop-{}", "a".repeat(35)));
+        assert_eq!(params["target_name"], owner);
+    }
+
+    #[test]
     fn form_text_without_discovery_uses_single_repo_line() {
-        let text = build_form_instructions(&slug("acme/parent"), None);
+        let pat_url = pat_creation_url(&slug("acme/parent"), None);
+        let text = build_form_instructions(&slug("acme/parent"), None, &pat_url);
+        assert!(text.contains(&pat_url));
+        assert!(text.contains("90-day expiration are prefilled"));
+        assert!(text.contains("only update Repository access"));
+        assert!(text.contains("restrict the permissions further"));
         assert!(text.contains("Only select repositories → acme/parent"));
         assert!(!text.contains("                       - "));
         assert!(!text.contains("setup-pat --repo"));
@@ -1528,7 +1552,7 @@ mod tests {
     #[test]
     fn form_text_lists_same_owner_private_submodules() {
         let d = discovery(&["acme/lib-a", "acme/lib-b"], &[], &[]);
-        let text = build_form_instructions(&slug("acme/parent"), Some(&d));
+        let text = build_form_instructions(&slug("acme/parent"), Some(&d), PAT_NEW_URL);
         assert!(text.contains("Only select repositories:"));
         assert!(text.contains("- acme/parent"));
         assert!(text.contains("- acme/lib-a"));
@@ -1546,7 +1570,7 @@ mod tests {
             &[("other", &["other/dep"])],
             &["https://gitlab.com/x/y"],
         );
-        let text = build_form_instructions(&slug("acme/parent"), Some(&d));
+        let text = build_form_instructions(&slug("acme/parent"), Some(&d), PAT_NEW_URL);
 
         let cross_owner_at = text.find("coop github setup-pat --repo other/dep").unwrap();
         let non_github_at = text.find("https://gitlab.com/x/y").unwrap();
@@ -1565,7 +1589,7 @@ mod tests {
         // parent line stays single, yet the cross-owner advice and the
         // depth-1 caveat still appear.
         let d = discovery(&[], &[("other", &["other/dep"])], &[]);
-        let text = build_form_instructions(&slug("acme/parent"), Some(&d));
+        let text = build_form_instructions(&slug("acme/parent"), Some(&d), PAT_NEW_URL);
         assert!(text.contains("Only select repositories → acme/parent"));
         assert!(text.contains("coop github setup-pat --repo other/dep"));
         assert!(text.contains("only depth-1 submodules were checked"));
@@ -1576,8 +1600,8 @@ mod tests {
         // A successful prefetch that found no submodules (empty discovery)
         // must produce the same single-repo form as no prefetch at all.
         let d = discovery(&[], &[], &[]);
-        let with_empty = build_form_instructions(&slug("acme/parent"), Some(&d));
-        let without = build_form_instructions(&slug("acme/parent"), None);
+        let with_empty = build_form_instructions(&slug("acme/parent"), Some(&d), PAT_NEW_URL);
+        let without = build_form_instructions(&slug("acme/parent"), None, PAT_NEW_URL);
         assert_eq!(with_empty, without);
     }
 
@@ -1747,7 +1771,7 @@ mod tests {
     }
 
     fn render_status(cfg: &CoopConfig, probe: bool) -> String {
-        format_status(&build_status(cfg, probe))
+        format_status(&build_status(cfg, probe).unwrap())
     }
 
     #[test]
@@ -1793,7 +1817,7 @@ mod tests {
     #[test]
     fn build_status_off_mode_json_shape() {
         let cfg = config_from("github = \"off\"\n");
-        let view = build_status(&cfg, false);
+        let view = build_status(&cfg, false).unwrap();
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["mode"], serde_json::json!("off"));
         assert_eq!(v["entries"], serde_json::json!([]));
@@ -1808,7 +1832,7 @@ mod tests {
         let cfg = config_from(
             "[github]\nmode = \"pat\"\n\n[github.pat.\"a/b\"]\ntoken = \"cmd:echo x\"\n",
         );
-        let view = build_status(&cfg, false);
+        let view = build_status(&cfg, false).unwrap();
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["mode"], serde_json::json!("pat"));
         assert_eq!(v["entries"][0]["repo"], serde_json::json!("a/b"));
@@ -1819,7 +1843,7 @@ mod tests {
     #[test]
     fn build_status_skip_only_json_lists_repo() {
         let cfg = config_from("[github]\nmode = \"pat\"\nskip = [\"a/b\"]\n");
-        let view = build_status(&cfg, false);
+        let view = build_status(&cfg, false).unwrap();
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["skip"], serde_json::json!(["a/b"]));
         assert_eq!(v["entries"], serde_json::json!([]));

@@ -6,8 +6,8 @@ How a `coop` release is cut, and what to check before cutting one.
 
 - **`ci.yml`** runs on pushes to `main` and on every PR: `fmt --check`, `clippy -D warnings`,
   `cargo test --workspace`, the preflight/probe regression tests, Linux bridge
-  isolation, `integration-proxy-forward.sh`, `integration-install.sh`, `integration-update.sh`,
-  `integration-uninstall.sh`,
+  isolation, `integration-proxy-forward.sh`, `integration-install.sh`,
+  `run-policy-integration.sh` (updater, uninstall, and release smoke),
   `cargo deny --workspace check`, `taplo format --check`, and `zizmor`.
 - **`release.yml`** runs when a `v*` tag is pushed. It **re-runs all of CI as a
   gate**, then builds both `coop` and `coop-proxy` on native runners for three
@@ -36,8 +36,9 @@ push succeeds and ships something correct.
 | Mutation testing (`--mutants`) | | opt-in | when logic changed |
 | Fuzzing (`--fuzz`) | | opt-in | when a parser changed |
 
-CI can't run the full VM integration suite or the mutation/fuzzing checks;
-those remain the preflight's job.
+The scheduled and manually dispatched Firecracker workflow runs the full Linux
+suite. Release preflight checks the release candidate on both Firecracker and
+Lima. Mutation testing and fuzzing run when selected during preflight.
 
 ## Release checklist
 
@@ -55,8 +56,9 @@ those remain the preflight's job.
    `CHANGELOG.md`. The text under it becomes the GitHub release notes verbatim,
    so read it as release notes. Start a fresh empty `## Unreleased` above it.
 
-5. **Run the preflight.** It refuses to pass until the version sources agree and
-   the tag is free, then runs the full gate:
+5. **Run the preflight.** It checks the committed `Cargo.lock` before running
+   Cargo, then checks that the version sources agree and the tag is free before
+   running the full gate:
 
    ```bash
    ./scripts/preflight-release.sh
@@ -120,11 +122,18 @@ those remain the preflight's job.
    download, so confirm the asset on the release page (step 9's first bullet)
    before concluding it is missing.
 
+10. **Merge the Homebrew formula PR.** Select **Approve workflows to run**,
+    then merge once the macOS build and tests pass.
+
 ## If the tag run fails
+
+If **Open Homebrew formula PR** fails, fix the error and select **Re-run failed
+jobs**. If GitHub denies PR creation, enable **Allow GitHub Actions to create
+and approve pull requests** under **Settings → Actions → General**.
 
 **Immutable releases are enabled org-wide, so a version cannot be recovered.**
 Once `vX.Y.Z` is pushed, that version is spent: you cannot move or re-tag it and
-re-run the release. A red `release.yml` run means you **bump to the next patch
+re-run the release. A failure before publication means you **bump to the next patch
 version and cut a fresh release** — go back to step 2 with `vX.Y.(Z+1)`.
 
 This is why the preflight matters: `release.yml` re-runs CI and then builds the

@@ -5,6 +5,42 @@ formal verification (kani), and two manual quality checks — mutation testing
 and fuzzing. Integration, unit tests, and Kani run in CI; mutation testing and
 fuzzing run manually when a change warrants them.
 
+## Refactoring and tests
+
+For a behavior-preserving refactor, establish a passing test baseline, then
+change the production code. Investigate failures before changing expectations,
+including compiler errors from private interface changes. Update tests to
+express the preserved behavior and verify they still detect a relevant regression.
+
+The `Firecracker integration` workflow runs the full suite across eight
+disposable GitHub-hosted x64 runners: four on Ubuntu 24.04 and four on
+Ubuntu 26.04. It runs daily at 03:17 UTC on the default branch and on manual
+dispatch. Each runner executes
+`./tests/run-integration.sh --full --shard NAME`: `lifecycle` keeps the primary
+VM sequence together, `workspace` covers independent workspace phases,
+`config` covers configuration, alternate guest-user, proxy, and setup recovery,
+and `features` covers commit/restore plus independent profile, guest-file, and
+configuration-source phases. The `config`
+shard also passes `--require-proxy`. Matrix failures do not cancel other shards.
+It does not run automatically for pull requests or pushes.
+It enables
+`COOP_TEST_DESTRUCTIVE=1` to cover `destroy --all`, and uploads the integration
+output per OS and shard as a seven-day artifact. Each suite step has a 60-minute
+timeout (65 minutes for the job including prerequisites and artifact upload).
+Guest package installation has varied by more than 30 minutes between CI
+runners, and otherwise progressing config, workspace, and features shards have
+reached both the former 30-minute and 45-minute suite caps. The Linux
+setup-recovery fixture requires Python 3, util-linux, and procps; the workflow
+installs them explicitly.
+Shards must run on separate hosts: they share image names and destructive
+cleanup affects host-wide state. Unsharded local and release runs retain the
+complete sequential suite. These jobs cover Linux/Firecracker; macOS/Lima
+integration remains a separate platform gate.
+The runner logs `TIMING build:*` durations, and the suite logs `TIMING test:*`
+durations, so shard logs show which work is on the critical path.
+The KVM matrix sets `COOP_TEST_SKIP_BRIDGE=1` because regular CI runs that
+host-only gate. Unsharded full runs still include it.
+
 ## Cross-platform compile and lint checks
 
 The workspace uses compile-time backend selection. `cargo clippy --all-targets`
@@ -125,6 +161,14 @@ Lifecycle and guest-visible changes still require both real backends:
 
 ## Integration tests
 
+The `coop editor --web` phase checks login, default/custom projects, startup
+failure diagnostics and session cleanup, including mounted workspaces.
+For a focused run, use a disposable VM: this fixture stops and restarts it.
+
+```sh
+python3 tests/integration-web-editor.py --binary target/debug/coop --name test-vm --config TEST_CONFIG
+```
+
 Generated completion is checked without a VM by
 `cargo test --test shell_completion --test zsh_completion`.
 CI runs the generated Bash and zsh
@@ -172,8 +216,8 @@ You can also run the suite directly if you already have a binary:
 
 The test exercises the full VM lifecycle (setup → start → status → shell →
 guest environment → docker → stop → destroy). CI additionally runs the fast,
-host-only `tests/integration-install.sh`, `tests/integration-update.sh`, and
-`tests/integration-uninstall.sh` suites.
+host-only `tests/integration-install.sh` and `tests/run-policy-integration.sh`
+suites.
 The full VM suite rebuilds the image and requires the Grok CLI to report a
 version. The shorter suite may reuse an older image and reports that check as
 skipped when Grok is absent.
@@ -215,8 +259,29 @@ Linux CI runs them. The full VM suite additionally checks these probes against
 real guests. A host FORWARD policy other than ACCEPT still causes an explicit
 skip of the routed guest-isolation probe, since it would mask the coop rule.
 
-Run `tests/integration-update.sh` for the host-only self-updater flow. The
-script compiles a distinct `COOP_FORCE_BUILD_KIND=test` binary and supplies its
+Run `tests/run-policy-integration.sh` for the host-only updater and uninstall
+suites plus an optimized release smoke test (also used by CI and release
+preflight). The test-source updater binary uses Cargo's release profile so the
+full update flow exercises optimized code. The Homebrew-owned test source,
+official release policy, and forced dev policy variants use the development
+profile. Policy provenance is independent of the optimization profile.
+Each binary is copied to a distinct immutable artifact path before the next
+build; consumers use disposable copies. The uninstall suite reuses the optimized
+release-smoke binary and checks its path guard in a temporary `target/debug`
+tree. That same binary checks version reporting, CLI startup, and rejection of
+runtime update-source overrides without external network I/O.
+
+The suites still run independently: `tests/integration-update.sh` builds its
+optimized test-source and three development-profile variants;
+`tests/integration-uninstall.sh` builds only the optimized release-smoke variant.
+To reuse an explicit build, run
+`tests/build-policy-binaries.sh NEW_ARTIFACT_DIR test-source homebrew official dev release-smoke`,
+then pass that directory to `tests/integration-update.sh NEW_ARTIFACT_DIR` and
+`tests/integration-uninstall.sh NEW_ARTIFACT_DIR/coop-release-smoke`. The artifact directory
+must be new; Cargo's configured target directory and target triple are supported.
+Both suites clear inherited `RUST_LOG` filters so warning assertions are stable.
+
+The updater's distinct `COOP_FORCE_BUILD_KIND=test` binary receives its
 loopback fixture through `COOP_UPDATE_TEST_API_BASE_URL`; only that build kind
 can construct the fixture source. Normal release builds reject the retired
 `COOP_UPDATE_API_BASE_URL` control before network I/O. The fixture also covers
@@ -248,11 +313,13 @@ native release.
 
 ## Host-only bridge isolation test
 
-`./tests/run-integration.sh --full` runs the bridge isolation gate before
-the VM suite, on the selected local or remote host. A failure stops the full
-run; macOS explicitly skips this Linux-only gate. `TEST_FULL=1` also enables
-both gates. Remote full runs copy the tracked working-tree source and require
-the build and namespace prerequisites below on the remote host.
+`./tests/run-integration.sh --full` runs the bridge isolation gate before the
+VM suite on the selected local or remote host. A failure stops the full run;
+macOS explicitly skips this Linux-only gate. `TEST_FULL=1` also enables it.
+Remote bridge-gate runs copy the tracked working-tree source and require the
+build and namespace prerequisites below on the remote host. The KVM matrix sets
+`COOP_TEST_SKIP_BRIDGE=1` so its four shards do not repeat the gate already
+run by regular Linux CI.
 
 Run `./tests/integration-network.sh` directly on Linux to test bridge-port
 isolation without KVM or VM images. It builds a library test as the current
@@ -337,6 +404,14 @@ from cargo-mutants. Run such checks only in an authorized test environment;
 read-only CI review must report them as unrun when contributor execution is
 forbidden. The concrete forwarding checks above implement this pattern for SSH.
 
+The `lima-lookup` CI job installs Lima on macOS and runs
+`cargo test --test lima_lookup`. This CLI test supplies a hostile `PATH`, requires
+a successful production `limactl --version` probe, and stops setup at SSH key
+generation before creating a VM. The required `check` job depends on this
+positive execution witness. The Darwin Nix install check exercises the packaged
+Lima route; the Linux unit regression separately executes a packaged Lima fixture
+and a helper from its embedded search path. Neither check replaces VM integration.
+
 The trusted-host-tool unit fixtures use a private synthetic filesystem root so
 they do not depend on tools installed on the development host. They cover fixed
 candidate mapping, missing/relative/writable rejection, trusted symlink hops,
@@ -346,9 +421,9 @@ paths cover exact-no-fallback behavior, non-FHS symlink targets, unknown config
 keys, path syntax, cleanup-category independence, and kernel-ordered handling
 of parent components inside symlink targets. The ignored Linux
 network namespace test additionally resolves the production `sudo` and
-`bridge` policy before exercising bridge-port isolation; ordinary unit tests do
-not require the production tools because CI installs those prerequisites only
-for the later isolated network gate.
+`bridge` policy before exercising bridge-port isolation. Ordinary unit tests do
+not require the production network tools. CI installs them before
+`cargo test --workspace` for the later isolated network gate.
 
 For file-transfer changes, extend the fixture through the later host operation
 that consumes the transferred data. Use the relevant real tool to exercise
@@ -376,23 +451,36 @@ cargo test --lib unmount_rejects_name_swapped_to_outside_mount -- --ignored
 The VM integration suite checks host directory, JSON state, template disk, and
 instance disk modes after creation and after commit/restore on both backends.
 On Firecracker it also extends a stopped instance's image without growing ext4,
-retries `coop resize` at that same absolute size, and checks ext4 capacity.
+retries `coop resize` at that same absolute size, checks that guest growth
+completed and the instance returned to stopped state, then boots and checks
+ext4 capacity. A missing guest tool leaves pending growth and a recovery shell.
 
 On Linux hosts with passwordless sudo, e2fsprogs, and loop-mount privileges,
 run `bash tests/privileged-disk.sh` after `cargo build --bin coop`. It exercises
 the privileged disk helper with real formatting, loop mounts, cleanup, symlink
 rejection, sparse copy, and reuse of staging data left by an interrupted copy.
+It holds the loop mount busy to check that unmount fails and the mounted disk
+cannot be removed, then verifies the unmounted path is accepted.
+It also waits for a short-lived holder during interrupted-mount recovery and
+removes the fixed chroot child mounts before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
-checks the filesystem's block capacity. It also checks a completed no-op retry
-and rejects a shrink hidden by whole-GiB rounding. The repair operation
-accepts exit code 1 (errors corrected), as defined by
+checks that the inconsistent inode remains unrepaired with growth pending.
+The probe repairs a separate copy with `e2fsck -fp`, rechecks it, and promotes
+that copy; it does not boot a guest. It also checks a no-op pending retry and
+rejects a shrink hidden by whole-GiB rounding. The probe's copy repair accepts
+exit bits 1 and 2, provided no failure bits are set. The privileged helper's
+separate `fsck-fix` operation accepts exit code 1 (errors corrected), as defined by
 [e2fsprogs 1.47.0](https://github.com/tytso/e2fsprogs/blob/v1.47.0/e2fsck/e2fsck.8.in).
-Nonzero results from other disk tools, reboot-required results, error combinations,
-and signals remain failures.
+The privileged helper still treats reboot-required results, error combinations,
+and signals as failures. The copy-repair probe has its own explicit bitmask
+policy for a stopped image.
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.
+
+The `MountGuard` EBUSY unit test checks error propagation and retained mounted
+state in the unmount helper; it does not exercise network patching or VM startup.
 
 Guest-file unit tests cover multiple mappings, guest-home expansion, destination
 validation, source snapshots, private writable modes, macOS staging ACL inheritance,
@@ -449,15 +537,20 @@ parsing, or state composition:
 - `src/github_repo.rs`, `src/github_pat.rs`, `src/secret_store.rs` — slug
   parsing and secret routing
 - `src/fs_util.rs` — path manipulation helpers
+- `src/process_output.rs` — bounded concurrent stdout/stderr capture, timeout,
+  overflow, process-group cleanup, and direct-child reaping. Hermetic process
+  fixtures cover exact bounds, asymmetric pipe closure, ordinary descendants,
+  and a deliberately detached pipe holder, so this module remains fully in
+  mutation scope despite owning host IO.
 - `src/update_policy.rs` — updater source, tag, and release-asset identity
   policy (the shell-out orchestration remains in excluded `src/update.rs`)
 - `src/commands/` — pure input-compatibility guards, summary/message builders,
-  byte-to-GiB arithmetic kernels, and predicates such as
-  `is_sensitive_workspace`
+  byte-to-GiB arithmetic kernels, and predicates
 
 **Don't bother with:** `backend.rs`, `completions.rs`, `lima.rs`, `setup.rs`,
 `update.rs`, `shell.rs`, `port_forward.rs`, `cmd.rs`, `ssh.rs`, `vm.rs`,
-`prompt.rs` (TTY prompts), `main.rs`, and — inside `src/commands/` — the
+the terminal-adapter functions in `prompt.rs`, `main.rs`, and — inside
+`src/commands/` — the
 `cmd_*` dispatch entrypoints and handlers that take a `&PlatformBackend`, write
 stdout, or open a TTY prompt. These mostly shell out, run SSH, or talk to
 external services, so unit tests cannot observe their effects. The integration
@@ -471,12 +564,14 @@ means "real unit-test gap," not "code a `--lib` test structurally cannot reach."
 cargo-mutants reads this file automatically on every run (`--list` included).
 It scopes out:
 
-- Whole IO/backend modules through `exclude_globs`, including `main.rs` and
-  `prompt.rs`.
+- Whole IO/backend modules through `exclude_globs`, including `main.rs`.
 - `cfg(kani)` proofs through `exclude_re = ["proofs::"]`; normal builds never
   compile them, and `cargo kani` exercises them separately.
 - Shell-out, filesystem, network, stdout, backend, and terminal functions in
   otherwise logic-bearing modules through `\b`-anchored `exclude_re` entries.
+- The `prompt.rs` `confirm`, `read_line`, `read_line_any`, and `read_secret`
+  ambient-stdio adapters through targeted file-and-function patterns, while
+  their pure decision helpers remain in scope.
 - The `src/commands/` dispatch entrypoints and backend-driving or TTY handlers,
   while leaving their extracted pure helpers in scope.
 
@@ -493,7 +588,7 @@ The same split applies in `src/commands/`. Kept helpers include
 `find_workspace_instance`, `find_git_repo_instance`,
 `no_stopped_instance_message`, `creation_options_rejected_message`, profile
 summary builders, `reprovision_regrow_target`, `format_dir_size`,
-`project_dir_to_str`, and `is_sensitive_workspace`. Their backend-driving
+and `project_dir_to_str`. Their backend-driving
 wrappers remain excluded. `GiB::from_bytes_ceil` is the shared byte-to-GiB
 conversion kernel in `config.rs`.
 
@@ -611,7 +706,7 @@ fuzz run <target> <artifact-path>`.
 - `config_load` — `toml::from_str` into `coop::config::CoopConfig` then
   `validate`, fed `config.toml` text. Exercises the custom `Deserialize`/
   `visit_map` impls (`SubnetMask`, `HostInterface`, `PortForward`). Property:
-  never panics, only returns `Err`.
+  valid and invalid inputs both complete without panicking.
 
 ## Formal verification (kani)
 
@@ -623,8 +718,8 @@ needs its own toolchain.
 
 Proofs live in a `#[cfg(kani)]` module so the normal build never compiles them.
 They live beside their kernels in `src/config.rs`, `src/proxy.rs`,
-`src/privileged_disk.rs`, `src/commands/lifecycle.rs`, and
-`coop-proxy/src/proxy.rs`.
+`src/privileged_disk.rs`, `src/setup_tool.rs`, `src/vsock_proxy.rs`,
+`src/commands/lifecycle.rs`, and `coop-proxy/src/proxy.rs`.
 
 **Install once** (or `./scripts/install-dev-tools.sh --all`): `cargo install
 kani-verifier --version =0.67.0 --locked && cargo kani setup`. Keep the version
@@ -653,6 +748,12 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
   multiplication preserves the size or rejects overflow.
 - `proxy_ports_are_exact_and_unique` — valid provider/instance pairs get their
   exact base-plus-index port, and different pairs never collide.
+- `firecracker_acknowledgement_acceptance_requires_decimal_framing` — for any
+  response through the longest valid length (14 bytes), acceptance implies an
+  `OK ` prefix, at least one ASCII decimal digit, and a final newline. The
+  parser's `NonZeroU32` result and checked arithmetic constrain the port;
+  unit tests check exact boundary values and that the following SSH bytes
+  remain untouched. The parser rejects longer responses at its length guard.
 - `operation_policy_is_exact_allowlist` — for arbitrary bounded host/path bytes,
   a request is allowed exactly for POST and the four allowed host/path pairs.
   The production length guard denies inputs longer than the longest allowed
@@ -668,6 +769,21 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
   shorter than the old disk, the regrow target holds every old byte; otherwise
   no regrow is requested. The proof binds the old GiB size to the old byte
   length using the same ceil conversion as the caller.
+- `apt_quoted_advance_is_in_bounds` — a quoted escape advances one or two bytes
+  without passing the end of a nonempty input, including a trailing backslash.
+- `apt_block_comment_end_is_first_and_in_bounds` — on arbitrary inputs up to
+  eight bytes beginning with `/*`, the helper returns the first closing `*/`
+  after the opener, or `None` only when there is no such pair.
+- `apt_first_newline_is_exact` — on arbitrary inputs up to eight bytes, newline
+  detection returns the first newline, or `None` only when there is none.
+- `apt_directive_separator_handles_comments` — a block comment separates a
+  directive when it contains a newline or is followed by whitespace; a line
+  comment separates one only when it ends with a newline.
+
+The APT proofs cover byte-index decisions shared by the configuration scanner
+and directive parser. They do not establish equivalence with APT's full grammar
+or the trustworthiness of files reached by `#include`; the setup-tool fixture
+tests cover parser composition and path validation.
 
 A note on the disk proof: the harness verifies the `checked_add` kernel directly
 rather than calling `DiskSize::resolve`, because `resolve` wraps the overflow

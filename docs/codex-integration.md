@@ -7,7 +7,8 @@ coop installs Codex into every guest image and gives you a dedicated `coop codex
 If your Codex configuration invokes hooks from a shared directory such as
 `~/.config/agents`, add that directory to
 [`[[guest_files]]`](configuration.md#guest-files). coop copies it before Codex
-bootstrap on every boot, leaving the guest's `~/.config` writable for tools such
+bootstrap on `coop up` and `coop start`; a resize restart keeps the files already
+in the guest. The guest's `~/.config` stays writable for tools such
 as `uv`. Use separate entries for additional files or directories. Commands and
 absolute paths inside configuration files must work on Linux; coop does not
 translate macOS-specific commands.
@@ -201,6 +202,7 @@ The `github` field controls how coop obtains a `GITHUB_TOKEN` for the guest. Thi
 | `"auto"` | Check the `GITHUB_TOKEN` env var first. If unset, run `gh auth token` on the host to extract a token from the GitHub CLI. |
 | `"env"`  | Require `GITHUB_TOKEN` in the host environment. Warns if missing. |
 | `"off"`  | Skip GitHub token forwarding entirely. This is the default when `github` is unset. |
+| `"pat"`  | Forward only the PAT entry explicitly bound to this VM; a workspace origin does not select one. See [VM PAT assignments](configuration.md#assign-an-existing-pat-to-a-vm). |
 
 When a token is available, coop runs `gh auth setup-git` in the guest during bootstrap.
 
@@ -261,7 +263,7 @@ Each marketplace source is registered with `codex plugin marketplace add` and ea
 
 These are **baked into the golden image** during `coop setup` (on the Lima/macOS backend) and recorded in the image's template config. On a VM's first boot coop installs only the delta not already baked in; on the Firecracker/Linux backend, where nothing is baked, the full set installs on first boot. Like Claude plugins, they are installed on **first boot only** — they persist on the guest disk across stop/start.
 
-Codex stores marketplace registrations under `[marketplaces.*]` and per-plugin enabled/disabled state under `[plugins.*]` in `~/.codex/config.toml`. Because coop rewrites that file on every boot, it reads the guest's current tables back first and preserves them across the rewrite (dropping any that came from the host's own `config.toml`), so installed plugins — and any manual enable/disable toggles you make with `/plugins` — survive a restart.
+Codex stores marketplace registrations under `[marketplaces.*]` and per-plugin enabled/disabled state under `[plugins.*]` in `~/.codex/config.toml`. When coop bootstraps Codex, it reads the guest's current tables back before rewriting that file and preserves them across the rewrite (dropping any that came from the host's own `config.toml`), so installed plugins — and any manual enable/disable toggles you make with `/plugins` — survive a restart.
 
 ## Bootstrap sequence
 
@@ -304,13 +306,14 @@ To update directly inside the VM, run `codex update` as the guest user; sudo
 is not required. To update from the host:
 
 ```bash
-coop agent update --codex          # update Codex to the latest release
-coop agent update --check          # report installed vs. latest, change nothing
+coop agent update --agent codex    # update Codex to the latest release
+coop agent status --agent codex    # report installed vs. latest, change nothing
 ```
 
-`coop agent update --codex` re-runs the native installer as the guest user and
-refreshes both compatibility links. It also migrates older direct-binary
-installations without rebuilding the VM or replacing the user's Codex config.
+`coop agent update --agent codex` re-runs the native installer as the guest
+user and refreshes both compatibility links. It also migrates older
+direct-binary installations without rebuilding the VM or replacing the user's
+Codex config.
 A profile-provided Codex pair is preserved during image setup when both
 `/usr/local/bin/codex` and `/usr/local/bin/codex-code-mode-host` are
 executable; an incomplete pair or an explicit update is replaced with the

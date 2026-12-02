@@ -11,11 +11,13 @@ set -euo pipefail
 #
 # Options:
 #   --binary PATH    Path to pre-built binary (required)
-#   --profile LIST   Comma-separated profiles to install (default: none)
+#   --profile LIST   Comma-separated profiles to install (default: python,node)
 #   --name NAME      Instance name prefix (default: test-<pid>)
 #   --full           Run extended tests (workspace sync, multi-instance)
+#   --shard NAME     Run all (default), lifecycle, workspace, config, features, or selective phases.
+#                    Named shards require --full and separate disposable hosts.
 #
-# Environment variables (override flags):
+# Environment defaults (flags take precedence):
 #   TEST_BINARY            — Path to pre-built binary
 #   TEST_PROFILES          — Comma-separated profiles to install
 #   TEST_INSTANCE          — Instance name prefix
@@ -31,6 +33,7 @@ BINARY="${TEST_BINARY:-}"
 PROFILES="${TEST_PROFILES:-python,node}"
 INSTANCE="${TEST_INSTANCE:-test-$$}"
 FULL="${TEST_FULL:-0}"
+SHARD=all
 SUITE_CONFIG=""
 
 # Track all instances we create for cleanup
@@ -44,8 +47,16 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILES="$2"; shift 2 ;;
         --name)    INSTANCE="$2"; shift 2 ;;
         --full)    FULL=1;        shift ;;
+        --shard)
+            [[ $# -ge 2 ]] || { echo "--shard requires a name" >&2; exit 1; }
+            SHARD="$2"
+            shift 2
+            ;;
         --help|-h)
-            sed -n '3,19s/^# //p' "$0"
+            sed -n '/^# Usage:/,/^$/{
+                /^$/q
+                s/^# \{0,1\}//p
+            }' "$0"
             exit 0
             ;;
         *)
@@ -54,6 +65,19 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "$SHARD" in
+    all) ;;
+    lifecycle|workspace|config|features|selective)
+        [[ "$FULL" == 1 ]] || { echo "--shard requires --full" >&2; exit 1; }
+        ;;
+    *) echo "Unknown shard: $SHARD" >&2; exit 1 ;;
+esac
+
+if [[ "${COOP_TEST_REQUIRE_PROXY:-0}" == 1 && "$SHARD" != all && "$SHARD" != config ]]; then
+    echo "--require-proxy requires the all or config shard" >&2
+    exit 1
+fi
 
 if [[ -z "$BINARY" ]]; then
     echo "ERROR: --binary is required" >&2
@@ -76,6 +100,7 @@ fail_count=0
 skip_count=0
 SKIPPED=()
 proxy_phase_ran=0
+suite_summary_complete=0
 
 pass() {
     pass_count=$((pass_count + 1))
@@ -105,6 +130,7 @@ summary() {
         printf '  Skipped phases/checks:\n'
         printf '    - %s\n' "${SKIPPED[@]}"
     fi
+    suite_summary_complete=1
     if [[ $fail_count -gt 0 ]]; then
         exit 1
     fi
@@ -197,6 +223,26 @@ assert_lima_headless() {
     fi
 }
 
+# Stopped instances omit disk size from status; inspect the host image instead.
+host_disk_bytes() {
+    local inst="$1"
+    if [[ $(uname -s) == Darwin ]]; then
+        local dir="${LIMA_HOME:-$HOME/.lima}/coop-$inst"
+        local disk="$dir/disk"
+        [[ -e "$disk" ]] || disk="$dir/diffdisk"
+        stat -L -f %z "$disk"
+    else
+        stat -c %s "$HOME/.coop/instances/$inst/rootfs.ext4"
+    fi
+}
+
+# Read ext4's reported capacity only while the Firecracker guest is stopped.
+host_ext4_bytes() {
+    local inst="$1"
+    sudo -n dumpe2fs -h "$HOME/.coop/instances/$inst/rootfs.ext4" 2>/dev/null |
+        awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }'
+}
+
 # Cross-platform timeout wrapper. Prefer GNU timeout (Linux, or macOS with
 # coreutils installed as `gtimeout`); fall back to a perl-based implementation
 # since perl ships in the macOS base system.
@@ -229,7 +275,7 @@ fi
 untrack_instance() {
     local target="$1"
     local new_list=()
-    for inst in "${STARTED_INSTANCES[@]}"; do
+    for inst in "${STARTED_INSTANCES[@]+"${STARTED_INSTANCES[@]}"}"; do
         if [[ "$inst" != "$target" ]]; then
             new_list+=("$inst")
         fi
@@ -250,6 +296,7 @@ verify_binary() {
 # ── Cleanup trap ──────────────────────────────────────────────
 
 cleanup() {
+    local exit_status=$?
     echo ""
     echo "Cleaning up..."
 
@@ -264,6 +311,11 @@ cleanup() {
 
     if [[ -d "${ws_tmpdir:-}" ]]; then
         rm -rf "$ws_tmpdir"
+    fi
+
+    if [[ "$suite_summary_complete" != 1 && "$exit_status" -eq 0 ]]; then
+        echo "ERROR: integration suite exited before its summary" >&2
+        exit 1
     fi
 }
 
@@ -474,6 +526,17 @@ test_invalid_names() {
     else
         fail "rejects spaces in name" "should have failed"
     fi
+
+    local invalid_name
+    for invalid_name in _vm test_vm vm-_one vm_-one vm--one vm-; do
+        if coop_fails start "$invalid_name" --no-agents \
+            && [[ "$HARNESS_ERR" == *"Instance name"* ]]; then
+            pass "rejects nonportable name ($invalid_name)"
+        else
+            fail "rejects nonportable name ($invalid_name)" \
+                "expected an instance-name validation error"
+        fi
+    done
 }
 
 # ── Guest-memory floor (issue #404) ───────────────────────────
@@ -608,6 +671,9 @@ assert state.is_file(), state
 assert stat.S_IMODE(state.stat().st_mode) == 0o600, state
 for state in instance.glob("*.json"):
     assert stat.S_IMODE(state.stat().st_mode) == 0o600, state
+boot_state = instance / "agent-boot-state"
+if boot_state.exists():
+    assert stat.S_IMODE(boot_state.stat().st_mode) == 0o600, boot_state
 if sys.platform == "darwin":
     directory = pathlib.Path(os.environ.get("LIMA_HOME", str(pathlib.Path.home() / ".lima"))) / ("coop-" + sys.argv[1])
     assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
@@ -637,7 +703,7 @@ test_setup() {
     echo "=== Phase: setup ==="
 
     local args=(setup -y)
-    # The full suite exercises `agent update --codex`; force the initial image
+    # The full suite exercises `agent update --agent codex`; force the initial image
     # build so that test cannot silently reuse a pre-fix local template.
     if [[ "$FULL" == "1" ]]; then
         args+=(--rebuild)
@@ -654,9 +720,203 @@ test_setup() {
         echo "FATAL: setup failed, cannot continue"
         exit 1
     fi
+
+    if [[ "$(uname -s)" == Linux ]]; then
+        if python3 - <<'PYPAIR'
+import hashlib
+import os
+import pathlib
+import stat
+
+root = pathlib.Path('/var/lib/coop/firecracker/v1.18.0')
+expected = {
+    'x86_64': (
+        'b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba',
+        'ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460',
+    ),
+    'aarch64': (
+        '6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3',
+        '7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540',
+    ),
+}[os.uname().machine]
+for path in [pathlib.Path('/var/lib/coop'), root.parent, root]:
+    info = path.lstat()
+    assert stat.S_ISDIR(info.st_mode) and info.st_uid == 0, path
+    assert stat.S_IMODE(info.st_mode) & 0o022 == 0, path
+for name, digest in zip(('firecracker', 'jailer'), expected):
+    path = root / name
+    info = path.lstat()
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == 0, path
+    assert stat.S_IMODE(info.st_mode) & 0o111 != 0, path
+    assert stat.S_IMODE(info.st_mode) & 0o022 == 0, path
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, path
+PYPAIR
+        then
+            pass "managed Firecracker and jailer are a root-owned matching pair"
+        else
+            fail "managed Firecracker and jailer are a root-owned matching pair"
+        fi
+
+        local custom_vmm_cfg="$tmpdir/custom-vmm-config.toml"
+        printf 'firecracker_bin = "/bin/false"\n' > "$custom_vmm_cfg"
+        if coop --config "$custom_vmm_cfg" setup -y; then
+            fail "custom Firecracker binary fails setup preflight" "setup unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"Custom firecracker_bin"* ]]; then
+            pass "custom Firecracker binary fails setup preflight"
+        else
+            fail "custom Firecracker binary fails setup preflight" "$HARNESS_ERR"
+        fi
+
+        if coop --config "$custom_vmm_cfg" validate; then
+            fail "custom Firecracker binary fails config validation" "validate unexpectedly succeeded"
+        elif [[ "$HARNESS_ERR" == *"Custom firecracker_bin"* ]]; then
+            pass "custom Firecracker binary fails config validation"
+        else
+            fail "custom Firecracker binary fails config validation" "$HARNESS_ERR"
+        fi
+
+        # Shadow only this process's mount namespace, leaving the installed
+        # release untouched. The real `coop up` entrypoint must reject a
+        # modified pair before it creates an instance or a TAP.
+        local corrupt_binary="$tmpdir/corrupt-managed-binary"
+        local pair_ws="$tmpdir/pair-rejection-ws"
+        local pair_name="${INSTANCE}-pair-rejection"
+        mkdir -p "$pair_ws"
+        sudo -n install -m 0755 /bin/false "$corrupt_binary"
+        local pair_output="$tmpdir/pair-rejection-output"
+        local component
+        for component in firecracker jailer; do
+            if sudo -n unshare -m --propagation private sh -c '
+            mount --bind "$1" "/var/lib/coop/firecracker/v1.18.0/$2"
+            if [ -n "$5" ]; then
+                exec sudo -n -u "$3" env HOME="$4" "$6" --config "$5" up "$7" --name "$8" --no-agents
+            fi
+            exec sudo -n -u "$3" env HOME="$4" "$6" up "$7" --name "$8" --no-agents
+        ' sh "$corrupt_binary" "$component" "$(id -un)" "$HOME" "$SUITE_CONFIG" "$BINARY" "$pair_ws" "$pair_name" >"$pair_output" 2>&1; then
+                fail "modified managed $component blocks coop up" "up unexpectedly succeeded"
+            elif [[ "$(cat "$pair_output")" == *"Managed $component differs from the pinned production release"* \
+                && ! -e "$HOME/.coop/instances/$pair_name" ]]; then
+                pass "modified managed $component blocks coop up before instance creation"
+            else
+                fail "modified managed $component blocks coop up" "$(tail -5 "$pair_output")"
+            fi
+        done
+    fi
 }
 
 # ── Primary instance lifecycle ────────────────────────────────
+
+test_selective_image() {
+    echo ""
+    echo "=== Phase: selective coding-agent image ==="
+    local image="selective-codex" vm="${INSTANCE}-selective"
+    mkdir -p "$tmpdir/selective-ws"
+
+    local setup_started=$SECONDS
+    if coop setup -y --image "$image" --agent codex --rebuild; then
+        printf 'TIMING setup:codex-only %ds\n' "$((SECONDS - setup_started))"
+        pass "Codex-only image setup"
+    else
+        fail "Codex-only image setup" "$HARNESS_ERR"
+        return
+    fi
+    if coop images --json && printf '%s' "$HARNESS_OUT" | python3 -c '
+import json, sys
+images = json.load(sys.stdin)
+assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["codex"]
+print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective-codex")["size_bytes"])
+'; then
+        pass "image JSON records only Codex"
+    else
+        fail "image JSON records only Codex" "$HARNESS_ERR"
+    fi
+    if coop setup -y --image "$image" && coop images --json \
+        && printf '%s' "$HARNESS_OUT" | python3 -c '
+import json, sys
+images = json.load(sys.stdin)
+assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["codex"]
+'; then
+        pass "omitted setup selector preserves Codex-only image"
+    else
+        fail "omitted setup selector preserves Codex-only image" "$HARNESS_ERR"
+    fi
+    if coop_fails setup -y --image "$image" --agent claude \
+        && [[ "$HARNESS_ERR" == *"--rebuild"* ]]; then
+        pass "selection change requires explicit rebuild"
+    else
+        fail "selection change requires explicit rebuild" "$HARNESS_ERR"
+    fi
+
+    if coop up "$tmpdir/selective-ws" --name "$vm" --image "$image" --no-github --no-prompt; then
+        STARTED_INSTANCES+=("$vm")
+        pass "Codex-only VM boots with agent bootstrap"
+    else
+        fail "Codex-only VM boots with agent bootstrap" "$HARNESS_ERR"
+        return
+    fi
+    GUEST_INSTANCE="$vm"
+    if guest_exec test -x /usr/local/bin/codex \
+        && guest_exec test -x /usr/local/bin/codex-code-mode-host \
+        && guest_exec test -x /usr/local/bin/codex-account \
+        && guest_exec test -x /usr/bin/secret-tool; then
+        pass "Codex CLI, Code Mode host and account support are installed"
+    else
+        fail "Codex CLI, Code Mode host and account support are installed" "$(guest_stderr)"
+    fi
+    if guest_exec test ! -e /usr/local/bin/claude \
+        && guest_exec test ! -e /usr/local/bin/grok \
+        && guest_exec test ! -e /usr/local/bin/claude-yolo \
+        && guest_exec test ! -e /usr/local/bin/grok-yolo; then
+        pass "omitted agents have no managed binaries or shortcuts"
+    else
+        fail "omitted agents have no managed binaries or shortcuts" "$(guest_stderr)"
+    fi
+    if coop status "$vm" --json && printf '%s' "$HARNESS_OUT" | python3 -c '
+import json, sys
+assert json.load(sys.stdin)["agents"] == ["codex"]
+'; then
+        pass "VM status records only Codex"
+    else
+        fail "VM status records only Codex" "$HARNESS_ERR"
+    fi
+    if coop_fails claude "$vm" && [[ "$HARNESS_ERR" == *"does not include"* ]]; then
+        pass "Claude launch rejects unavailable agent"
+    else
+        fail "Claude launch rejects unavailable agent" "$HARNESS_ERR"
+    fi
+    if coop_fails agent update "$vm" --agent claude \
+        && [[ "$HARNESS_ERR" == *"does not include"* ]]; then
+        pass "agent update rejects unavailable agent before updates"
+    else
+        fail "agent update rejects unavailable agent before updates" "$HARNESS_ERR"
+    fi
+    if coop_fails proxy setup --vm "$vm" --anthropic \
+        && [[ "$HARNESS_ERR" == *"does not include"* ]]; then
+        pass "proxy setup rejects unavailable provider before credential prompt"
+    else
+        fail "proxy setup rejects unavailable provider before credential prompt" "$HARNESS_ERR"
+    fi
+    if coop proxy status --vm "$vm" \
+        && [[ "$HARNESS_OUT" =~ anthropic[[:space:]]+unavailable[[:space:]]in[[:space:]]this[[:space:]]image ]] \
+        && [[ "$HARNESS_OUT" =~ openai[[:space:]]+(off|default|override) ]]; then
+        pass "proxy status marks Anthropic unavailable and OpenAI available"
+    else
+        fail "proxy status marks Anthropic unavailable and OpenAI available" "$HARNESS_OUT $HARNESS_ERR"
+    fi
+    if coop stop "$vm" && coop start "$vm" --no-agents \
+        && guest_exec test -x /usr/local/bin/codex \
+        && guest_exec test ! -e /usr/local/bin/claude; then
+        pass "Codex-only VM survives stop and restart"
+    else
+        fail "Codex-only VM survives stop and restart" "$HARNESS_ERR"
+    fi
+    if coop destroy "$vm"; then
+        pass "Codex-only VM cleanup"
+    else
+        fail "Codex-only VM cleanup" "$HARNESS_ERR"
+    fi
+    unset GUEST_INSTANCE
+}
 
 test_up_creates_primary_instance() {
     echo ""
@@ -696,6 +956,28 @@ EOF
         fi
     fi
 
+    # The explicit name reaches the backend consumer unchanged. This checks
+    # more than constructor validation: Lima must create its prefixed VM, and
+    # Firecracker must boot with the matching guest hostname.
+    if [[ "$(uname -s)" == Darwin ]]; then
+        if limactl list --json | python3 -c \
+            'import json, sys; assert any(json.loads(line).get("name") == sys.argv[1] for line in sys.stdin if line.strip())' \
+            "coop-$INSTANCE"; then
+            pass "portable name reaches Lima instance"
+        else
+            fail "portable name reaches Lima instance" "expected prefixed VM name"
+        fi
+    else
+        local guest_name
+        guest_name=$(guest_exec hostname) || guest_name=""
+        if [[ "$guest_name" == "coop-$INSTANCE" ]]; then
+            pass "portable name reaches Firecracker guest hostname"
+        else
+            fail "portable name reaches Firecracker guest hostname" \
+                "expected the coop-derived hostname"
+        fi
+    fi
+
     if [[ "$(uname -s)" == Linux ]]; then
         local instance_state="$HOME/.coop/instances/$INSTANCE/instance.json"
         if grep -q '"firecracker_control": "vsock"' "$instance_state"; then
@@ -703,6 +985,94 @@ EOF
         else
             fail "new opt-in Firecracker instance persists vsock control mode" \
                 "state: $(cat "$instance_state" 2>/dev/null)"
+        fi
+
+        local firecracker_pid service_unit service_pid service_cgroup
+        firecracker_pid=$(cat "$HOME/.coop/instances/$INSTANCE/firecracker.pid" 2>/dev/null || true)
+        service_unit=$(systemctl whoami "$firecracker_pid" 2>/dev/null || true)
+        service_pid=$(systemctl show --property=MainPID --value "$service_unit" 2>/dev/null || true)
+        service_cgroup=$(systemctl show --property=ControlGroup --value "$service_unit" 2>/dev/null || true)
+        if [[ "$firecracker_pid" =~ ^[1-9][0-9]*$ \
+            && "$service_unit" == coop-vmm-*.service \
+            && "$service_pid" == "$firecracker_pid" \
+            && "$service_cgroup" == "/system.slice/$service_unit" ]] \
+            && grep -Fq "$service_cgroup" "/proc/$firecracker_pid/cgroup"; then
+            pass "Firecracker PID belongs to its systemd service and cgroup"
+        else
+            fail "Firecracker PID belongs to its systemd service and cgroup" \
+                "unit=$service_unit pid=$service_pid cgroup=$service_cgroup"
+        fi
+        local journal_policy
+        journal_policy=$(systemctl show \
+            --property=StandardOutput,StandardError,LogRateLimitIntervalUSec,LogRateLimitBurst \
+            "$service_unit" 2>/dev/null || true)
+        if [[ "$journal_policy" == *"StandardOutput=journal"* \
+            && "$journal_policy" == *"StandardError=journal"* \
+            && "$journal_policy" == *"LogRateLimitIntervalUSec=30s"* \
+            && "$journal_policy" == *"LogRateLimitBurst=1000"* ]]; then
+            pass "supervised VMM output uses rate-limited journald streams"
+        else
+            fail "supervised VMM output uses rate-limited journald streams" \
+                "systemd output policy differs from the launch contract"
+        fi
+
+        local jail_root="" host_uid vmm_uid vmm_gid vmm_groups vmm_caps vmm_bounding vmm_nnp vmm_seccomp
+        host_uid=$(id -u)
+        if [[ "$service_unit" =~ ^coop-vmm-[0-9]+-([0-9a-f]{64})-([0-9a-f]{32})\.service$ ]]; then
+            jail_root="/var/lib/coop/j/$host_uid/firecracker/${BASH_REMATCH[1]:0:16}-${BASH_REMATCH[2]}/root"
+        fi
+        vmm_uid=$(sudo awk '/^Uid:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_gid=$(sudo awk '/^Gid:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_groups=$(sudo awk '/^Groups:/ {$1=""; gsub(/[[:space:]]/, ""); print}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_caps=$(sudo awk '/^CapEff:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_bounding=$(sudo awk '/^CapBnd:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_nnp=$(sudo awk '/^NoNewPrivs:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        vmm_seccomp=$(sudo awk '/^Seccomp:/ {print $2}' "/proc/$firecracker_pid/status" 2>/dev/null || true)
+        local cap_net_admin=-1
+        if [[ "$vmm_bounding" =~ ^[0-9a-fA-F]+$ ]]; then
+            cap_net_admin=$((16#$vmm_bounding & (1 << 12)))
+        fi
+        if [[ "$vmm_uid" =~ ^[1-9][0-9]*$ \
+            && "$vmm_uid" == "$vmm_gid" \
+            && "$vmm_uid" != "$host_uid" \
+            && -z "$vmm_groups" \
+            && "$vmm_caps" == 0000000000000000 \
+            && "$vmm_nnp" == 1 \
+            && "$vmm_seccomp" == 2 \
+            && "$cap_net_admin" == 0 ]]; then
+            pass "jailed VMM runs as an unprivileged identity without groups or capabilities and with seccomp"
+        else
+            fail "jailed VMM runs as an unprivileged identity without groups or capabilities and with seccomp" \
+                "uid=$vmm_uid gid=$vmm_gid groups=$vmm_groups caps=$vmm_caps bounding=$vmm_bounding nnp=$vmm_nnp seccomp=$vmm_seccomp"
+        fi
+        if [[ -d "$jail_root" \
+            && "$(sudo stat -Lc '%d:%i' "/proc/$firecracker_pid/root" 2>/dev/null)" == "$(sudo stat -Lc '%d:%i' "$jail_root" 2>/dev/null)" \
+            && "$(sudo stat -Lc '%d:%i' "/proc/$firecracker_pid/root/rootfs.ext4" 2>/dev/null)" == "$(stat -Lc '%d:%i' "$HOME/.coop/instances/$INSTANCE/rootfs.ext4" 2>/dev/null)" \
+            && -f "$jail_root/kernel" \
+            && ! -e "$jail_root/etc/shadow" \
+            && ! -e "$jail_root/var/lib/coop" ]]; then
+            pass "jailed VMM root and disk binding exclude host and peer files"
+        else
+            fail "jailed VMM root and disk binding exclude host and peer files" "jail_root=$jail_root"
+        fi
+        local all_threads_filtered=true task_status
+        for task_status in /proc/"$firecracker_pid"/task/*/status; do
+            if [[ "$(sudo awk '/^Seccomp:/ {print $2}' "$task_status" 2>/dev/null)" != 2 ]]; then
+                all_threads_filtered=false
+            fi
+        done
+        if [[ "$all_threads_filtered" == true ]]; then
+            pass "Firecracker applies seccomp to every observed VMM thread"
+        else
+            fail "Firecracker applies seccomp to every observed VMM thread"
+        fi
+        local instance_index tap_owner
+        instance_index=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' "$instance_state")
+        tap_owner=$(ip tuntap show dev "tap${instance_index}" 2>/dev/null || true)
+        if [[ "$tap_owner" == *"user $vmm_uid"* ]]; then
+            pass "persistent TAP is owned by the jailed VMM identity"
+        else
+            fail "persistent TAP is owned by the jailed VMM identity" "tap=$tap_owner uid=$vmm_uid"
         fi
     fi
 
@@ -726,6 +1096,214 @@ EOF
     else
         fail "up ignores discovered devcontainer postStartCommand and postCreateCommand" \
             "marker exists or guest check failed: $(guest_stderr)"
+    fi
+}
+
+test_firecracker_rejects_pid_outside_service_cgroup() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    echo ""
+    echo "=== Phase: mismatched Firecracker service cgroup ==="
+
+    local pid unit group child
+    pid=$(cat "$HOME/.coop/instances/$INSTANCE/firecracker.pid" 2>/dev/null || true)
+    unit=$(systemctl whoami "$pid" 2>/dev/null || true)
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ || "$unit" != coop-vmm-*.service ]]; then
+        fail "mismatched cgroup fixture has a supervised Firecracker PID"
+        return
+    fi
+    group="/sys/fs/cgroup/system.slice/$unit"
+    child="$group/coop-test-mismatch"
+    if ! sudo -n mkdir "$child"; then
+        fail "create child cgroup for Firecracker identity check"
+        return
+    fi
+    if ! printf '%s\n' "$pid" | sudo -n tee "$child/cgroup.procs" >/dev/null; then
+        fail "move Firecracker PID into child cgroup"
+        sudo -n rmdir "$child" 2>/dev/null || true
+        return
+    fi
+
+    if [[ "$(cat "/proc/$pid/cgroup" 2>/dev/null)" != "0::/system.slice/$unit/coop-test-mismatch" ]]; then
+        fail "mismatched cgroup fixture moved the Firecracker PID"
+    elif coop_fails status "$INSTANCE" \
+        && [[ "$HARNESS_ERR" == *"outside its systemd cgroup"* ]]; then
+        pass "status rejects a Firecracker PID outside its service cgroup"
+    else
+        fail "status rejects a Firecracker PID outside its service cgroup" \
+            "status succeeded or failed for a different reason"
+    fi
+
+    if ! printf '%s\n' "$pid" | sudo -n tee "$group/cgroup.procs" >/dev/null \
+        || ! sudo -n rmdir "$child"; then
+        fail "restore Firecracker PID to its service cgroup"
+        return
+    fi
+    if coop status "$INSTANCE"; then
+        pass "status succeeds after restoring the Firecracker service cgroup"
+    else
+        fail "status succeeds after restoring the Firecracker service cgroup" \
+            "stderr: $HARNESS_ERR"
+    fi
+}
+
+test_failed_firecracker_exec_preserves_disk_and_cleans_tap() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    echo ""
+    echo "=== Phase: failed Firecracker boot cleanup ==="
+
+    local failed_name="${INSTANCE}-bad-kernel"
+    local failed_ws="$tmpdir/bad-kernel-ws"
+    local failed_cfg="$tmpdir/bad-kernel.toml"
+    local bad_kernel="$tmpdir/not-a-kernel"
+    mkdir -p "$failed_ws"
+    printf 'not a kernel\n' > "$bad_kernel"
+    cat > "$failed_cfg" <<EOF
+[grok]
+config_dir = false
+[vm]
+firecracker_control = "vsock"
+kernel_path = "$bad_kernel"
+EOF
+    if ! coop up "$failed_ws" --name "$failed_name" --no-agents; then
+        fail "prepare stopped instance for failed boot" "$HARNESS_ERR"
+        if [[ -d "$HOME/.coop/instances/$failed_name" ]]; then
+            STARTED_INSTANCES+=("$failed_name")
+        fi
+        return
+    fi
+    STARTED_INSTANCES+=("$failed_name")
+    if ! coop stop "$failed_name"; then
+        fail "prepare stopped instance for failed boot" "$HARNESS_ERR"
+        return
+    fi
+    local failed_dir="$HOME/.coop/instances/$failed_name"
+    local runtime_state="$failed_dir/firecracker.runtime.json"
+    local disk_identity
+    disk_identity=$(stat -Lc '%d:%i' "$failed_dir/rootfs.ext4")
+    local config_before
+    config_before=$(sha256sum "$failed_dir/vm_config.json" | cut -d' ' -f1)
+    local failed_index
+    failed_index=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' "$failed_dir/instance.json")
+    printf '%s\n' '{"version":2,"launcher":"jailer"}' > "$runtime_state"
+    if coop start "$failed_name" --no-agents; then
+        fail "unknown Firecracker runtime version blocks launch" "start unexpectedly succeeded"
+    elif [[ "$HARNESS_ERR" == *"Unsupported Firecracker runtime state"* \
+        && ! -e "$failed_dir/firecracker.pid" \
+        && "$(stat -Lc '%d:%i' "$failed_dir/rootfs.ext4")" == "$disk_identity" \
+        && "$(sha256sum "$failed_dir/vm_config.json" | cut -d' ' -f1)" == "$config_before" \
+        && ! -e "/sys/class/net/tap${failed_index}" ]]; then
+        pass "unknown Firecracker runtime version blocks launch before config or TAP changes"
+    else
+        fail "unknown Firecracker runtime version blocks launch" "$HARNESS_ERR"
+    fi
+    rm -f "$runtime_state" # Model a stopped instance created before jailed launch.
+    local broken_bridge_cfg="$tmpdir/broken-bridge.toml"
+    cp "$SUITE_CONFIG" "$broken_bridge_cfg"
+    printf '\n[network.host_tools]\nbridge = "/bin/false"\n' >> "$broken_bridge_cfg"
+    if coop --config "$broken_bridge_cfg" start "$failed_name" --no-agents; then
+        fail "partial TAP setup rolls back on stopped restart" "start unexpectedly succeeded"
+    elif [[ "$HARNESS_ERR" == *"Failed to isolate TAP"* \
+        && ! -e "/sys/class/net/tap${failed_index}" \
+        && ! -e "$failed_dir/firecracker.pid" \
+        && "$(stat -Lc '%d:%i' "$failed_dir/rootfs.ext4")" == "$disk_identity" ]]; then
+        pass "partial TAP setup rolls back on stopped restart"
+    else
+        fail "partial TAP setup rolls back on stopped restart" "$HARNESS_ERR"
+    fi
+    if coop --config "$failed_cfg" start "$failed_name" --no-agents; then
+        fail "invalid kernel fails after Firecracker service exec" "start unexpectedly succeeded"
+    elif [[ "$HARNESS_ERR" == *"Firecracker VMM exited"* ]]; then
+        pass "invalid kernel fails after Firecracker service exec"
+    else
+        fail "invalid kernel fails after Firecracker service exec" "$HARNESS_ERR"
+    fi
+    printf 'not json\n' > "$failed_dir/web-editor.json"
+    if coop logs "$failed_name" \
+        && [[ -n "$HARNESS_OUT" \
+        && "$HARNESS_OUT" != *"Could not save the stopped Firecracker journal"* \
+        && "$(cat "$failed_dir/web-editor.json")" == 'not json' ]]; then
+        pass "stopped Firecracker VM exposes its saved boot diagnostics through coop logs"
+    else
+        fail "stopped Firecracker VM exposes its saved boot diagnostics through coop logs" "$HARNESS_ERR"
+    fi
+    rm -f "$failed_dir/web-editor.json"
+
+    if [[ -f "$failed_dir/rootfs.ext4" && ! -e "$failed_dir/firecracker.pid" \
+        && "$(stat -Lc '%d:%i' "$failed_dir/rootfs.ext4")" == "$disk_identity" \
+        && "$(jq -r '.version | tostring' "$runtime_state" 2>/dev/null)" == 1 \
+        && "$(jq -r '.launcher' "$runtime_state" 2>/dev/null)" == jailer ]]; then
+        pass "failed Firecracker boot retains disk and publishes atomic jailed state"
+    else
+        fail "failed Firecracker boot retains disk and publishes atomic jailed state"
+    fi
+    if [[ -f "$failed_dir/instance.json" ]]; then
+        if ! ip link show "tap${failed_index}" >/dev/null 2>&1; then
+            pass "failed Firecracker boot removes its TAP after confirmed exit"
+        else
+            fail "failed Firecracker boot removes its TAP after confirmed exit"
+        fi
+    fi
+
+    if coop start "$failed_name" --no-agents; then
+        pass "failed Firecracker boot retries with the preserved disk"
+        if ! coop stop "$failed_name"; then
+            fail "stop retried Firecracker instance" "$HARNESS_ERR"
+        fi
+    else
+        fail "failed Firecracker boot retries with the preserved disk" "$HARNESS_ERR"
+    fi
+    if coop destroy "$failed_name"; then
+        untrack_instance "$failed_name"
+    else
+        fail "destroy failed-boot instance" "$HARNESS_ERR"
+    fi
+}
+
+test_abrupt_launcher_exit_keeps_supervised_vm_manageable() {
+    [[ "$(uname -s)" == Linux ]] || return 0
+    echo ""
+    echo "=== Phase: abrupt launcher exit ==="
+
+    local abrupt_name="${INSTANCE}-abrupt"
+    local abrupt_ws="$tmpdir/abrupt-ws"
+    local abrupt_dir="$HOME/.coop/instances/$abrupt_name"
+    mkdir -p "$abrupt_ws"
+    "$BINARY" --config "$SUITE_CONFIG" up "$abrupt_ws" --name "$abrupt_name" --no-agents \
+        > "$tmpdir/abrupt-launch.log" 2>&1 &
+    local launcher_pid=$!
+    local vmm_pid="" service_unit=""
+    for _ in {1..600}; do
+        vmm_pid=$(cat "$abrupt_dir/firecracker.pid" 2>/dev/null || true)
+        if [[ "$vmm_pid" =~ ^[1-9][0-9]*$ ]]; then
+            service_unit=$(systemctl whoami "$vmm_pid" 2>/dev/null || true)
+            [[ "$service_unit" == coop-vmm-*.service ]] && break
+        fi
+        if ! kill -0 "$launcher_pid" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    if [[ "$service_unit" != coop-vmm-*.service ]]; then
+        fail "launcher reaches a supervised Firecracker service" "service=$service_unit"
+        kill -TERM "$launcher_pid" 2>/dev/null || true
+        wait "$launcher_pid" 2>/dev/null || true
+        coop destroy "$abrupt_name" || true
+        return
+    fi
+    kill -KILL "$launcher_pid" 2>/dev/null || true
+    wait "$launcher_pid" 2>/dev/null || true
+    STARTED_INSTANCES+=("$abrupt_name")
+    if coop status "$abrupt_name" \
+        && [[ "$HARNESS_OUT" == *"Service: $service_unit"* ]] \
+        && [[ -f "$abrupt_dir/rootfs.ext4" ]]; then
+        pass "supervised VMM survives launcher SIGKILL with its disk"
+    else
+        fail "supervised VMM survives launcher SIGKILL with its disk" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
+    if coop stop "$abrupt_name" && coop destroy "$abrupt_name"; then
+        pass "coop stops and destroys VMM after launcher SIGKILL"
+        untrack_instance "$abrupt_name"
+    else
+        fail "coop stops and destroys VMM after launcher SIGKILL" "$HARNESS_ERR"
     fi
 }
 
@@ -862,12 +1440,15 @@ test_status_running() {
         fi
     fi
 
-    # Multi-instance list: compact summary with valid percentages
-    # Format: "load=X.XX mem=NN% disk=NN%"
+    # The final two columns of the running row are memory and disk usage.
     if coop status; then
-        local mem_pct disk_pct
-        mem_pct=$(echo "$HARNESS_OUT" | sed -n 's/.*mem=\([0-9][0-9]*\)%.*/\1/p' | head -1)
-        disk_pct=$(echo "$HARNESS_OUT" | sed -n 's/.*disk=\([0-9][0-9]*\)%.*/\1/p' | head -1)
+        local mem_pct="" disk_pct="" usage
+        usage=$(sed -n '/^Running$/,/^Stopped$/p' <<<"$HARNESS_OUT" |
+            awk -v name="$INSTANCE" 'NF >= 5 && ($1 "") == (name "") { print $(NF-1), $NF }')
+        if [[ "$usage" =~ ^([0-9]+)%[[:space:]]+([0-9]+)%$ ]]; then
+            mem_pct=${BASH_REMATCH[1]}
+            disk_pct=${BASH_REMATCH[2]}
+        fi
         if [[ -n "$mem_pct" && "$mem_pct" -le 100 && -n "$disk_pct" && "$disk_pct" -le 100 ]]; then
             pass "status list shows resource summary (mem=${mem_pct}% disk=${disk_pct}%)"
         else
@@ -888,31 +1469,20 @@ test_list_running() {
         fail "list exits 0" "exit code: $?"
     fi
 
-    if echo "$HARNESS_OUT" | grep -q "^NAME *STATE"; then
-        pass "list prints NAME/STATE header"
+    if echo "$HARNESS_OUT" | grep -qE "^NAME +NETWORK\$"; then
+        pass "list prints NAME/NETWORK header"
     else
-        fail "list prints NAME/STATE header" "got: $HARNESS_OUT"
+        fail "list prints NAME/NETWORK header" "got: $HARNESS_OUT"
     fi
 
     local expected_network="open"
     if [[ "$(uname -s)" == "Darwin" ]]; then
         expected_network="n/a"
     fi
-    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running +${expected_network}\$"; then
+    if echo "$HARNESS_OUT" | sed -n '/^Running$/,/^Stopped$/p' | grep -qE "^${INSTANCE} +${expected_network}\$"; then
         pass "list shows instance as running"
     else
         fail "list shows instance as running" "got: $HARNESS_OUT"
-    fi
-
-    # `ls` alias resolves to the same command.
-    if coop ls; then
-        if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +running +${expected_network}\$"; then
-            pass "ls alias prints same output"
-        else
-            fail "ls alias prints same output" "got: $HARNESS_OUT"
-        fi
-    else
-        fail "ls alias exits 0" "exit code: $?"
     fi
 
     # JSON output: parseable array with the running instance.
@@ -943,7 +1513,7 @@ test_auto_resolve_running() {
     # Skip if other instances exist (pre-existing state from outside test).
 
     local running_count
-    running_count=$(RUST_LOG=off "$BINARY" status 2>/dev/null | grep -c "running" || true)
+    running_count=$(RUST_LOG=off "$BINARY" list --json 2>/dev/null | grep -c '"state": "running"' || true)
 
     if [[ "$running_count" -ne 1 ]]; then
         skip "shell auto-resolves single running instance" "$running_count running (need exactly 1)"
@@ -994,6 +1564,16 @@ test_shell_connectivity() {
     else
         fail "shell command output correct" "got: $output"
     fi
+
+    if output=$(printf 'coop-stdin-sentinel\n' | guest_exec sh -c 'IFS= read -r line; printf "%s" "$line"'); then
+        if [[ "$output" == "coop-stdin-sentinel" ]]; then
+            pass "shell command forwards piped stdin"
+        else
+            fail "shell command forwards piped stdin" "got: $output"
+        fi
+    else
+        fail "shell command forwards piped stdin" "stderr: $(guest_stderr)"
+    fi
 }
 
 test_firecracker_vsock_transport() {
@@ -1038,22 +1618,6 @@ test_firecracker_vsock_transport() {
     else
         fail "OpenSSH reaches the guest through the Rust vsock ProxyCommand" \
             "$(cat "$tmpdir/vsock-ssh-stderr" 2>/dev/null)"
-    fi
-}
-
-test_ssh_alias() {
-    echo ""
-    echo "=== Phase: ssh alias (backward compat) ==="
-
-    local output
-    if output=$(RUST_LOG=off "$BINARY" ssh "$INSTANCE" -- echo "alias-ok" 2>/dev/null); then
-        if echo "$output" | grep -q "alias-ok"; then
-            pass "ssh alias works as shell"
-        else
-            fail "ssh alias works as shell" "got: $output"
-        fi
-    else
-        fail "ssh alias works as shell" "exit code: $?"
     fi
 }
 
@@ -1117,7 +1681,7 @@ test_ssh_config() {
 
 # Exercises the host-side half of `coop editor` against a live VM. Stub editor
 # CLIs make the phase hermetic (no GUI is opened) while still pinning the argv
-# contract, Zed URL encoding, the legacy `vscode` alias, and SSH-config setup.
+# contract for VS Code and Zed, URL encoding, and SSH-config setup.
 test_editor() {
     echo ""
     echo "=== Phase: editor launch ==="
@@ -1178,22 +1742,19 @@ STUB
         fail "editor auto-detection tries VS Code first" "got: $editor_argv"
     fi
 
-    # `vscode` remains a public compatibility alias for `editor`. Pin the real
-    # dispatch path, not only clap parsing, and check the VS Code Remote-SSH
-    # argv shape expected by the extension.
     : >"$editor_log"
     if COOP_TEST_EDITOR_LOG="$editor_log" PATH="$editor_dir:$PATH" \
-        coop vscode "$INSTANCE" --editor code --project /workspace/legacy; then
-        pass "vscode compatibility alias exits 0"
+        coop editor "$INSTANCE" --editor code --project /workspace/code; then
+        pass "editor --editor code exits 0"
     else
-        fail "vscode compatibility alias exits 0" "stderr: $HARNESS_ERR"
+        fail "editor --editor code exits 0" "stderr: $HARNESS_ERR"
     fi
 
     editor_argv=$(cat "$editor_log" 2>/dev/null)
-    if [[ "$editor_argv" == $'--remote\nssh-remote+coop-'"$INSTANCE"$'\n/workspace/legacy' ]]; then
-        pass "vscode alias passes the VS Code Remote-SSH arguments"
+    if [[ "$editor_argv" == $'--remote\nssh-remote+coop-'"$INSTANCE"$'\n/workspace/code' ]]; then
+        pass "editor --editor code passes the VS Code Remote-SSH arguments"
     else
-        fail "vscode alias passes the VS Code Remote-SSH arguments" "got: $editor_argv"
+        fail "editor --editor code passes the VS Code Remote-SSH arguments" "got: $editor_argv"
     fi
 
     # Leave the SSH config in the same clean state this phase inherited from
@@ -1228,14 +1789,57 @@ test_exec() {
         fail "exec captures stdout" "got: $output"
     fi
 
-    # Verify non-zero exit code propagates
-    local rc=0
-    coop_exec false || rc=$?
-    if [[ $rc -ne 0 ]]; then
-        pass "exec propagates non-zero exit code"
+    local stream_stdout="$tmpdir/exec-stream-stdout"
+    local stream_done="$tmpdir/exec-stream-done"
+    : >"$tmpdir/guest_stderr"
+    (
+        local stream_rc=0
+        coop_exec sh -c \
+            'printf "stdout-before-exit\n"; printf "stderr-before-exit\n" >&2; sleep 5' \
+            >"$stream_stdout" || stream_rc=$?
+        printf '%s\n' "$stream_rc" >"$stream_done"
+    ) &
+    local stream_pid=$!
+    local streamed=0
+    local attempt
+    for attempt in {1..40}; do
+        if grep -qF "stdout-before-exit" "$stream_stdout" \
+                && grep -qF "stderr-before-exit" "$tmpdir/guest_stderr" \
+                && [[ ! -e "$stream_done" ]]; then
+            streamed=1
+            break
+        fi
+        sleep 0.1
+    done
+    local stream_status=0
+    wait "$stream_pid" || stream_status=$?
+    if [[ "$streamed" -eq 1 && "$stream_status" -eq 0 && -f "$stream_done" && "$(cat "$stream_done")" == 0 ]]; then
+        pass "exec streams stdout and stderr before guest exit"
     else
-        fail "exec propagates non-zero exit code" "expected non-zero, got 0"
+        fail "exec streams stdout and stderr before guest exit" \
+            "stdout: $(cat "$stream_stdout"); stderr: $(guest_stderr)"
     fi
+
+    if output=$(printf 'must-not-reach-guest\n' | coop_exec cat); then
+        if [[ -z "$output" ]]; then
+            pass "exec closes stdin"
+        else
+            fail "exec closes stdin" "guest received: $output"
+        fi
+    else
+        fail "exec closes stdin" "stderr: $(guest_stderr)"
+    fi
+
+    local runner rc
+    for runner in coop_exec guest_exec; do
+        rc=0
+        "$runner" sh -c 'exit 42' || rc=$?
+        if [[ $rc -eq 42 ]]; then
+            pass "$runner preserves guest exit status"
+        else
+            fail "$runner preserves guest exit status" "expected 42, got $rc"
+        fi
+    done
 }
 
 test_claude_bin_path() {
@@ -1605,6 +2209,58 @@ test_claude_onboarding_seed() {
     fi
 }
 
+check_codex_code_mode_host() {
+    if coop_exec bash -o pipefail -c '
+        host=/usr/local/bin/codex-code-mode-host
+
+        # Codex 0.172 speaks HTTP/2 over stdio. Require an ACK to our SETTINGS;
+        # the initial server SETTINGS alone only proves that the host started.
+        http2_output=$(printf "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\4\0\0\0\0\0" |
+            timeout 10 "$host" --listen stdio 2>/dev/null | od -An -v -tu1) || exit $?
+        bytes=($http2_output)
+        offset=0 settings=0 acknowledged=0 count=${#bytes[@]}
+        while (( offset + 9 <= count )); do
+            length=$((bytes[offset] * 65536 + bytes[offset + 1] * 256 + bytes[offset + 2]))
+            (( offset + 9 + length <= count )) || exit 1
+            kind=${bytes[offset + 3]}
+            flags=${bytes[offset + 4]}
+            stream=$((bytes[offset + 5] + bytes[offset + 6] + bytes[offset + 7] + bytes[offset + 8]))
+            offset=$((offset + 9))
+            if (( kind == 4 && stream == 0 )); then
+                if (( flags == 0 && length % 6 == 0 )); then
+                    settings=1
+                elif (( flags == 1 && length == 0 && settings == 1 )); then
+                    acknowledged=1
+                fi
+            fi
+            offset=$((offset + length))
+        done
+        (( offset == count && settings == 1 && acknowledged == 1 ))
+    ' >/dev/null; then
+        pass "Codex Code Mode host completes a stdio handshake"
+        return
+    fi
+
+    # Older installed images use a length-prefixed JSON hello.
+    if coop_exec bash -o pipefail -c '
+        host=/usr/local/bin/codex-code-mode-host
+        hello="{\"type\":\"connection/hello\",\"supportedVersions\":[1],\"requiredCapabilities\":[],\"optionalCapabilities\":[]}"
+        if printf "\147\000\000\000%s" "$hello" |
+            timeout 10 "$host" --listen stdio 2>/dev/null |
+            dd bs=1 skip=4 status=none |
+            grep -Eq "\"type\"[[:space:]]*:[[:space:]]*\"connection/ready\""; then
+            exit 0
+        fi
+        exit 1
+    ' >/dev/null; then
+        pass "Codex Code Mode host completes a stdio handshake"
+        return
+    fi
+
+    fail "Codex Code Mode host completes a stdio handshake" \
+        "Neither HTTP/2 nor legacy handshake probe succeeded"
+}
+
 check_native_codex() {
     local guest_home launcher native_host version codex_path host_path
     guest_home=$(guest_exec printenv HOME)
@@ -1632,19 +2288,7 @@ check_native_codex() {
             "output: $version; stderr: $(guest_stderr)"
     fi
 
-    # The Code Mode protocol uses a little-endian length-prefixed JSON frame.
-    # A successful hello must return connection/ready; an exit-zero stub cannot.
-    if coop_exec bash -o pipefail -c '
-        hello='"'"'{"type":"connection/hello","supportedVersions":[1],"requiredCapabilities":[],"optionalCapabilities":[]}'"'"'
-        printf "\147\000\000\000%s" "$hello" |
-            timeout 10 /usr/local/bin/codex-code-mode-host --listen stdio |
-            dd bs=1 skip=4 status=none |
-            grep -Eq '"'"'"type"[[:space:]]*:[[:space:]]*"connection/ready"'"'"'
-    '; then
-        pass "Codex Code Mode host responds to stdio hello"
-    else
-        fail "Codex Code Mode host responds to stdio hello" "stderr: $(guest_stderr)"
-    fi
+    check_codex_code_mode_host
 
     codex_path=$(guest_exec readlink -f /usr/local/bin/codex)
     host_path=$(guest_exec readlink -f /usr/local/bin/codex-code-mode-host)
@@ -1940,6 +2584,56 @@ test_codex_sandbox_bypass() {
     fi
 }
 
+test_program_status() {
+    echo ""
+    echo "=== Phase: agent program status ==="
+
+    if _timeout 90 python3 - "$BINARY" "$SUITE_CONFIG" "$INSTANCE" \
+        2>"$tmpdir/program-status-stderr" <<'PYSTATUS'
+import errno
+import os
+import pty
+import sys
+
+binary, config, instance = sys.argv[1:]
+for agent, app, args, final in (
+    ("claude", "claude-code", ["--help"], "done"),
+    ("codex", "codex", ["--help"], "done"),
+    ("grok", "grok-build", ["--help"], "done"),
+    ("codex", "codex", ["--not-a-real-flag"], "error"),
+):
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execv(binary, [binary, "--config", config, agent, instance, "--", *args])
+    output = bytearray()
+    try:
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > 1_048_576:
+                raise RuntimeError(f"{agent} produced too much output")
+    finally:
+        os.close(master)
+    os.waitpid(pid, 0)
+    start = f"\x1b]7501;state=working:app={app}\x1b\\".encode()
+    end = f"\x1b]7501;state={final}:app={app}\x1b\\".encode()
+    if start not in output or end not in output or output.index(start) >= output.index(end):
+        raise AssertionError(f"{agent} {args}: missing or unordered OSC 7501 reports")
+PYSTATUS
+    then
+        pass "Claude, Codex, and Grok report agent session status through a PTY"
+    else
+        fail "agent session status through a PTY" "$(cat "$tmpdir/program-status-stderr")"
+    fi
+}
+
 seed_codex_update_config() {
     # shellcheck disable=SC2016 # Keep the config and its snapshot inside the guest.
     guest_exec sh -c '
@@ -1979,7 +2673,7 @@ check_codex_self_update() {
 }
 
 # `coop agent update` refreshes the in-guest agent binaries (issue #402).
-# `--check` is cheap and network-tolerant (the Codex latest-version lookup
+# `agent status` is cheap and network-tolerant (the Codex latest-version lookup
 # degrades to "unknown" on failure, so the command still exits 0). The actual
 # Codex reinstall downloads the release inside the guest, so it is gated behind
 # --full.
@@ -1987,16 +2681,16 @@ test_agent_update() {
     echo ""
     echo "=== Phase: agent update ==="
 
-    if coop agent update "$INSTANCE" --check; then
+    if coop agent status "$INSTANCE"; then
         if echo "$HARNESS_OUT" | grep -q "Claude Code" \
             && echo "$HARNESS_OUT" | grep -q "Codex" \
             && echo "$HARNESS_OUT" | grep -q "Grok Build"; then
-            pass "agent update --check reports all agents"
+            pass "agent status reports all agents"
         else
-            fail "agent update --check reports all agents" "out: $HARNESS_OUT"
+            fail "agent status reports all agents" "out: $HARNESS_OUT"
         fi
     else
-        fail "agent update --check exits 0" "exit: $? stderr: $HARNESS_ERR"
+        fail "agent status exits 0" "exit: $? stderr: $HARNESS_ERR"
     fi
 
     if [[ "$FULL" == "1" ]]; then
@@ -2005,10 +2699,10 @@ test_agent_update() {
             return
         fi
 
-        if coop agent update "$INSTANCE" --codex -y; then
-            pass "agent update --codex exits 0"
+        if coop agent update "$INSTANCE" --agent codex; then
+            pass "agent update --agent codex exits 0"
         else
-            fail "agent update --codex exits 0" "exit: $? stderr: $HARNESS_ERR"
+            fail "agent update --agent codex exits 0" "exit: $? stderr: $HARNESS_ERR"
         fi
 
         # The reinstall must leave an executable, correctly versioned binary.
@@ -2052,25 +2746,25 @@ test_agent_update() {
         # shellcheck disable=SC2016 # Expand HOME in the guest.
         guest_exec sh -c 'rm -f "$HOME/.codex/coop-update-config.expected"'
     else
-        skip "agent update --codex" "use --full; downloads the release in-guest"
+        skip "agent update --agent codex" "use --full; downloads the release in-guest"
     fi
 }
 
-# `coop agent update` requires a running VM; against a stopped instance it must
+# `coop agent status` requires a running VM; against a stopped instance it must
 # fail with the shared "not running" guidance and a non-zero exit (issue #402).
-test_agent_update_stopped() {
+test_agent_status_stopped() {
     echo ""
-    echo "=== Phase: agent update (stopped instance) ==="
+    echo "=== Phase: agent status (stopped instance) ==="
 
-    if coop_fails agent update "$INSTANCE" --check; then
+    if coop_fails agent status "$INSTANCE"; then
         if echo "$HARNESS_ERR" | grep -qi "not running"; then
-            pass "agent update on a stopped instance fails with 'not running'"
+            pass "agent status on a stopped instance fails with 'not running'"
         else
-            fail "agent update on a stopped instance fails with 'not running'" \
+            fail "agent status on a stopped instance fails with 'not running'" \
                 "stderr: $HARNESS_ERR"
         fi
     else
-        fail "agent update on a stopped instance exits non-zero" "out: $HARNESS_OUT"
+        fail "agent status on a stopped instance exits non-zero" "out: $HARNESS_OUT"
     fi
 }
 
@@ -2121,13 +2815,8 @@ except Exception:
     fi
 }
 
-# Verify that github = "pat" + a matching [github.pat] entry forwards the
-# configured token (a server-side dummy literal, never a real PAT) into
-# the guest for an instance whose workspace `origin` matches the entry.
-# Uses `--workspace` with a forged origin rather than `--git-repo` so the
-# test avoids a real network clone (post-#119 the clone path actively
-# uses the configured PAT, which a dummy literal can't satisfy). Runs in
-# the --full bucket because it boots a fresh VM.
+# Verify that a matching origin cannot authorize a PAT, while a VM binding
+# selects an entry independently of origin mutations and survives restart.
 test_github_pat_forwarding() {
     echo ""
     echo "=== Phase: github pat-mode token forwarding ==="
@@ -2181,12 +2870,10 @@ CFGEOF
         fail "pat: github status runs cleanly" "$(cat "$tmpdir/pat-status.out")"
     fi
 
-    # Step 3: boot a VM with --workspace pointing at a local repo whose
-    # `origin` is forged to the configured slug. `detect_instance_repo`
-    # runs `git remote get-url origin` against the host workspace path on
-    # follow-up commands, so `exec` resolves the slug, looks up the PAT
-    # entry, and forwards the sentinel as GITHUB_TOKEN — exercising the
-    # post-#119 PAT resolution without a real network clone or a real PAT.
+    # Step 3: a matching origin remains only a suggestion. The post-start
+    # witness exercises the first credential-bearing session, and exec checks
+    # a later one. A live mount lets Lima mutate the host origin from inside
+    # the guest; Firecracker's copy transport is tested with a host edit.
     local ws_dir="$tmpdir/pat-workspace"
     mkdir -p "$ws_dir"
     (
@@ -2201,9 +2888,11 @@ CFGEOF
 
     if env -u GITHUB_TOKEN -u ANTHROPIC_API_KEY "$BINARY" --config "$cfg_file" up \
             "$ws_dir" \
+            --mount \
             --name "$pat_instance" \
             --no-agents \
             --no-prompt \
+            --post-start 'printf "%s" "${GITHUB_TOKEN:-absent}" > /tmp/pat-unbound-first-boot' \
             >"$tmpdir/pat-start.out" 2>&1; then
         STARTED_INSTANCES+=("$pat_instance")
         pass "pat: up with workspace whose origin matches the configured slug"
@@ -2217,10 +2906,11 @@ CFGEOF
     local pat_token_out
     pat_token_out=$(env -u GITHUB_TOKEN -u ANTHROPIC_API_KEY RUST_LOG=off \
         "$BINARY" --config "$cfg_file" exec "$pat_instance" -- printenv GITHUB_TOKEN 2>/dev/null) || true
-    if [[ "$pat_token_out" == *"$sentinel"* ]]; then
-        pass "pat: configured token forwarded to guest"
+    if [[ "$pat_token_out" == "" ]] && \
+        [[ "$(env -u GITHUB_TOKEN -u ANTHROPIC_API_KEY "$BINARY" --config "$cfg_file" exec "$pat_instance" -- cat /tmp/pat-unbound-first-boot 2>/dev/null)" == absent ]]; then
+        pass "pat: matching origin does not authorize first boot or exec"
     else
-        fail "pat: configured token forwarded to guest" "got: ${pat_token_out:-empty}"
+        fail "pat: matching origin does not authorize first boot or exec" "unexpected token"
     fi
 
     # Select a different existing entry, independent of the workspace origin.
@@ -2248,6 +2938,23 @@ CFGEOF
         pass "pat: assign existing entry while stopped and restart"
     else
         fail "pat: assign existing entry while stopped and restart"
+    fi
+    local changed_origin="https://github.com/other/changed.git"
+    if [[ "$(uname -s)" == Darwin ]]; then
+        if pat_cmd exec "$pat_instance" -- git -C /workspace remote set-url origin "$changed_origin" &&
+            [[ "$(git -C "$ws_dir" remote get-url origin)" == "$changed_origin" ]]; then
+            pass "pat: guest changed mounted host origin"
+        else
+            fail "pat: guest changed mounted host origin"
+        fi
+    else
+        git -C "$ws_dir" remote set-url origin "$changed_origin"
+    fi
+    pat_token_out=$(pat_cmd exec "$pat_instance" -- sh -c 'printf "%s" "${GITHUB_TOKEN:-absent}"') || pat_token_out=failed
+    if [[ "$pat_token_out" == github_pat_ASSIGNED ]]; then
+        pass "pat: origin change cannot switch bound entry"
+    else
+        fail "pat: origin change cannot switch bound entry" "unexpected selection"
     fi
     local stage expected
     for stage in assigned parent-workspace rotated unassigned; do
@@ -2688,7 +3395,9 @@ test_logs() {
     fi
 
     # Logs should contain something (boot messages, kernel output, etc.)
-    if [[ -n "$HARNESS_OUT" ]]; then
+    if [[ "$(uname -s)" == Linux && -z "$HARNESS_OUT" ]]; then
+        fail "jailed Firecracker journal produces log output" "stdout was empty"
+    elif [[ -n "$HARNESS_OUT" ]]; then
         pass "logs produces output"
     else
         # Lima logs go to stderr, so check both
@@ -3311,13 +4020,14 @@ CFGEOF
 
         local boot_fail_cfg="$tmpdir/isolated-boot-fail-config.toml"
         cp "$new_cfg" "$boot_fail_cfg"
-        sed -i.bak '1i\
-firecracker_bin = "/bin/false"\
-' "$boot_fail_cfg"
+        local bad_kernel="$tmpdir/isolated-not-a-kernel"
+        printf 'not a kernel\n' > "$bad_kernel"
+        printf 'kernel_path = "%s"\n' "$bad_kernel" >> "$boot_fail_cfg"
         if coop --config "$boot_fail_cfg" network "$new_name" open --restart --no-agents; then
             fail "target VMM boot failure leaves requested mode stopped and cleaned" \
                 "transition unexpectedly succeeded"
-        elif grep -q '"firecracker_control": "vsock"' "$new_state" \
+        elif [[ "$HARNESS_ERR" == *"Firecracker"* && "$HARNESS_ERR" == *"exited"* ]] \
+            && grep -q '"firecracker_control": "vsock"' "$new_state" \
             && ! test -f "$HOME/.coop/instances/$new_name/firecracker.pid" \
             && ! ip link show "$new_tap" >/dev/null 2>&1; then
             pass "target VMM boot failure leaves requested mode stopped and cleaned"
@@ -3622,7 +4332,7 @@ PYEOF
     else
         fail "stopped legacy fixture has root-owned mode-0755 sockets and no PID"
     fi
-    if coop status && grep -qE "^${INSTANCE}[[:space:]]+stopped" <<<"$HARNESS_OUT"; then
+    if coop status && sed -n '/^Stopped$/,$p' <<<"$HARNESS_OUT" | grep -E "^${INSTANCE}[[:space:]]" >/dev/null; then
         pass "bare status reports old stopped VM with stale sockets"
     else
         fail "bare status reports old stopped VM with stale sockets" \
@@ -3712,9 +4422,30 @@ os.sync()
         fail "write guest disk changes before stop" "stderr: $(guest_stderr)"
         return
     fi
+    local service_unit=""
+    if [[ "$(uname -s)" == Linux ]]; then
+        local before_pid
+        before_pid=$(cat "$HOME/.coop/instances/$INSTANCE/firecracker.pid" 2>/dev/null || true)
+        service_unit=$(systemctl whoami "$before_pid" 2>/dev/null || true)
+        if [[ "$service_unit" != coop-vmm-*.service ]]; then
+            fail "stop fixture has a supervised Firecracker VMM" "unit=$service_unit"
+            return
+        fi
+    fi
     if ! coop stop "$INSTANCE"; then
         fail "stop after recent writes" "stderr: $HARNESS_ERR"
         return
+    fi
+    if [[ -n "$service_unit" ]]; then
+        local stopped_pid stopped_tasks
+        stopped_pid=$(systemctl show --property=MainPID --value "$service_unit" 2>/dev/null || true)
+        stopped_tasks=$(systemctl show --property=TasksCurrent --value "$service_unit" 2>/dev/null || true)
+        if [[ "$stopped_pid" == 0 && ( "$stopped_tasks" == 0 || "$stopped_tasks" == "[not set]" ) ]]; then
+            pass "stop reaps the Firecracker systemd service and cgroup"
+        else
+            fail "stop reaps the Firecracker systemd service and cgroup" \
+                "unit=$service_unit main_pid=$stopped_pid tasks=$stopped_tasks"
+        fi
     fi
     if ! coop start "$INSTANCE" --no-agents; then
         fail "restart after recent writes" "stderr: $HARNESS_ERR"
@@ -3739,8 +4470,26 @@ test_stop() {
     echo ""
     echo "=== Phase: stop ==="
 
-    local ip tap="" fc_pid="" socket_path="" socket_metadata="" exited=0
+    local ip tap="" fc_pid="" socket_path="" socket_metadata="" exited=0 vmm_uid=""
     if [[ "$(uname -s)" == Linux ]]; then
+        local serial_marker="COOP_JAILED_LOG_SNAPSHOT_MARKER"
+        if guest_exec sudo sh -c "printf '%s\\n' '$serial_marker' > /dev/ttyS0"; then
+            local marker_seen=false
+            for _ in {1..20}; do
+                if coop logs "$INSTANCE" && [[ "$HARNESS_OUT" == *"$serial_marker"* ]]; then
+                    marker_seen=true
+                    break
+                fi
+                sleep 0.25
+            done
+            if [[ "$marker_seen" == true ]]; then
+                pass "active jailed Firecracker logs include guest serial output"
+            else
+                fail "active jailed Firecracker logs include guest serial output" "$HARNESS_ERR"
+            fi
+        else
+            fail "write guest serial marker before stop" "$(guest_stderr)"
+        fi
         ip=$(guest_ip_of "$INSTANCE") || ip=""
         if [[ "$ip" =~ ^172\.16\.0\.([0-9]{1,3})$ ]] \
             && (( 10#${BASH_REMATCH[1]} >= 2 && 10#${BASH_REMATCH[1]} <= 254 )); then
@@ -3754,20 +4503,25 @@ test_stop() {
             fail "guest address identifies stop TAP" "unexpected guest IPv4 address: $ip"
         fi
 
-        # Firecracker runs without an API socket. Its base vsock socket is
-        # mode 0666 so coop can connect through the user-owned mode-0700
-        # instance directory. Kill the VMM without graceful cleanup so
-        # `coop stop` must recognize and remove the abandoned socket.
+        # Firecracker runs without an API socket. Coop bind-mounts its jailed
+        # base vsock socket inode into the private instance directory. Kill
+        # the VMM without graceful cleanup to test abandoned mount recovery.
         fc_pid=$(cat "$HOME/.coop/instances/$INSTANCE/firecracker.pid" 2>/dev/null || true)
+        vmm_uid=$(sudo awk '/^Uid:/ {print $2}' "/proc/$fc_pid/status" 2>/dev/null || true)
         instance_dir="$HOME/.coop/instances/$INSTANCE"
         socket_path="$HOME/.coop/instances/$INSTANCE/firecracker.socket"
         vsock_path="$HOME/.coop/instances/$INSTANCE/vsock.sock"
         directory_metadata=$(stat -c '%U:%a' "$instance_dir" 2>/dev/null || true)
-        vsock_metadata=$(stat -c '%U:%a' "$vsock_path" 2>/dev/null || true)
+        vsock_metadata=$(stat -c '%u:%a' "$vsock_path" 2>/dev/null || true)
+        jailed_socket_inode=$(sudo -n stat -Lc '%d:%i' "/proc/$fc_pid/root/vsock.sock" 2>/dev/null || true)
+        published_socket_inode=$(stat -Lc '%d:%i' "$vsock_path" 2>/dev/null || true)
         if [[ -n "$fc_pid" && ! -e "$socket_path" && -S "$vsock_path" \
             && "$directory_metadata" == "$(id -un):700" \
-            && "$vsock_metadata" == "root:666" ]]; then
-            pass "Firecracker has no API socket and contains vsock in the private instance directory"
+            && "$vsock_metadata" == "$vmm_uid:666" \
+            && -n "$jailed_socket_inode" \
+            && "$jailed_socket_inode" == "$published_socket_inode" ]] \
+            && mountpoint -q "$vsock_path"; then
+            pass "Firecracker has no API socket and pins the jailed vsock socket at the instance path"
             if sudo -n kill -9 "$fc_pid"; then
                 for _ in {1..50}; do
                     if ! sudo -n kill -0 "$fc_pid" 2>/dev/null; then
@@ -3777,16 +4531,16 @@ test_stop() {
                     sleep 0.1
                 done
                 if [[ "$exited" -eq 1 && -S "$vsock_path" ]]; then
-                    pass "unexpected Firecracker exit leaves a root-owned vsock socket"
+                    pass "unexpected Firecracker exit leaves the pinned vsock socket"
                 else
-                    fail "unexpected Firecracker exit leaves a root-owned vsock socket" \
+                    fail "unexpected Firecracker exit leaves the pinned vsock socket" \
                         "pid_alive=$(( 1 - exited )) socket_exists=$( [[ -S "$vsock_path" ]] && echo yes || echo no )"
                 fi
             else
                 fail "simulate unexpected Firecracker exit" "could not kill PID $fc_pid"
             fi
         else
-            fail "Firecracker stop fixture has no API and a private mode-0666 vsock socket" \
+            fail "Firecracker stop fixture has no API and a pinned mode-0666 vsock socket" \
                 "pid=${fc_pid:-<missing>} dir=${directory_metadata:-missing} api=$( [[ -e "$socket_path" ]] && echo present || echo absent ) vsock=${vsock_metadata:-missing}"
         fi
     fi
@@ -3795,6 +4549,20 @@ test_stop() {
         pass "stop exits 0"
     else
         fail "stop exits 0" "exit code: $?"
+    fi
+    if [[ "$(uname -s)" == Linux ]]; then
+        local saved_log="$HOME/.coop/instances/$INSTANCE/firecracker.log" saved_bytes
+        saved_bytes=$(stat -c %s "$saved_log" 2>/dev/null || echo 0)
+        if [[ -f "$saved_log" && "$saved_bytes" -gt 0 \
+            && "$saved_bytes" -le 16777216 ]] \
+            && grep -Fq -- "$serial_marker" "$saved_log" \
+            && coop logs "$INSTANCE" \
+            && [[ "$HARNESS_OUT" == *"$serial_marker"* ]]; then
+            pass "stopped VMM retains guest serial output in its bounded journal snapshot"
+        else
+            fail "stopped VMM retains guest serial output in its bounded journal snapshot" \
+                "saved log bytes=$saved_bytes"
+        fi
     fi
     if [[ -n "$tap" ]]; then
         if [[ -e "/sys/class/net/$tap" ]]; then
@@ -3840,7 +4608,7 @@ test_auto_resolve_stopped() {
     # Skip if other instances are running (pre-existing state).
 
     local running_count
-    running_count=$(RUST_LOG=off "$BINARY" status 2>/dev/null | grep -c "running" || true)
+    running_count=$(RUST_LOG=off "$BINARY" list --json 2>/dev/null | grep -c '"state": "running"' || true)
 
     if [[ "$running_count" -gt 0 ]]; then
         skip "shell rejects when only stopped instances exist" "$running_count still running"
@@ -3873,7 +4641,7 @@ test_list_stopped() {
     if [[ "$(uname -s)" == "Darwin" ]]; then
         expected_network="n/a"
     fi
-    if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} +stopped +${expected_network}\$"; then
+    if echo "$HARNESS_OUT" | sed -n '/^Stopped$/,$p' | grep -qE "^${INSTANCE} +${expected_network}\$"; then
         pass "list shows instance as stopped"
     else
         fail "list shows instance as stopped" "got: $HARNESS_OUT"
@@ -3893,7 +4661,7 @@ test_list_empty() {
     # Assert what this phase actually owns: the just-destroyed `$INSTANCE`
     # is gone. The empty-state message is only asserted on a clean host.
     local instance_count
-    instance_count=$(RUST_LOG=off "$BINARY" status 2>/dev/null | grep -cE "running|stopped" || true)
+    instance_count=$(RUST_LOG=off "$BINARY" list --json 2>/dev/null | grep -cE '"state": "(running|stopped)"' || true)
 
     if [[ "$instance_count" -gt 0 ]]; then
         if echo "$HARNESS_OUT" | grep -qE "^${INSTANCE} "; then
@@ -3934,7 +4702,7 @@ test_status_stopped() {
             fail "stopped instance appears in status list" "got: $HARNESS_OUT"
         fi
 
-        if echo "$HARNESS_OUT" | grep "$INSTANCE" | grep -qi "stopped"; then
+        if sed -n '/^Stopped$/,$p' <<<"$HARNESS_OUT" | grep -E "^${INSTANCE}[[:space:]]" >/dev/null; then
             pass "status list shows stopped state"
         else
             fail "status list shows stopped state" "got: $HARNESS_OUT"
@@ -3944,25 +4712,21 @@ test_status_stopped() {
     fi
 }
 
-test_resize_status() {
+test_resize_disk_size() {
     echo ""
-    echo "=== Phase: resize updates status disk size ==="
+    echo "=== Phase: resize updates disk size ==="
 
-    # Get current disk size from status (instance is stopped).
-    # Firecracker status requires a running VM and doesn't show
-    # "Disk: N GiB", so skip this test if status fails or the
-    # disk line is absent (Lima-only feature).
-    if ! coop status "$INSTANCE" 2>/dev/null; then
-        skip "resize updates status disk size" "status unavailable for stopped instance"
+    local old_bytes old_disk old_fs_bytes
+    if ! old_bytes=$(host_disk_bytes "$INSTANCE"); then
+        fail "inspect disk before resize" "host image size unavailable"
         return
     fi
-    local old_disk
-    old_disk=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-    if [[ -z "$old_disk" || "$old_disk" -eq 0 ]]; then
-        skip "resize updates status disk size" "status does not report disk GiB"
+    old_disk=$((old_bytes / 1073741824))
+    if [[ $(uname -s) == Linux ]] &&
+        ! old_fs_bytes=$(host_ext4_bytes "$INSTANCE"); then
+        fail "inspect ext4 before stopped resize" "dumpe2fs failed"
         return
     fi
-    pass "status shows disk before resize (${old_disk} GiB)"
 
     if coop resize "$INSTANCE" --size 1GB; then
         fail "resize rejects decimal GB suffix" "accepted 1GB"
@@ -3986,19 +4750,36 @@ test_resize_status() {
         return
     fi
 
-    # Verify status now reports the larger size
-    if coop status "$INSTANCE" 2>/dev/null; then
-        local new_disk
-        new_disk=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-        local expected_disk=$(( old_disk + 1 ))
+    local new_disk
+    if new_disk=$(host_disk_bytes "$INSTANCE"); then
+        local expected_disk=$((old_bytes + 1073741824))
         if [[ "$new_disk" -eq "$expected_disk" ]]; then
-            pass "status reflects resized disk (${new_disk} GiB)"
+            pass "disk grew by 1 GiB"
         else
-            fail "status reflects resized disk" \
-                "expected ${expected_disk} GiB, got ${new_disk} GiB"
+            fail "disk grew by 1 GiB" \
+                "expected $expected_disk bytes, got $new_disk bytes"
         fi
     else
-        fail "status after resize" "exit code: $?"
+        fail "inspect disk after resize" "host image size unavailable"
+    fi
+    if coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "stopped"'* ]]; then
+        pass "resize preserves stopped state"
+    else
+        fail "resize preserves stopped state" "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
+    if [[ $(uname -s) == Linux ]]; then
+        local new_fs_bytes
+        if new_fs_bytes=$(host_ext4_bytes "$INSTANCE") &&
+            [[ "$new_fs_bytes" -gt "$old_fs_bytes" ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "stopped"'* ]] &&
+            [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+            pass "stopped Firecracker resize grows ext4 and restores stopped state"
+        else
+            fail "stopped Firecracker resize grows ext4 and restores stopped state" \
+                "ext4 before=$old_fs_bytes after=$new_fs_bytes status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        fi
     fi
 }
 
@@ -4020,8 +4801,8 @@ test_resize_retry_firecracker() {
     target_gib=$((current_bytes / 1073741824 + 1))
     target_bytes=$((target_gib * 1073741824))
 
-    # Leave the image at the target length without growing ext4, as a failed
-    # fsck or resize2fs would. The public retry must finish the work.
+    # Leave the image at the target length without growing ext4, as an
+    # interrupted host extension would. The public retry must record intent.
     if ! sudo -n "$BINARY" __disk-op truncate "$data_dir" "$rootfs" "$target_gib"; then
         fail "extend Firecracker image for retry" "privileged truncate failed"
         return
@@ -4036,8 +4817,43 @@ test_resize_retry_firecracker() {
         return
     fi
 
+    local grow_started_ms grow_finished_ms
+    grow_started_ms=$(date +%s%3N)
     if ! coop resize "$INSTANCE" --size "${target_gib}GiB"; then
         fail "same-size Firecracker resize retry exits 0" "stderr: $HARNESS_ERR"
+        return
+    fi
+    grow_finished_ms=$(date +%s%3N)
+    if ! coop status "$INSTANCE" --json ||
+        [[ "$HARNESS_OUT" != *'"disk_growth_pending": false'* ]] ||
+        [[ "$HARNESS_OUT" != *'"state": "stopped"'* ]]; then
+        fail "same-size retry completes growth and stops" "status=$HARNESS_OUT"
+        return
+    fi
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "boot after completed Firecracker growth" "stderr=$HARNESS_ERR"
+        return
+    fi
+    echo "Firecracker real-grow resize: $((grow_finished_ms - grow_started_ms)) ms"
+    if ! guest_exec sh -c 'test "$(findmnt -n -o FSTYPE --mountpoint /)" = ext4 &&
+        test "$(findmnt -n -o MAJ:MIN --mountpoint /)" = "$(lsblk -dn -o MAJ:MIN /dev/vda)" &&
+        test "$(sudo -n blockdev --getsize64 /dev/vda)" -gt "$(df -B1 --output=size / | tail -n 1)"'; then
+        fail "guest sees ext4 on enlarged /dev/vda" "stderr=$(guest_stderr)"
+    else
+        pass "guest sees ext4 on enlarged /dev/vda"
+    fi
+    if ! coop status "$INSTANCE" --json ||
+        [[ "$HARNESS_OUT" != *'"disk_growth_pending": false'* ]]; then
+        fail "successful guest grow clears pending intent" "status=$HARNESS_OUT"
+    else
+        pass "successful guest grow clears pending intent"
+    fi
+    if ! guest_exec sudo -n mv /usr/sbin/resize2fs /usr/sbin/resize2fs.coop-test; then
+        fail "stage missing resize2fs recovery test" "stderr=$(guest_stderr)"
+        return
+    fi
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after pending Firecracker grow" "stderr=$HARNESS_ERR"
         return
     fi
     if ! after_bytes=$(sudo -n dumpe2fs -h "$rootfs" 2>/dev/null |
@@ -4046,10 +4862,183 @@ test_resize_retry_firecracker() {
         return
     fi
     if [[ "$after_bytes" == "$target_bytes" ]]; then
-        pass "same-size retry grows the ext4 filesystem"
+        pass "boot after same-size retry grows the ext4 filesystem"
     else
-        fail "same-size retry grows the ext4 filesystem" \
+        fail "boot after same-size retry grows the ext4 filesystem" \
             "fs=$after_bytes image=$target_bytes"
+    fi
+
+    # An older image without the tool must leave the VM usable for a recovery
+    # shell, retain intent, and complete on a later no-op retry.
+    if coop resize "$INSTANCE" --size "${target_gib}GiB"; then
+        fail "missing resize2fs blocks resize" "resize unexpectedly succeeded"
+        return
+    elif [[ "$HARNESS_ERR" == *"resize2fs is missing"* ]] &&
+        coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": true'* ]]; then
+        pass "missing resize2fs leaves running recovery shell and pending growth"
+    else
+        fail "missing resize2fs leaves running recovery shell and pending growth" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        return
+    fi
+    if ! guest_exec sudo -n mv /usr/sbin/resize2fs.coop-test /usr/sbin/resize2fs ||
+        ! coop stop "$INSTANCE"; then
+        fail "restore guest resize2fs before retry" "stderr=$(guest_stderr) $HARNESS_ERR"
+        return
+    fi
+    if coop_fails commit "$INSTANCE" --image "${INSTANCE}-pending-grow" &&
+        [[ "$HARNESS_ERR" == *"disk growth pending"* ]]; then
+        pass "commit rejects a disk with pending growth"
+    else
+        fail "commit rejects a disk with pending growth" "$HARNESS_ERR"
+    fi
+    local noop_started_ms noop_finished_ms
+    noop_started_ms=$(date +%s%3N)
+    if ! coop resize "$INSTANCE" --size "${target_gib}GiB" --start; then
+        fail "same-size guest grow is idempotent" "stderr=$HARNESS_ERR"
+        return
+    fi
+    noop_finished_ms=$(date +%s%3N)
+    echo "Firecracker no-op grow resize: $((noop_finished_ms - noop_started_ms)) ms"
+    if coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+        pass "same-size guest grow clears intent without changing ext4"
+    else
+        fail "same-size guest grow clears intent without changing ext4" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+    fi
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after no-op guest grow" "stderr=$HARNESS_ERR"
+        return
+    fi
+    local baseline_started_ms baseline_finished_ms baseline_ms
+    baseline_started_ms=$(date +%s%3N)
+    if ! coop start "$INSTANCE" --no-agents; then
+        fail "measure normal Firecracker boot after growth" "$HARNESS_ERR"
+        return
+    fi
+    baseline_finished_ms=$(date +%s%3N)
+    baseline_ms=$((baseline_finished_ms - baseline_started_ms))
+    echo "Firecracker normal boot: $baseline_ms ms"
+    echo "Firecracker real-grow resize duration: $((grow_finished_ms - grow_started_ms)) ms"
+    echo "Firecracker no-op grow added boot time: $((noop_finished_ms - noop_started_ms - baseline_ms)) ms"
+    if ! coop stop "$INSTANCE"; then
+        fail "stop after normal boot timing" "stderr=$HARNESS_ERR"
+    fi
+}
+
+test_resize_disk_start() {
+    echo ""
+    echo "=== Phase: disk-only resize starts the instance ==="
+
+    if coop resize "$INSTANCE" --size +1G --start; then
+        pass "disk-only resize --start exits 0"
+    else
+        fail "disk-only resize --start exits 0" "exit code: $?"
+        return
+    fi
+
+    if coop status "$INSTANCE" 2>/dev/null &&
+        [[ "$HARNESS_OUT" == *"running"* || "$HARNESS_OUT" == *"Running"* ]]; then
+        pass "instance is running after disk-only resize --start"
+        if [[ $(uname -s) == Darwin ]]; then
+            local disk_bytes
+            if disk_bytes=$(host_disk_bytes "$INSTANCE") &&
+                [[ "$HARNESS_OUT" == *"Disk: "*" ($disk_bytes bytes)"* ]]; then
+                pass "status reflects resized disk"
+            else
+                fail "status reflects resized disk" "status does not match host image size"
+            fi
+        fi
+    else
+        fail "instance is running after disk-only resize --start" \
+            "status unavailable for running instance"
+    fi
+
+    if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if [[ $(cat "$boot_state" 2>/dev/null) == disabled ]]; then
+            pass "resize --start records skipped agent bootstrap"
+        else
+            fail "resize --start records skipped agent bootstrap" "state unavailable"
+            return
+        fi
+        if ! guest_exec sh -c 'printf running-resize > ~/coop-resize-sentinel'; then
+            fail "seed running resize sentinel" "stderr=$(guest_stderr)"
+            return
+        fi
+        local boot_id_before boot_id_after
+        if ! boot_id_before=$(guest_exec cat /proc/sys/kernel/random/boot_id); then
+            fail "read running VM boot ID before rejected shrink" "stderr=$(guest_stderr)"
+            return
+        fi
+        local restore_marker="$HOME/.coop/instances/$INSTANCE/restore-intent.json"
+        (umask 077; printf 'invalid restore intent\n' >"$restore_marker")
+        local restore_guard_error=""
+        if coop_fails resize "$INSTANCE" --size +1G; then
+            restore_guard_error=$HARNESS_ERR
+        fi
+        rm -- "$restore_marker"
+        if [[ "$restore_guard_error" == *"Failed to parse"* ]] &&
+            boot_id_after=$(guest_exec cat /proc/sys/kernel/random/boot_id) &&
+            [[ "$boot_id_before" == "$boot_id_after" ]]; then
+            pass "incomplete restore blocks resize before stopping a running VM"
+        else
+            fail "incomplete restore blocks resize before stopping a running VM" \
+                "stderr=$restore_guard_error guest=$(guest_stderr)"
+            return
+        fi
+        if coop_fails resize "$INSTANCE" --size 1G &&
+            [[ "$HARNESS_ERR" == *"Shrinking is not supported"* ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+            boot_id_after=$(guest_exec cat /proc/sys/kernel/random/boot_id) &&
+            [[ "$boot_id_before" == "$boot_id_after" ]]; then
+            pass "rejected shrink leaves a running VM untouched"
+        else
+            fail "rejected shrink leaves a running VM untouched" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+        local guest_fs_before guest_fs_after
+        if ! guest_fs_before=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1'); then
+            fail "read ext4 capacity before running resize" "stderr=$(guest_stderr)"
+            return
+        fi
+        local maintenance_cfg="$tmpdir/resize-maintenance.toml"
+        local maintenance_file="$tmpdir/resize-maintenance-source"
+        printf 'maintenance-file\n' >"$maintenance_file"
+        printf 'post_start = "touch /tmp/coop-resize-hook-ran"\n' >"$maintenance_cfg"
+        cat "$SUITE_CONFIG" >>"$maintenance_cfg"
+        cat >>"$maintenance_cfg" <<EOF
+[[guest_files]]
+source = "$maintenance_file"
+destination = "~/coop-resize-maintenance-file"
+EOF
+        if coop --config "$maintenance_cfg" resize "$INSTANCE" --size +1G &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+            [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]] &&
+            guest_fs_after=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') &&
+            [[ "$guest_fs_after" -gt "$guest_fs_before" ]] &&
+            [[ $(cat "$boot_state" 2>/dev/null) == disabled ]] &&
+            guest_exec sh -c 'test ! -e /tmp/coop-resize-hook-ran &&
+                test ! -e ~/coop-resize-maintenance-file' &&
+            guest_exec sh -c 'test "$(cat ~/coop-resize-sentinel)" = running-resize'; then
+            pass "running Firecracker resize grows ext4 without rerunning files or hooks"
+        else
+            fail "running Firecracker resize grows ext4 without rerunning files or hooks" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR guest=$(guest_stderr)"
+            return
+        fi
+    fi
+
+    if coop stop "$INSTANCE" >/dev/null 2>&1; then
+        pass "stop after disk-only resize --start exits 0"
+    else
+        fail "stop after disk-only resize --start exits 0" "exit code: $?"
     fi
 }
 
@@ -4098,12 +5087,69 @@ test_reconfigure() {
         fail "status reflects reconfigured memory" "expected ${want_mem} MiB, got ${got_mem}"
     fi
 
+    # A running combined resize takes the stop, resource update, guest grow,
+    # and full restart path. The earlier --start case began stopped.
+    want_mem=3072
+    if coop resize "$INSTANCE" --size +1G --mem "$want_mem" &&
+        coop status "$INSTANCE" --json &&
+        [[ "$HARNESS_OUT" == *'"state": "running"'* ]] &&
+        coop status "$INSTANCE" &&
+        [[ "$HARNESS_OUT" == *"Memory: $want_mem MiB"* ]]; then
+        pass "running combined disk and memory resize restores running state"
+    else
+        fail "running combined disk and memory resize restores running state" \
+            "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+        return
+    fi
+
+    if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if [[ $(cat "$boot_state" 2>/dev/null) != disabled ]]; then
+            fail "combined resize preserves skipped agent bootstrap" "state unavailable"
+            return
+        fi
+        rm -- "$boot_state"
+        if coop resize "$INSTANCE" --mem "$want_mem" &&
+            [[ "$HARNESS_ERR" == *"predates recorded agent boot state"* ]] &&
+            [[ $(cat "$boot_state" 2>/dev/null) == disabled ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]]; then
+            pass "legacy running resize defaults to no agent bootstrap"
+        else
+            fail "legacy running resize defaults to no agent bootstrap" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+    fi
+
     # Return the instance to a stopped state for the phases that follow
     # (commit/restore/restart all expect it stopped).
     if coop stop "$INSTANCE" >/dev/null 2>&1; then
         pass "stop after reconfigure exits 0"
     else
         fail "stop after reconfigure exits 0" "exit code: $?"
+        return
+    fi
+
+    # A normal start with agent bootstrap records that choice. A running
+    # machine-only resize must preserve it across the automatic restart.
+    if [[ $(uname -s) == Linux ]]; then
+        local boot_state="$HOME/.coop/instances/$INSTANCE/agent-boot-state"
+        if coop start "$INSTANCE" &&
+            [[ $(cat "$boot_state" 2>/dev/null) == enabled ]] &&
+            coop resize "$INSTANCE" --mem "$want_mem" &&
+            [[ $(cat "$boot_state" 2>/dev/null) == enabled ]] &&
+            coop status "$INSTANCE" --json &&
+            [[ "$HARNESS_OUT" == *'"state": "running"'* ]]; then
+            pass "running machine resize preserves enabled agent bootstrap"
+        else
+            fail "running machine resize preserves enabled agent bootstrap" \
+                "status=$HARNESS_OUT stderr=$HARNESS_ERR"
+            return
+        fi
+        if ! coop stop "$INSTANCE"; then
+            fail "stop after enabled-agent resize" "stderr=$HARNESS_ERR"
+        fi
     fi
 }
 
@@ -4651,8 +5697,6 @@ test_restore_reprovision() {
     # Grow the disk first, so the reprovision has a non-template size to carry
     # across the swap. `restore_disk` copies the template, which is smaller,
     # so a reprovision that skipped the re-grow would shrink the instance back.
-    # As in test_resize_status, the "Disk: N GiB" line is Lima-only, so an
-    # absent value degrades to a skip rather than a spurious failure.
     local disk_before=""
     if coop stop "$INSTANCE"; then
         pass "stop before disk grow exits 0"
@@ -4662,11 +5706,13 @@ test_restore_reprovision() {
     fi
     if coop resize "$INSTANCE" --size +1G; then
         pass "grow disk before reprovision exits 0"
-        if coop status "$INSTANCE" 2>/dev/null; then
-            disk_before=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
+        if ! disk_before=$(host_disk_bytes "$INSTANCE"); then
+            fail "inspect disk before reprovision" "host image size unavailable"
+            return
         fi
     else
         fail "grow disk before reprovision exits 0" "exit code: $?; stderr: $HARNESS_ERR"
+        return
     fi
     # Not `|| true`: a failed restart silently sends the reprovision down the
     # already-stopped branch instead of the running one, and the phase would
@@ -4852,24 +5898,17 @@ PYEOF
     # A `coop resize --size` must survive the wipe: the image the disk is
     # restored from may be smaller, so the reprovision may have to re-grow it.
     local disk_after=""
-    if coop status "$INSTANCE" 2>/dev/null; then
-        disk_after=$(echo "$HARNESS_OUT" | sed -n 's/.*Disk: \([0-9][0-9]*\) GiB.*/\1/p' | head -1)
-    fi
-    if [[ -z "$disk_before" || -z "$disk_after" ]]; then
-        skip "disk size preserved across reprovision" "status does not report disk GiB"
-    elif [[ "$disk_after" -ge "$disk_before" ]]; then
-        pass "disk size preserved across reprovision (${disk_after} GiB)"
+    if ! disk_after=$(host_disk_bytes "$INSTANCE"); then
+        fail "inspect disk after reprovision" "host image size unavailable"
+    elif [[ "$disk_after" -eq "$disk_before" ]]; then
+        pass "disk size preserved across reprovision ($disk_after bytes)"
     else
         fail "disk size preserved across reprovision" \
-            "before=${disk_before} GiB after=${disk_after} GiB (the reprovision shrank the disk)"
+            "before=$disk_before bytes after=$disk_after bytes"
     fi
 
-    # `coop status` reports the host image file's size, which `resize_disk`
-    # changes with `truncate` (and a matching lima.yaml `disk:`) — the guest
-    # filesystem only grows
-    # when the guest expands the partition on boot. So the host-side check
-    # above cannot tell a real re-grow from a shrunken guest. Compare what the
-    # guest itself sees, in 1K blocks.
+    # A larger host image can still contain a shrunken guest filesystem.
+    # Compare what the guest itself sees, in 1K blocks.
     local guest_fs_after=""
     guest_fs_after=$(coop_exec sh -c "df -Pk / | awk 'NR==2 {print \$2}'") || guest_fs_after=""
     if [[ -z "$guest_fs_before" || -z "$guest_fs_after" ]]; then
@@ -4933,7 +5972,7 @@ test_auto_resolve_no_instances() {
     # Skip if other instances exist (pre-existing state).
 
     local instance_count
-    instance_count=$(RUST_LOG=off "$BINARY" status 2>/dev/null | grep -cE "running|stopped" || true)
+    instance_count=$(RUST_LOG=off "$BINARY" list --json 2>/dev/null | grep -cE '"state": "(running|stopped)"' || true)
 
     if [[ "$instance_count" -gt 0 ]]; then
         skip "shell rejects when no instances exist" "$instance_count instances still present"
@@ -4982,138 +6021,149 @@ test_idempotency() {
 
 }
 
-# ── Quickstart (--full only) ──────────────────────────────────
+# ── Project and agent workflow (--full only) ────────────────
 
-# `coop quickstart` chains ensure-image, ensure-instance, launch-claude. The
-# first two steps share code with `coop setup` / `coop up` (covered above);
-# this phase exercises the reconnect/restart logic specific to quickstart and
-# the workspace-affinity lookup that drives it.
-#
-# Claude is interactive — with stdin redirected from /dev/null `ssh` doesn't
-# allocate a PTY and the claude binary fails fast. `run_interactive` only
-# logs (does not error) on non-zero remote status, so quickstart still
-# returns 0 to the host. Each invocation is bounded with `_timeout` defensively
-# so a future claude that hangs on EOF can't wedge the suite.
-test_quickstart() {
+# Setup ran earlier. Exercise `up` followed by both agent launchers, then
+# confirm that `up` reuses a running project VM and restarts a stopped one.
+test_project_agent_workflow() {
     echo ""
-    echo "=== Phase: quickstart ==="
+    echo "=== Phase: project and agent workflow ==="
 
-    if ! "$BINARY" exec --help >/dev/null 2>&1; then
-        skip "quickstart" "binary missing exec subcommand"
+    local agent_ws agent_name rc=0 pre_list post_list
+    local binary_args=("$BINARY")
+    if [[ -n "${SUITE_CONFIG:-}" ]]; then
+        binary_args+=(--config "$SUITE_CONFIG")
+    fi
+    agent_ws=$(mktemp -d "$tmpdir/agent-ws-XXXXXX")
+    agent_name=${agent_ws##*/}
+    agent_name=${agent_name//[!a-zA-Z0-9_-]/-}
+
+    ( cd "$agent_ws" && _timeout 180 "${binary_args[@]}" up \
+        >"$tmpdir/agent_up_out" 2>"$tmpdir/agent_up_err" ) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        fail "up creates project instance" "exit: $rc; stderr: $(cat "$tmpdir/agent_up_err")"
+        rm -rf "$agent_ws"
+        return
+    fi
+    STARTED_INSTANCES+=("$agent_name")
+    if "${binary_args[@]}" status "$agent_name" 2>/dev/null | grep -q -i running; then
+        pass "up creates and starts project instance"
+    else
+        fail "up creates and starts project instance" \
+            "status: $("${binary_args[@]}" status "$agent_name" 2>&1)"
         return
     fi
 
-    local qs_ws qs_inst_name
-    qs_ws=$(mktemp -d "$tmpdir/qs-ws-XXXXXX")
-    # The instance name is the sanitised basename of the workspace path.
-    # `basename | tr` would rewrite the trailing newline to a dash; use bash
-    # pattern expansion to mirror `sanitize_basename` in src/config.rs.
-    qs_inst_name=${qs_ws##*/}
-    qs_inst_name=${qs_inst_name//[!a-zA-Z0-9_-]/-}
-
-    # First invocation: image is already built (from test_setup) and no
-    # instance for this workspace exists, so quickstart must allocate fresh.
-    local rc=0
-    ( cd "$qs_ws" && _timeout 180 "$BINARY" quickstart \
-        </dev/null >"$tmpdir/qs1_out" 2>"$tmpdir/qs1_err" ) || rc=$?
-
-    if [[ $rc -eq 0 ]]; then
-        pass "first quickstart exits 0"
-    else
-        fail "first quickstart exits 0" "exit: $rc; stderr: $(cat "$tmpdir/qs1_err")"
-        rm -rf "$qs_ws"
-        return
-    fi
-
-    # Track for cleanup even if status assertions below fail.
-    STARTED_INSTANCES+=("$qs_inst_name")
-
-    # `ssh::run_interactive` swallows non-zero remote exit, so checking only
-    # `rc=0` would let a quickstart that bailed before the ssh leg slip
-    # through. Grep the tracing output for the connect line to confirm the
-    # claude exec was actually reached.
-    if grep -q "Connecting via SSH" "$tmpdir/qs1_err"; then
-        pass "first quickstart reached SSH/claude exec"
-    else
-        fail "first quickstart reached SSH/claude exec" \
-            "stderr: $(cat "$tmpdir/qs1_err")"
-    fi
-
-    if "$BINARY" status "$qs_inst_name" >/dev/null 2>&1; then
-        pass "quickstart created and started instance '$qs_inst_name'"
-    else
-        fail "quickstart created and started instance" "no instance '$qs_inst_name'"
-        rm -rf "$qs_ws"
-        return
-    fi
-
-    # Second invocation in the same cwd: must reconnect — same name, no new
-    # instance allocated.
-    local pre_list post_list
-    pre_list=$("$BINARY" list 2>/dev/null | sort)
-
+    # An interactive agent sees EOF without a PTY in this harness. The host
+    # may still return success after an SSH failure, so require agent output.
     rc=0
-    ( cd "$qs_ws" && _timeout 180 "$BINARY" quickstart \
-        </dev/null >"$tmpdir/qs2_out" 2>"$tmpdir/qs2_err" ) || rc=$?
-
-    if [[ $rc -eq 0 ]]; then
-        pass "second quickstart exits 0 (reconnect path)"
+    _timeout 180 "${binary_args[@]}" claude "$agent_name" -- --help \
+        </dev/null >"$tmpdir/agent_claude_out" 2>"$tmpdir/agent_claude_err" || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q "Connecting via SSH" "$tmpdir/agent_claude_err" \
+        && grep -qiE '^Usage: claude([[:space:]]|$)' "$tmpdir/agent_claude_out"; then
+        pass "claude help runs in project instance"
     else
-        fail "second quickstart exits 0" "exit: $rc; stderr: $(cat "$tmpdir/qs2_err")"
-    fi
-
-    if grep -q "Connecting via SSH" "$tmpdir/qs2_err"; then
-        pass "second quickstart reached SSH/claude exec"
-    else
-        fail "second quickstart reached SSH/claude exec" \
-            "stderr: $(cat "$tmpdir/qs2_err")"
-    fi
-
-    post_list=$("$BINARY" list 2>/dev/null | sort)
-    if [[ "$pre_list" == "$post_list" ]]; then
-        pass "second quickstart reuses existing instance for cwd"
-    else
-        fail "second quickstart reuses existing instance for cwd" \
-            "list changed (diff): $(diff <(echo "$pre_list") <(echo "$post_list"))"
-    fi
-
-    # Stop and re-invoke: must restart the same stopped instance.
-    if ! coop stop "$qs_inst_name"; then
-        fail "stop quickstart instance before restart test" "exit code: $?"
-        return
+        fail "claude help runs in project instance" \
+            "exit: $rc; stderr: $(cat "$tmpdir/agent_claude_err"); stdout: $(cat "$tmpdir/agent_claude_out")"
     fi
 
     rc=0
-    ( cd "$qs_ws" && _timeout 180 "$BINARY" quickstart \
-        </dev/null >"$tmpdir/qs3_out" 2>"$tmpdir/qs3_err" ) || rc=$?
-
-    if [[ $rc -eq 0 ]]; then
-        pass "third quickstart exits 0 (restart path)"
+    _timeout 180 "${binary_args[@]}" codex "$agent_name" -- --help \
+        </dev/null >"$tmpdir/agent_codex_out" 2>"$tmpdir/agent_codex_err" || rc=$?
+    if [[ $rc -eq 0 ]] && grep -q "Connecting via SSH" "$tmpdir/agent_codex_err" \
+        && grep -q "Usage: codex" "$tmpdir/agent_codex_out"; then
+        pass "codex help runs in project instance"
     else
-        fail "third quickstart exits 0" "exit: $rc; stderr: $(cat "$tmpdir/qs3_err")"
+        fail "codex help runs in project instance" \
+            "exit: $rc; stderr: $(cat "$tmpdir/agent_codex_err"); stdout: $(cat "$tmpdir/agent_codex_out")"
     fi
 
-    if grep -q "Connecting via SSH" "$tmpdir/qs3_err"; then
-        pass "third quickstart reached SSH/claude exec"
+    pre_list=$("${binary_args[@]}" list 2>/dev/null | sort)
+    if ( cd "$agent_ws" && _timeout 180 "${binary_args[@]}" up >/dev/null 2>&1 ); then
+        post_list=$("${binary_args[@]}" list 2>/dev/null | sort)
+        if [[ "$pre_list" == "$post_list" ]]; then
+            pass "up reuses running project instance"
+        else
+            fail "up reuses running project instance" "instance list changed"
+        fi
     else
-        fail "third quickstart reached SSH/claude exec" \
-            "stderr: $(cat "$tmpdir/qs3_err")"
+        fail "up reuses running project instance" "repeated up failed"
     fi
 
-    if "$BINARY" status "$qs_inst_name" 2>/dev/null | grep -q -i running; then
-        pass "quickstart restarted stopped instance '$qs_inst_name'"
+    if ! coop stop "$agent_name"; then
+        fail "stop project instance before restart" "exit code: $?"
+        return
+    fi
+    if ( cd "$agent_ws" && _timeout 180 "${binary_args[@]}" up >/dev/null 2>&1 ) \
+        && "${binary_args[@]}" status "$agent_name" 2>/dev/null | grep -q -i running; then
+        pass "up restarts stopped project instance"
     else
-        fail "quickstart restarted stopped instance" \
-            "status: $("$BINARY" status "$qs_inst_name" 2>&1)"
+        fail "up restarts stopped project instance" \
+            "status: $("${binary_args[@]}" status "$agent_name" 2>&1)"
     fi
 
-    # Cleanup
-    coop destroy "$qs_inst_name" 2>/dev/null || true
-    untrack_instance "$qs_inst_name"
-    rm -rf "$qs_ws"
+    coop destroy "$agent_name" 2>/dev/null || true
+    untrack_instance "$agent_name"
+    rm -rf "$agent_ws"
 }
 
 # ── Project workflow tests (`coop up`, --full only) ───────────
+
+test_up_larger_firecracker_disk() {
+    if [[ $(uname -s) != Linux ]]; then
+        skip "coop up --disk guest growth" "Firecracker only"
+        return
+    fi
+
+    local template="$HOME/.coop/images/default/rootfs-template.ext4"
+    local image_bytes target_gib target_bytes base_fs_bytes guest_fs_bytes content
+    image_bytes=$(stat -c %s "$template") || {
+        fail "inspect base image for up --disk" "missing image"
+        return
+    }
+    target_gib=$(((image_bytes + 1073741823) / 1073741824 + 1))
+    target_bytes=$((target_gib * 1073741824))
+    base_fs_bytes=$(sudo -n dumpe2fs -h "$template" 2>/dev/null |
+        awk '/^Block count:/ { count = $3 } /^Block size:/ { size = $3 } END { if (!count || !size) exit 1; printf "%.0f", count * size }') || {
+        fail "inspect ext4 size for up --disk" "dumpe2fs failed"
+        return
+    }
+
+    local workspace instance
+    workspace=$(mktemp -d "$tmpdir/up-growth-XXXXXX")
+    instance=${workspace##*/}
+    echo "growth-data" >"$workspace/keep.txt"
+    STARTED_INSTANCES+=("$instance")
+    if ! coop up "$workspace" --name "$instance" --disk "${target_gib}GiB" --no-agents; then
+        fail "coop up --disk completes guest growth" "$HARNESS_ERR"
+        return
+    fi
+    GUEST_INSTANCE="$instance"
+    guest_fs_bytes=$(guest_exec sh -c 'df -B1 --output=size / | tail -n 1') || {
+        fail "inspect up --disk ext4 size" "$(guest_stderr)"
+        unset GUEST_INSTANCE
+        return
+    }
+    content=$(guest_exec cat /workspace/keep.txt) || {
+        fail "inspect up --disk workspace" "$(guest_stderr)"
+        unset GUEST_INSTANCE
+        return
+    }
+    if [[ $guest_fs_bytes -gt $base_fs_bytes ]] &&
+        [[ $(host_disk_bytes "$instance") -eq $target_bytes ]] &&
+        [[ $content == growth-data ]] &&
+        coop status "$instance" --json &&
+        [[ "$HARNESS_OUT" == *'"disk_growth_pending": false'* ]]; then
+        pass "coop up --disk grows ext4 before workspace provisioning"
+    else
+        fail "coop up --disk grows ext4 before workspace provisioning" \
+            "ext4=$guest_fs_bytes base=$base_fs_bytes status=$HARNESS_OUT"
+    fi
+    unset GUEST_INSTANCE
+    coop stop "$instance" || fail "stop up --disk instance" "$HARNESS_ERR"
+    coop destroy "$instance" || fail "destroy up --disk instance" "$HARNESS_ERR"
+    untrack_instance "$instance"
+}
 
 test_up_project_workflow() {
     echo ""
@@ -5820,9 +6870,9 @@ guest_ip_of() {
     '
 }
 
-# coop shell collapses nonzero guest statuses to exit 1. Send a validated
-# result on stdout instead; keep ping diagnostics on stderr. Only the host
-# helper uses 42 for no reply, so sudo/SSH failures cannot manufacture a pass.
+# The stdout token distinguishes a validated no-reply result from sudo or SSH
+# failure; keep ping diagnostics on stderr. Only the host helper uses 42 for no
+# reply, so infrastructure failures cannot manufacture a pass.
 guest_ping() {
     local result
     # shellcheck disable=SC2016 # Expanded by the guest shell, not the host.
@@ -6045,96 +7095,6 @@ test_multi_instance() {
     untrack_instance "$inst_b"
 }
 
-# ── Named images test (--full only) ──────────────────────────
-
-test_named_images() {
-    echo ""
-    echo "=== Phase: named images ==="
-
-    # Build a second image with a different name
-    local img_name="test-img-$$"
-    if coop setup -y --image "$img_name"; then
-        pass "setup --image $img_name exits 0"
-    else
-        fail "setup --image $img_name exits 0" "exit code: $?"
-        echo "stderr: $HARNESS_ERR"
-        return
-    fi
-
-    # List images — should show both default and the new one
-    if coop images; then
-        if echo "$HARNESS_OUT" | grep -q "default"; then
-            pass "images lists 'default'"
-        else
-            fail "images lists 'default'" "output: $HARNESS_OUT"
-        fi
-
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            pass "images lists '$img_name'"
-        else
-            fail "images lists '$img_name'" "output: $HARNESS_OUT"
-        fi
-    else
-        fail "images exits 0" "exit code: $?"
-    fi
-
-    # Create an instance from the named image
-    local inst_name="${INSTANCE}-img"
-    local img_ws="$tmpdir/${inst_name}-ws"
-    mkdir -p "$img_ws"
-    if coop up "$img_ws" --name "$inst_name" --no-agents --image "$img_name"; then
-        STARTED_INSTANCES+=("$inst_name")
-        pass "up --image $img_name exits 0"
-    else
-        fail "up --image $img_name exits 0" "exit code: $?"
-        coop images --delete "$img_name" 2>/dev/null || true
-        return
-    fi
-
-    # Status should show the image name
-    if coop status; then
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            pass "status shows image name"
-        else
-            fail "status shows image name" "output: $HARNESS_OUT"
-        fi
-    else
-        fail "status exits 0" "exit code: $?"
-    fi
-
-    # Guest should be functional
-    GUEST_INSTANCE="$inst_name"
-    local hostname
-    hostname=$(guest_exec hostname) || hostname=""
-    unset GUEST_INSTANCE
-
-    if [[ -n "$hostname" ]]; then
-        pass "instance from named image reachable via SSH"
-    else
-        fail "instance from named image reachable via SSH" "no response"
-    fi
-
-    # Clean up instance
-    coop destroy "$inst_name" 2>/dev/null || true
-    untrack_instance "$inst_name"
-
-    # Delete the named image
-    if coop images --delete "$img_name"; then
-        pass "images --delete $img_name exits 0"
-    else
-        fail "images --delete $img_name exits 0" "exit code: $?"
-    fi
-
-    # Verify it's gone
-    if coop images; then
-        if echo "$HARNESS_OUT" | grep -q "$img_name"; then
-            fail "image removed after delete" "still listed"
-        else
-            pass "image removed after delete"
-        fi
-    fi
-}
-
 # ── Custom profiles test (--full only) ───────────────────────
 
 test_custom_profiles() {
@@ -6160,13 +7120,19 @@ CFGEOF
     # Build an image with the custom profile
     local custom_img="custom-test-$$"
     if "$BINARY" --config "$cfg_file" setup -y --image "$custom_img" --profile test-custom 2>"$tmpdir/stderr"; then
-        pass "setup with custom profile exits 0"
+        pass "setup --image with custom profile exits 0"
     else
         local err
         err=$(cat "$tmpdir/stderr")
         fail "setup with custom profile exits 0" "exit code: $? stderr: $err"
         rm -rf "$cfg_dir"
         return
+    fi
+
+    if coop images && [[ "$HARNESS_OUT" == *default* && "$HARNESS_OUT" == *"$custom_img"* ]]; then
+        pass "images lists default and custom named image"
+    else
+        fail "images lists default and custom named image" "output: $HARNESS_OUT"
     fi
 
     # Create instance from custom image
@@ -6180,6 +7146,12 @@ CFGEOF
         fail "up with custom profile image exits 0" "exit code: $?"
         rm -rf "$cfg_dir"
         return
+    fi
+
+    if coop status && [[ "$HARNESS_OUT" == *"$custom_img"* ]]; then
+        pass "status shows custom named image"
+    else
+        fail "status shows custom named image" "output: $HARNESS_OUT"
     fi
 
     # Verify custom profile effects in guest
@@ -6203,7 +7175,7 @@ CFGEOF
             "stderr: $(guest_stderr)"
     fi
     if seed_codex_update_config; then
-        if coop agent update "$inst_name" --codex -y; then
+        if coop agent update "$inst_name" --agent codex; then
             pass "agent update migrates the profile's system Codex installation"
         else
             fail "agent update migrates the profile's system Codex installation" \
@@ -6225,7 +7197,16 @@ CFGEOF
     # Clean up
     coop destroy "$inst_name" 2>/dev/null || true
     untrack_instance "$inst_name"
-    coop images --delete "$custom_img" 2>/dev/null || true
+    if coop images --delete "$custom_img"; then
+        pass "images --delete custom named image exits 0"
+    else
+        fail "images --delete custom named image exits 0" "exit code: $?"
+    fi
+    if coop images && [[ "$HARNESS_OUT" != *"$custom_img"* ]]; then
+        pass "custom named image is absent after deletion"
+    else
+        fail "custom named image is absent after deletion" "output: $HARNESS_OUT"
+    fi
     rm -rf "$cfg_dir"
 }
 
@@ -6447,6 +7428,10 @@ test_host_mount() {
         skip "live mount sync" "Firecracker uses one-time rsync sync"
     fi
 
+    # The editor uses the VM's existing filesystem access, including live
+    # Lima shares. Exercise the same lifecycle checks on a mounted workspace.
+    test_web_editor "$mount_instance"
+
     # `restore --reprovision` against a MOUNT-source instance. The main
     # reprovision phase only covers WorkspaceSource::Workspace (the copy
     # transport), so without this the Mount arm of
@@ -6514,6 +7499,78 @@ test_host_mount() {
     coop destroy "$mount_instance" 2>/dev/null || true
     untrack_instance "$mount_instance"
     rm -rf "$mount_dir"
+}
+
+test_lima_mount_state_boundary() {
+    if [[ "$(uname -s)" != Darwin ]]; then
+        skip "Lima writable mount state boundary" "macOS only"
+        return
+    fi
+
+    local workspace="$tmpdir/mount-boundary-workspace"
+    local instance="${INSTANCE}-mount-boundary"
+    mkdir -p "$workspace"
+    if coop_fails up "$workspace" --name "$instance" --no-agents \
+            --extra-mount "$HOME:/host-home"; then
+        if [[ "$HARNESS_ERR" == *"Writable Lima mount exposes"* ]]; then
+            pass "Lima refuses a writable home mount exposing host state"
+        else
+            fail "Lima mount boundary reports the protected state" "$HARNESS_ERR"
+        fi
+    else
+        fail "Lima refuses a writable home mount exposing host state" \
+            "the VM was allowed to start"
+        limactl delete --force "coop-$instance" >/dev/null 2>&1 || true
+    fi
+    coop destroy "$instance" 2>/dev/null || true
+
+    local replay="${INSTANCE}-mount-replay"
+    if ! coop up "$workspace" --name "$replay" --no-agents; then
+        fail "Lima saved-mount replay fixture starts" "$HARNESS_ERR"
+        return
+    fi
+    STARTED_INSTANCES+=("$replay")
+    if ! coop stop "$replay"; then
+        fail "Lima saved-mount replay fixture stops" "$HARNESS_ERR"
+        return
+    fi
+    if ! limactl edit --tty=false \
+            --set ".mounts=[{\"location\":\"$HOME\",\"writable\":true}]" \
+            "coop-$replay" >/dev/null 2>&1; then
+        fail "Lima saved-mount replay fixture is edited" "limactl edit failed"
+        return
+    fi
+    if coop_fails start "$replay" --no-agents \
+            && [[ "$HARNESS_ERR" == *"Writable Lima mount exposes"* ]]; then
+        pass "Lima refuses unsafe saved mount on restart"
+    else
+        fail "Lima refuses unsafe saved mount on restart" "$HARNESS_ERR"
+        limactl delete --force "coop-$replay" >/dev/null 2>&1 || true
+        coop destroy "$replay" 2>/dev/null || true
+        untrack_instance "$replay"
+        return
+    fi
+    if coop status "$replay" >/dev/null && coop list >/dev/null \
+            && coop stop "$replay" >/dev/null; then
+        pass "Lima recovery commands work with an unsafe saved mount"
+    else
+        fail "Lima recovery commands work with an unsafe saved mount" "$HARNESS_ERR"
+    fi
+    if limactl edit --tty=false --set '.mounts=[]' "coop-$replay" >/dev/null 2>&1 \
+            && coop start "$replay" --no-agents; then
+        pass "Lima starts after saved mount is repaired"
+    else
+        fail "Lima starts after saved mount is repaired" "$HARNESS_ERR"
+    fi
+    if coop stop "$replay" >/dev/null && limactl edit --tty=false \
+            --set ".mounts=[{\"location\":\"$HOME\",\"writable\":true}]" \
+            "coop-$replay" >/dev/null 2>&1 && coop destroy "$replay" 2>/dev/null; then
+        pass "Lima destroy works with an unsafe saved mount"
+    else
+        fail "Lima destroy works with an unsafe saved mount" "$HARNESS_ERR"
+        limactl delete --force "coop-$replay" >/dev/null 2>&1 || true
+    fi
+    untrack_instance "$replay"
 }
 
 test_host_mount_custom_guest_path() {
@@ -6909,7 +7966,7 @@ CFGEOF
     # Verify `coop claude --help` invokes the binary at CLAUDE_BIN path.
     # The stub claude will log the args, so we can verify it was called.
     guest_exec truncate -s 0 /tmp/claude-calls.log || true
-    # coop claude uses run_interactive which needs a PTY — use exec instead
+    # coop claude uses run_agent_interactive which needs a PTY — use exec instead
     # to verify the binary path is correct by invoking it directly.
     env -u GITHUB_TOKEN -u ANTHROPIC_API_KEY RUST_LOG=off \
         "$BINARY" --config "$cfg_file" exec "$mp_instance" -- \
@@ -7530,8 +8587,9 @@ CFGEOF
 # asserts the non-exposure property end-to-end on both backends. There is no
 # mock upstream: the proxy pins TLS to the real hosts (a security property), so
 # a local mock cannot present a trusted cert. Instead the checks are hermetic
-# and need no upstream — the injection-into-the-header logic is covered by the
-# `coop-proxy` unit tests + `gate.rs`. Here we assert what only a live VM can:
+# and need no upstream — the injection-into-the-header logic and capability
+# gate are covered by the `coop-proxy` unit tests. Here we assert what only a
+# live VM can:
 #   - the guest is wired at the proxy (Codex `config.toml`, Claude
 #     `settings.json`) and holds only the capability token;
 #   - the raw keys are suppressed even when set on the host (crown jewel), and
@@ -7913,7 +8971,27 @@ STATEEOF
         mv "$openai_token_file.missing" "$openai_token_file" 2>/dev/null || true
 
         local openai_tunnel_pid="$HOME/.coop/instances/$inst_name/proxy-openai-fwd.pid"
-        if kill "$(cat "$openai_tunnel_pid")" && sleep 1 \
+        local tunnel_terminated=0
+        if python3 - "$openai_tunnel_pid" <<'PY'
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+record = json.loads(Path(sys.argv[1]).read_text())
+pid = record["pid"]
+with os.fdopen(os.pidfd_open(pid)) as pidfd:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    start_identity = int(stat.rsplit(") ", 1)[1].split()[19])
+    if start_identity != record["start_identity"]:
+        sys.exit("proxy tunnel PID no longer names the recorded process")
+    signal.pidfd_send_signal(pidfd.fileno(), signal.SIGTERM)
+PY
+        then
+            tunnel_terminated=1
+        fi
+        if [[ $tunnel_terminated -eq 1 ]] && sleep 1 \
             && ! px codex "$inst_name" -- --version \
             && [[ "$HARNESS_ERR" == *"proxy is unavailable in isolated network mode"* ]]; then
             pass "isolated Codex launch fails locally after its tunnel terminates"
@@ -7985,48 +9063,238 @@ STATEEOF
 
 # ── Interrupted setup test (--full only) ──────────────────────
 
+setup_session_live_count() {
+    ps -eo sid=,stat= | awk -v sid="$1" \
+        '$1 == sid && $2 !~ /^Z/ { count++ } END { print count + 0 }'
+}
+
+setup_chroot_child_live() {
+    local sid=$1 mount_path=$2 pid root
+
+    # The mount appears before setup launches chroot. Require a process whose
+    # actual root is that mount, not just another setup tool in the session.
+    while IFS= read -r pid; do
+        root=$(sudo -n readlink -- "/proc/$pid/root" 2>/dev/null) || continue
+        [[ $root == "$mount_path" ]] && return 0
+    done < <(ps -eo sid=,pid=,stat= | awk -v sid="$sid" \
+        '$1 == sid && $3 !~ /^Z/ { print $2 }')
+    return 1
+}
+
+stop_interrupted_setup_session() {
+    local sid=$1 remaining
+
+    [[ $sid =~ ^[1-9][0-9]*$ ]] || return 1
+
+    # setup's bounded subprocesses use separate process groups. A dedicated
+    # session lets the fixture stop every child left after SIGKILLing setup.
+    sudo -n pkill -TERM -s "$sid" 2>/dev/null || true
+    for _ in {1..5}; do
+        remaining=$(setup_session_live_count "$sid") || {
+            echo "  Could not inspect interrupted setup session" >&2
+            return 1
+        }
+        [[ $remaining -eq 0 ]] && return 0
+        sleep 1
+    done
+    sudo -n pkill -KILL -s "$sid" 2>/dev/null || true
+    for _ in {1..10}; do
+        remaining=$(setup_session_live_count "$sid") || {
+            echo "  Could not inspect interrupted setup session" >&2
+            return 1
+        }
+        [[ $remaining -eq 0 ]] && return 0
+        sleep 1
+    done
+    echo "  Interrupted setup session still has $remaining live process(es)" >&2
+    return 1
+}
+
 test_interrupted_setup() {
     echo ""
     echo "=== Phase: interrupted setup recovery ==="
 
     # Use a separate named image so we don't risk the default image
     local img="interrupted-$$"
+    local mount_path="$HOME/.coop/rootfs-mount"
 
-    # Start building an image in the background
-    "$BINARY" setup -y --image "$img" --profile python,node \
-        >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
+    # Linux setup tools use separate process groups. Keep them in one session
+    # so the fixture can end descendants after crashing the setup parent.
+    local linux_session=0
+    local session_file="$tmpdir/int-session"
+    if [[ $(uname -s) == Linux ]]; then
+        linux_session=1
+        local required_tool
+        for required_tool in python3 ps pkill awk mountpoint readlink; do
+            if ! command -v "$required_tool" >/dev/null 2>&1; then
+                fail "interrupted setup prerequisites" "missing $required_tool"
+                return
+            fi
+        done
+        if mountpoint -q "$mount_path"; then
+            fail "interrupted setup starts with unmounted rootfs" "mount already active"
+            return
+        fi
+        # setsid(1) can fork when its caller is a process-group leader. Python
+        # calls setsid(2), records its own PID only after success, and execs
+        # in place; $! stays the setup PID and wait can prove SIGKILL occurred.
+        python3 -c '
+import os
+import sys
+os.setsid()
+with open(sys.argv[1], "x", encoding="ascii") as session_file:
+    session_file.write(f"{os.getpid()}\n")
+os.execvp(sys.argv[2], sys.argv[2:])
+' "$session_file" "$BINARY" setup -y --image "$img" --profile python,node \
+            >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
+    else
+        "$BINARY" setup -y --image "$img" --profile python,node \
+            >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
+    fi
     local setup_pid=$!
+    local setup_sid=""
 
-    # Wait for the build to actually start (poll stderr for build markers)
+    if [[ $linux_session -eq 1 ]]; then
+        # The launcher writes this private handoff only after setsid(2)
+        # succeeds. It remains available even if setup exits immediately.
+        for _ in {1..20}; do
+            if [[ -s $session_file ]]; then
+                IFS= read -r setup_sid < "$session_file" || true
+                break
+            fi
+            sleep 0.1
+        done
+        if [[ $setup_sid != "$setup_pid" ]]; then
+            kill -9 "$setup_pid" 2>/dev/null || true
+            wait "$setup_pid" 2>/dev/null || true
+            fail "interrupted setup isolated session" "leader PID and session ID differ"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+    fi
+
+    # On Linux, interrupt while the template mount is active. The old broad
+    # log marker could fire during download, before recovery had any mount to
+    # clean up. The Lima path retains its existing build marker.
     local waited=0
-    while [[ $waited -lt 90 ]]; do
+    local wait_limit=90
+    [[ $linux_session -eq 1 ]] && wait_limit=240
+    while [[ $waited -lt $wait_limit ]]; do
         # Check if process already exited (build finished before we could kill)
-        if ! kill -0 "$setup_pid" 2>/dev/null; then
+        if ! kill -0 "$setup_pid" 2>/dev/null \
+                || [[ $(ps -o stat= -p "$setup_pid" 2>/dev/null) == Z* ]]; then
             break
         fi
-        if grep -qi "building\|installing\|Starting builder\|downloading" \
-                "$tmpdir/int-stderr" 2>/dev/null; then
+        if [[ $linux_session -eq 1 ]] \
+                && mountpoint -q "$mount_path" \
+                && setup_chroot_child_live "$setup_sid" "$mount_path"; then
+            break
+        fi
+        if [[ $linux_session -eq 0 ]] \
+                && grep -qi "building\|installing\|Starting builder\|downloading" \
+                    "$tmpdir/int-stderr" 2>/dev/null; then
             break
         fi
         sleep 1
         waited=$((waited + 1))
     done
 
-    if ! kill -0 "$setup_pid" 2>/dev/null; then
-        # Process already exited — can't test interruption
-        wait "$setup_pid" 2>/dev/null || true
-        skip "interrupted setup" "build completed before kill"
-        coop images --delete "$img" 2>/dev/null || true
+    if ! kill -0 "$setup_pid" 2>/dev/null \
+            || [[ $(ps -o stat= -p "$setup_pid" 2>/dev/null) == Z* ]]; then
+        # A completed build cannot be interrupted; an early error is a test
+        # failure, not a reason to skip the recovery check.
+        local setup_rc=0
+        wait "$setup_pid" 2>/dev/null || setup_rc=$?
+        if [[ $linux_session -eq 1 ]] \
+                && ! stop_interrupted_setup_session "$setup_sid"; then
+            fail "interrupted setup fixture stopped" "live descendants remain"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+        if [[ $linux_session -eq 1 ]]; then
+            fail "interrupted setup reached build" "setup exited before interruption (status $setup_rc)"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+        elif [[ $setup_rc -eq 0 ]]; then
+            skip "interrupted setup" "build completed before kill"
+        else
+            fail "interrupted setup reached build" "setup exited before interruption"
+        fi
+        [[ $linux_session -eq 0 ]] && coop images --delete "$img" 2>/dev/null || true
         return
     fi
 
-    # Let it get deeper into the build
-    sleep 5
+    if [[ $linux_session -eq 1 ]] \
+            && { ! mountpoint -q "$mount_path" \
+                || [[ ! -f "$HOME/.coop/images/$img/rootfs-template.ext4.new" ]] \
+                || ! setup_chroot_child_live "$setup_sid" "$mount_path"; }; then
+        kill -9 "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        if ! stop_interrupted_setup_session "$setup_sid"; then
+            fail "interrupted setup fixture stopped" "live descendants remain"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+        fail "interrupted setup reached its chroot child" "no live chroot child after ${waited}s"
+        echo "  Retaining interrupted setup image $img for inspection" >&2
+        return
+    fi
+    [[ $linux_session -eq 1 ]] && pass "interrupted setup entered chroot"
 
-    # SIGKILL — bypasses signal handlers, simulates a crash
-    kill -9 "$setup_pid" 2>/dev/null
-    wait "$setup_pid" 2>/dev/null || true
+    # Let it get deeper into the build
+    [[ $linux_session -eq 0 ]] && sleep 5
+
+    # SIGKILL — bypasses signal handlers, simulates a crash. Require the
+    # signal exit status so a process that finished during the race cannot
+    # make this recovery check pass without an actual interruption.
+    local kill_rc=0 wait_rc=0
+    kill -9 "$setup_pid" 2>/dev/null || kill_rc=$?
+    wait "$setup_pid" 2>/dev/null || wait_rc=$?
+    if [[ $kill_rc -ne 0 || $wait_rc -ne 137 ]]; then
+        if [[ $linux_session -eq 1 ]] \
+                && ! stop_interrupted_setup_session "$setup_sid"; then
+            fail "interrupted setup fixture stopped" "live descendants remain"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+        fail "setup killed mid-build (SIGKILL)" "signal rc=$kill_rc, wait status=$wait_rc"
+        if [[ $linux_session -eq 1 ]]; then
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+        else
+            coop images --delete "$img" 2>/dev/null || true
+        fi
+        return
+    fi
     pass "setup killed mid-build (SIGKILL)"
+
+    if [[ $linux_session -eq 1 ]]; then
+        if ! setup_chroot_child_live "$setup_sid" "$mount_path"; then
+            if ! stop_interrupted_setup_session "$setup_sid"; then
+                fail "interrupted setup fixture stopped" "live descendants remain"
+            fi
+            fail "interrupted setup left an orphaned chroot child" "none remained after SIGKILL"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+        pass "interrupted setup left an orphaned chroot child"
+
+        # The parent died without running MountGuard. End the fixture's
+        # orphaned chroot work before checking recovery; a live child can
+        # legitimately keep the mount busy beyond recovery's 90s deadline.
+        if ! stop_interrupted_setup_session "$setup_sid"; then
+            fail "interrupted setup fixture stopped" "live descendants remain"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+        # Recovery must see the mount left by the crash. This trips if the
+        # fixture was killed before mounting or cleanup already removed it.
+        if mountpoint -q "$mount_path"; then
+            pass "interrupted rootfs remains mounted for recovery"
+        else
+            fail "interrupted rootfs remains mounted for recovery" "mount absent"
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+            return
+        fi
+    fi
 
     # Retry — setup should clean up leftover state and succeed
     if coop setup -y --image "$img" --profile python,node; then
@@ -8034,7 +9302,16 @@ test_interrupted_setup() {
     else
         fail "setup succeeds after interrupted build" "exit code: $?"
         echo "stderr: $HARNESS_ERR"
-        coop images --delete "$img" 2>/dev/null || true
+        if [[ $linux_session -eq 1 ]]; then
+            local mount_state=unmounted
+            mountpoint -q "$mount_path" && mount_state=mounted
+            echo "recovery diagnostics: rootfs=$mount_state, fixture session live=$(setup_session_live_count "$setup_sid")"
+        fi
+        if [[ $linux_session -eq 1 ]]; then
+            echo "  Retaining interrupted setup image $img for inspection" >&2
+        else
+            coop images --delete "$img" 2>/dev/null || true
+        fi
         return
     fi
 
@@ -8155,6 +9432,7 @@ test_creation_hooks_restore() {
     local inst_name=$1 source=$2 cfg=$3
     if coop_fails --config "$cfg" restore "$inst_name" --reprovision --no-agents -y &&
         [[ "$HARNESS_ERR" == *"global post_create failed"* ]] &&
+        [[ "$HARNESS_ERR" != *"--reprovision"* ]] &&
         guest_exec test -f /workspace/creation-input; then
         pass "reprovision resets creation progress and copies workspace before retrying saved hooks"
     else
@@ -8429,8 +9707,11 @@ test_guest_files() {
     test_guest_files_reprovision "$inst_name" "$cfg" "$source"
     test_guest_files_symlink "$inst_name" "$cfg"
     unset GUEST_INSTANCE
-    coop destroy "$inst_name"
-    untrack_instance "$inst_name"
+    if coop destroy "$inst_name"; then
+        untrack_instance "$inst_name"
+    else
+        fail "guest_files cleanup destroys the stopped instance" "$HARNESS_ERR"
+    fi
     test_guest_files_live_mount
 }
 
@@ -8657,19 +9938,38 @@ test_provision_failure() {
     echo ""
     echo "=== Phase: provision failure detection ==="
 
+    # Reuse the exact default-image definition built by test_setup. Omitting
+    # the suite profiles here changes the provision hash and legitimately makes
+    # the Lima image stale, which cannot be attributed to the named failure.
+    local default_setup=(setup -y)
+    if [[ -n "$PROFILES" ]]; then
+        default_setup+=(--profile "$PROFILES")
+    fi
+    if coop "${default_setup[@]}" \
+        && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* \
+            || "$HARNESS_ERR" == *"Golden image 'default': up to date"* ]]; then
+        pass "default image is complete before another image fails"
+    else
+        fail "default image is complete before another image fails" \
+            "setup did not reuse the existing image: $HARNESS_ERR"
+    fi
+
     # Inject a failure into the provision script via env var.
     # The coop checks COOP_TEST_INJECT_PROVISION_FAILURE and
     # appends 'exit 1' to the provision script before cleanup.
-    # setup --rebuild should fail with a clear error message.
+    # Use a separate image so the already-built default stays available.
+    local failed_image="provision-failure-$$"
     local rc=0
     local err
-    COOP_TEST_INJECT_PROVISION_FAILURE=1 "$BINARY" setup -y --rebuild >/dev/null 2>"$tmpdir/pf-stderr" || rc=$?
+    COOP_TEST_INJECT_PROVISION_FAILURE=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
+        --image "$failed_image" >/dev/null 2>"$tmpdir/pf-stderr" || rc=$?
     err=$(cat "$tmpdir/pf-stderr")
 
     if [[ $rc -ne 0 ]]; then
         pass "setup fails when provision script fails (exit $rc)"
     else
         fail "setup fails when provision script fails" "expected non-zero exit, got 0"
+        coop images --delete "$failed_image" >/dev/null 2>&1 || true
         return
     fi
 
@@ -8682,15 +9982,33 @@ test_provision_failure() {
         fail "error message mentions failure" "stderr: $err"
     fi
 
-    # Rebuild the golden image cleanly so subsequent tests work
-    echo "  Rebuilding clean golden image..."
-    if coop setup -y --rebuild; then
-        pass "clean rebuild succeeds after failure"
+    # The failure must not damage the default template. Its normal setup path
+    # should reuse the completed image, and a new VM must still boot from it.
+    if coop "${default_setup[@]}" \
+        && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* \
+            || "$HARNESS_ERR" == *"Golden image 'default': up to date"* ]]; then
+        pass "default image remains complete after another image fails"
     else
-        fail "clean rebuild succeeds after failure" "exit code: $?"
-        echo "FATAL: cannot continue without golden image"
-        exit 1
+        fail "default image remains complete after another image fails" \
+            "setup did not reuse the existing image: $HARNESS_ERR"
     fi
+
+    local inst_name="${INSTANCE}-after-provision-failure"
+    local workspace="$tmpdir/$inst_name-ws"
+    mkdir -p "$workspace"
+    if coop up "$workspace" --name "$inst_name" --no-agents; then
+        STARTED_INSTANCES+=("$inst_name")
+        if coop exec "$inst_name" -- true; then
+            pass "default image boots after another image fails"
+        else
+            fail "default image boots after another image fails" "stderr: $HARNESS_ERR"
+        fi
+        coop destroy "$inst_name" >/dev/null 2>&1 || true
+        untrack_instance "$inst_name"
+    else
+        fail "default image boots after another image fails" "stderr: $HARNESS_ERR"
+    fi
+    coop images --delete "$failed_image" >/dev/null 2>&1 || true
 }
 
 # ── Removed devcontainer CLI (pre-VM) ─────────────────────────
@@ -8773,7 +10091,7 @@ test_guest_user_alt() {
     local inst_name="${INSTANCE}-altuser"
     local alt_user="vscode"
 
-    # Setup a separate image whose `template_config.json` should record
+    # Setup a separate image whose `template-config.json` should record
     # guest_user=vscode and whose first boot should create the vscode
     # account at uid 1000.
     if coop setup -y --image "$img_name" --guest-user "$alt_user"; then
@@ -8783,24 +10101,26 @@ test_guest_user_alt() {
         return
     fi
 
-    # template_config.json must serialize the configured user — this is
+    # template-config.json must serialize the configured user — this is
     # what start/shell/exec read on subsequent invocations.
     local tc_path="$HOME/.coop/images/$img_name/template-config.json"
     if [[ -f "$tc_path" ]]; then
         if grep -q "\"guest_user\": *\"$alt_user\"" "$tc_path"; then
-            pass "template_config.json records guest_user=$alt_user"
+            pass "template-config.json records guest_user=$alt_user"
         else
-            fail "template_config.json records guest_user=$alt_user" "contents: $(cat "$tc_path")"
+            fail "template-config.json records guest_user=$alt_user" "contents: $(cat "$tc_path")"
         fi
     else
-        skip "template_config.json records guest_user=$alt_user" "config at $tc_path not found"
+        skip "template-config.json records guest_user=$alt_user" "config at $tc_path not found"
     fi
 
     # Create an instance from the alt-user image — no `--guest-user` flag
     # here on purpose; coop must read the persisted value.
-    local alt_ws="$tmpdir/${inst_name}-ws"
-    mkdir -p "$alt_ws"
-    if coop up "$alt_ws" --name "$inst_name" --no-agents --image "$img_name"; then
+    local alt_ws="$tmpdir/${inst_name}-ws" alt_mount="$tmpdir/${inst_name}-mount"
+    mkdir -p "$alt_ws" "$alt_mount"
+    echo "alternate user mount" > "$alt_mount/marker"
+    if coop up "$alt_ws" --name "$inst_name" --no-agents --image "$img_name" \
+            --extra-mount "$alt_mount:/data/project"; then
         STARTED_INSTANCES+=("$inst_name")
         pass "up (alt-user image) exits 0"
     else
@@ -8810,6 +10130,12 @@ test_guest_user_alt() {
     fi
 
     GUEST_INSTANCE="$inst_name"
+
+    if guest_exec test -f /data/project/marker && guest_exec touch /data/project/guest-write; then
+        pass "extra mount is populated and writable by $alt_user"
+    else
+        fail "extra mount is populated and writable by $alt_user" "$(guest_stderr)"
+    fi
 
     # whoami via SSH — this is the highest-signal assertion. If any
     # SshTarget construction site still hardcoded `ubuntu`, the session
@@ -8860,10 +10186,10 @@ test_guest_user_alt() {
     fi
 
     check_native_codex
-    if coop agent update "$inst_name" --codex -y; then
-        pass "agent update --codex uses the configured guest user"
+    if coop agent update "$inst_name" --agent codex; then
+        pass "agent update --agent codex uses the configured guest user"
     else
-        fail "agent update --codex uses the configured guest user" "stderr: $HARNESS_ERR"
+        fail "agent update --agent codex uses the configured guest user" "stderr: $HARNESS_ERR"
     fi
     check_native_codex
 
@@ -8933,7 +10259,26 @@ test_guest_user_alt() {
     fi
 }
 
+# Emit per-test elapsed time for both local runs and CI shard logs.
+run_timed_test() {
+    local started=$SECONDS
+    "$@"
+    printf 'TIMING test:%s %ds\n' "$1" "$((SECONDS - started))"
+}
+
 # ── Main ──────────────────────────────────────────────────────
+
+test_web_editor() {
+    echo ""
+    echo "=== Phase: web editor ==="
+    local probe name="${1:-$INSTANCE}"
+    probe="$(dirname "$0")/integration-web-editor.py"
+    if python3 "$probe" --binary "$BINARY" --name "$name" --config "$SUITE_CONFIG"; then
+        pass "browser editor installation, authentication, restart and cleanup"
+    else
+        fail "browser editor installation, authentication, restart and cleanup"
+    fi
+}
 
 main() {
     echo "coop integration tests"
@@ -8941,6 +10286,7 @@ main() {
     echo "Binary:   $BINARY"
     echo "Instance: $INSTANCE"
     echo "Profiles: ${PROFILES:-<none>}"
+    echo "Shard:    $SHARD"
     echo "Full:     $( [[ "$FULL" == "1" ]] && echo "yes" || echo "no (use --full for workspace/multi-instance tests)" )"
     echo ""
 
@@ -8962,134 +10308,170 @@ EOF
     verify_binary
 
     # Pre-VM tests
-    test_validate
-    test_invalid_names
-    test_mem_floor
-    test_profiles_cli
-    test_completions
-    test_removed_devcontainer_cli
-    test_guest_user_validation
-    test_pull_cli_validation
+    run_timed_test test_validate
+    run_timed_test test_invalid_names
+    run_timed_test test_mem_floor
+    run_timed_test test_profiles_cli
+    run_timed_test test_completions
+    run_timed_test test_removed_devcontainer_cli
+    run_timed_test test_guest_user_validation
+    run_timed_test test_pull_cli_validation
+
+    if [[ "$SHARD" == selective ]]; then
+        run_timed_test test_selective_image
+        summary
+        return
+    fi
 
     # Setup + primary instance
-    test_setup
-    test_up_creates_primary_instance
-    test_private_storage
-    test_start_rejects_missing_instance
-    test_duplicate_name
-    test_status_running
-    test_list_running
-    test_running_vm_completions
-    test_auto_resolve_running
-    test_shell_connectivity
-    test_firecracker_vsock_transport
-    test_ssh_alias
-    test_ssh_config
-    test_editor
-    test_exec
-    test_claude_bin_path
-    test_grok_bin_path
-    test_grok_settings_merge
-    test_claude_settings_merge
-    test_claude_onboarding_seed
-    test_codex_bin_path
-    test_codex_account_auth_support
-    test_codex_chatgpt_mode
-    test_codex_sandbox_bypass
-    test_agent_update
-    test_github_token_forwarding
-    test_term_handling
-    test_guest_environment
-    test_sudo
-    test_network
-    test_docker
-    test_logs
-    test_profiles
-    test_guest_fingerprint
-    test_vsock_control_without_guest_network
-    test_firecracker_isolated_network_mode
-    test_legacy_firecracker_control_compatibility
+    run_timed_test test_setup
+    # Keep the stateful primary-instance sequence together. Extended phases
+    # below create their own instances and only need the shared golden image.
+    if [[ "$SHARD" == all || "$SHARD" == lifecycle ]]; then
+        run_timed_test test_up_creates_primary_instance
+        run_timed_test test_firecracker_rejects_pid_outside_service_cgroup
+        run_timed_test test_failed_firecracker_exec_preserves_disk_and_cleans_tap
+        run_timed_test test_abrupt_launcher_exit_keeps_supervised_vm_manageable
+        run_timed_test test_private_storage
+        run_timed_test test_start_rejects_missing_instance
+        run_timed_test test_duplicate_name
+        run_timed_test test_status_running
+        run_timed_test test_list_running
+        run_timed_test test_running_vm_completions
+        run_timed_test test_auto_resolve_running
+        run_timed_test test_shell_connectivity
+        run_timed_test test_firecracker_vsock_transport
+        run_timed_test test_ssh_config
+        run_timed_test test_editor
+        run_timed_test test_web_editor
+        run_timed_test test_exec
+        run_timed_test test_claude_bin_path
+        run_timed_test test_grok_bin_path
+        run_timed_test test_grok_settings_merge
+        run_timed_test test_claude_settings_merge
+        run_timed_test test_claude_onboarding_seed
+        run_timed_test test_codex_bin_path
+        run_timed_test test_codex_account_auth_support
+        run_timed_test test_codex_chatgpt_mode
+        run_timed_test test_codex_sandbox_bypass
+        run_timed_test test_program_status
+        run_timed_test test_agent_update
+        run_timed_test test_github_token_forwarding
+        run_timed_test test_term_handling
+        run_timed_test test_guest_environment
+        run_timed_test test_sudo
+        run_timed_test test_network
+        run_timed_test test_docker
+        run_timed_test test_logs
+        run_timed_test test_profiles
+        run_timed_test test_guest_fingerprint
+        run_timed_test test_vsock_control_without_guest_network
+        run_timed_test test_firecracker_isolated_network_mode
+        run_timed_test test_legacy_firecracker_control_compatibility
 
-    # Stop + restart + stopped-state verification
-    test_stop_preserves_recent_writes
-    test_stop
-    test_stop_idempotency
-    test_auto_resolve_stopped
-    test_status_stopped
-    test_agent_update_stopped
-    test_list_stopped
-    test_stopped_vm_completions
-    test_resize_status
-    test_resize_retry_firecracker
-    test_reconfigure
-    test_commit_restore
-    test_private_storage
-    test_restart_stopped
-    test_restart_rejects_ignored_flags
-    test_restore_reprovision
-    test_destroy
-    test_auto_resolve_no_instances
-    test_list_empty
+        # Stop + restart + stopped-state verification
+        run_timed_test test_stop_preserves_recent_writes
+        run_timed_test test_stop
+        run_timed_test test_stop_idempotency
+        run_timed_test test_auto_resolve_stopped
+        run_timed_test test_status_stopped
+        run_timed_test test_agent_status_stopped
+        run_timed_test test_list_stopped
+        run_timed_test test_stopped_vm_completions
+        run_timed_test test_resize_disk_size
+        run_timed_test test_resize_retry_firecracker
+        run_timed_test test_resize_disk_start
+        run_timed_test test_reconfigure
+        if [[ "$SHARD" == all ]]; then
+            run_timed_test test_commit_restore
+        fi
+        run_timed_test test_private_storage
+        run_timed_test test_restart_stopped
+        run_timed_test test_restart_rejects_ignored_flags
+        run_timed_test test_restore_reprovision
+        run_timed_test test_destroy
+        run_timed_test test_auto_resolve_no_instances
+        run_timed_test test_list_empty
 
-    # Idempotency: re-run commands that should be safe to repeat
-    test_idempotency
+        # Idempotency: re-run commands that should be safe to repeat
+        run_timed_test test_idempotency
+
+    fi
+
+    if [[ "$SHARD" == features ]]; then
+        # Commit/restore needs a stopped primary instance but none of the
+        # preceding lifecycle phases. Keep its image and VM state on this runner.
+        run_timed_test test_up_creates_primary_instance
+        if ! coop stop "$INSTANCE"; then
+            fail "stop primary instance before commit/restore" "$HARNESS_ERR"
+        fi
+        run_timed_test test_commit_restore
+        run_timed_test test_destroy
+    fi
 
     # Extended tests (each manages its own instance lifecycle)
-    if [[ "$FULL" == "1" ]]; then
-        test_quickstart
-        test_up_project_workflow
-        test_git_repo
-        test_host_mount
-        test_host_mount_custom_guest_path
-        test_port_forwards
-        test_workspace_sync
-        test_appledouble_sidecars
-        test_multi_instance
-        test_named_images
-        test_guest_user_alt
-        test_custom_profiles
-        test_builtin_profiles
-        test_builtin_profile_plugins
-        test_post_start
-        test_guest_files
-        test_creation_hooks
-        test_creation_hook_cancellation
-        test_creation_failed_descendants
-        test_creation_restart_serialization
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == workspace ) ]]; then
+        run_timed_test test_up_larger_firecracker_disk
+        run_timed_test test_project_agent_workflow
+        run_timed_test test_up_project_workflow
+        run_timed_test test_git_repo
+        run_timed_test test_host_mount
+        run_timed_test test_lima_mount_state_boundary
+        run_timed_test test_host_mount_custom_guest_path
+        run_timed_test test_port_forwards
+        run_timed_test test_workspace_sync
+        run_timed_test test_appledouble_sidecars
+        run_timed_test test_multi_instance
+        run_timed_test test_custom_profiles
+        run_timed_test test_builtin_profile_plugins
+        run_timed_test test_post_start
+        run_timed_test test_creation_hooks
+        run_timed_test test_creation_hook_cancellation
+        run_timed_test test_creation_failed_descendants
+        run_timed_test test_creation_restart_serialization
+
+    fi
+
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == features ) ]]; then
+        run_timed_test test_builtin_profiles
+        run_timed_test test_guest_files
+        run_timed_test test_config_dir
+    fi
+
+    if [[ "$FULL" == "1" && ( "$SHARD" == all || "$SHARD" == config ) ]]; then
+        # This image/instance lifecycle is independent of the workspace phases.
+        run_timed_test test_guest_user_alt
 
         # Local marketplace directory copy
-        test_local_marketplace
+        run_timed_test test_local_marketplace
 
         # github = "pat" mode + per-repo token forwarding (uses a stub image)
-        test_github_pat_forwarding
-        test_no_github
-
-        # Config sources: Claude bundles, native discovery, preference refresh/recovery
-        test_config_dir
+        run_timed_test test_github_pat_forwarding
+        run_timed_test test_no_github
 
         # [guest_env] config block + literal-over-forwarded precedence
-        test_guest_env_config
+        run_timed_test test_guest_env_config
 
         # coop model local/remote: local-model wiring lands and reverts
-        test_local_model
+        run_timed_test test_local_model
 
         # credential-injecting proxy (#411): guest wiring, key suppression,
         # capability gate, teardown — Anthropic + OpenAI/Codex
-        test_proxy
+        run_timed_test test_proxy
 
         # Interrupted setup: SIGKILL mid-build, verify clean recovery
-        test_interrupted_setup
+        run_timed_test test_interrupted_setup
 
-        # Provision failure rebuilds the golden image, so run before
-        # destroy --all which removes it entirely.
-        test_provision_failure
+        # Provision failure uses a separate image and checks the default.
+        # Run before destroy --all, which removes all images.
+        run_timed_test test_provision_failure
 
         # destroy --all wipes every coop-managed instance on the host,
         # not just ones this run created. Gate behind an opt-in env var
         # so dev machines aren't silently cleared. Run last because it
         # also removes the golden image.
         if [[ "${COOP_TEST_DESTRUCTIVE:-0}" == "1" ]]; then
-            test_destroy_all
+            run_timed_test test_destroy_all
             echo ""
             echo "NOTE: destroy --all removed the golden image."
             echo "      Run 'coop setup -y' before next use."

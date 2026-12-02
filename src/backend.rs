@@ -168,7 +168,7 @@ impl RunningInstance {
     /// Mint a `RunningInstance` after a successful live-state probe.
     ///
     /// Crate-private so only backend impls can construct one. Callers
-    /// use [`VmBackend::as_running`] (which delegates here).
+    /// use [`VmBackend::as_running`] or [`VmBackend::visit_running_for_status`].
     pub(crate) fn new(inst: Instance, target: SshTarget) -> Self {
         Self { inst, target }
     }
@@ -216,6 +216,14 @@ pub struct InstanceOperationGuard {
 }
 
 impl InstanceOperationGuard {
+    /// Recover a stopped proof without releasing the operation lock. The
+    /// caller must have completed a backend operation that leaves the VM
+    /// stopped while this guard was held.
+    pub(crate) fn into_stopped(self, inst: Instance) -> StoppedInstance {
+        let Self { _lock: lock } = self;
+        StoppedInstance::new(inst, lock)
+    }
+
     /// Reacquire lifecycle serialization after running an arbitrary guest hook
     /// without the lock, then let the caller revalidate the resulting state.
     pub(crate) fn acquire(inst: &Instance) -> Result<Self> {
@@ -255,8 +263,10 @@ pub(crate) fn lock_instance_operation(inst: &Instance) -> Result<FileLock> {
 
 // ── SSH target ────────────────────────────────────────────────
 
+#[cfg(any(target_os = "macos", test))]
 const MAX_HOSTNAME_LEN: usize = 253;
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_hostname(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("Hostname must not be empty");
@@ -284,6 +294,7 @@ fn validate_hostname(name: &str) -> Result<()> {
 pub struct Hostname(String);
 
 impl Hostname {
+    #[cfg(any(target_os = "macos", test))]
     pub fn new(name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         validate_hostname(&name)?;
@@ -658,7 +669,7 @@ impl SshTarget {
             "ControlPath={}",
             crate::openssh::config_path(socket, "SSH control socket path")?
         );
-        ssh.args(["-O", "exit", "-o", &control_arg, &self.addr()]);
+        ssh.args(["-O", "exit", "-o", &control_arg, "--", &self.addr()]);
         Ok(ssh)
     }
 
@@ -687,6 +698,7 @@ impl SshTarget {
         let cmd = command.into_string();
         let status = self
             .ssh_command()?
+            .arg("--")
             .arg(self.addr())
             .arg(&cmd)
             .status()
@@ -696,6 +708,28 @@ impl SshTarget {
             bail!("SSH command failed: {cmd}");
         }
         Ok(())
+    }
+
+    /// Execute a guest command with bounded output and a separate deadline.
+    /// A timeout kills the local SSH process; the remote command may still
+    /// finish, so callers must keep their recovery intent until success.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn exec_bounded(
+        &self,
+        command: RemoteCommand,
+        deadline: Duration,
+    ) -> Result<crate::process_output::BoundedOutput> {
+        let mut ssh = self.ssh_command()?;
+        ssh.arg("--").arg(self.addr()).arg(command.into_string());
+        crate::process_output::run_bounded_tail(
+            &mut ssh,
+            crate::process_output::CapturePolicy {
+                stdout_max: 4096,
+                stderr_max: 4096,
+                completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+            },
+        )
+        .context("Guest command did not complete; its outcome may be unknown")
     }
 
     /// Run a command on the guest via SSH, piping `stdin` to the remote shell.
@@ -709,6 +743,7 @@ impl SshTarget {
         let cmd = command.into_string();
         let mut child = self
             .ssh_command()?
+            .arg("--")
             .arg(self.addr())
             .arg(&cmd)
             .stdin(Stdio::piped())
@@ -739,6 +774,7 @@ impl SshTarget {
         let command = command.into_string();
         let status = self
             .ssh_command()?
+            .arg("--")
             .arg(self.addr())
             .arg(command)
             .stdout(std::process::Stdio::null())
@@ -754,6 +790,7 @@ impl SshTarget {
 
         let status = self
             .ssh_mux_command()?
+            .arg("--")
             .arg(self.addr())
             .arg(command)
             .stdout(std::process::Stdio::null())
@@ -802,7 +839,8 @@ impl SshTarget {
     /// SCP a local file to the guest.
     pub fn scp_to(&self, local: &HostPath, remote: &GuestPath) -> Result<()> {
         let status = crate::openssh::scp_command(self)?
-            .arg(local.as_path())
+            .arg("--")
+            .arg(std::path::absolute(local.as_path()).context("Failed to resolve local SCP path")?)
             .arg(format!("{}:{remote}", self.addr()))
             .status()
             .context("Failed to run scp")?;
@@ -817,7 +855,8 @@ impl SshTarget {
     pub fn scp_to_recursive(&self, local: &HostPath, remote: &GuestPath) -> Result<()> {
         let status = crate::openssh::scp_command(self)?
             .arg("-r")
-            .arg(local.as_path())
+            .arg("--")
+            .arg(std::path::absolute(local.as_path()).context("Failed to resolve local SCP path")?)
             .arg(format!("{}:{remote}", self.addr()))
             .status()
             .context("Failed to run scp")?;
@@ -841,6 +880,7 @@ impl SshTarget {
     pub fn capture(&self, cmd: &str) -> Result<String> {
         let output = self
             .ssh_command()?
+            .arg("--")
             .arg(self.addr())
             .arg(cmd)
             .stderr(std::process::Stdio::null())
@@ -888,7 +928,10 @@ impl SshSession {
     pub fn command(&self, options: &[String], remote: &str) -> Result<Command> {
         let mut ssh = self.target.ssh_command()?;
         let remote = self.env.wrap_command(&mut ssh, remote)?;
-        ssh.args(options).arg(self.target.addr()).arg(remote);
+        ssh.args(options)
+            .arg("--")
+            .arg(self.target.addr())
+            .arg(remote);
         Ok(ssh)
     }
 
@@ -926,16 +969,8 @@ pub struct ResourceUsage {
 
 impl std::fmt::Display for ResourceUsage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mem_pct = if self.mem_total_mib > 0 {
-            self.mem_used_mib * 100 / self.mem_total_mib
-        } else {
-            0
-        };
-        let disk_pct = if self.disk_total_mib > 0 {
-            self.disk_used_mib * 100 / self.disk_total_mib
-        } else {
-            0
-        };
+        let mem_pct = self.memory_percent();
+        let disk_pct = self.disk_percent();
         write!(
             f,
             "Load: {:.2}  Mem: {}/{} MiB ({mem_pct}%)  \
@@ -950,19 +985,20 @@ impl std::fmt::Display for ResourceUsage {
 }
 
 impl ResourceUsage {
-    /// Compact single-line summary for multi-instance listing.
-    pub fn summary(&self) -> String {
-        let mem_pct = if self.mem_total_mib > 0 {
+    pub(crate) fn memory_percent(&self) -> u64 {
+        if self.mem_total_mib > 0 {
             self.mem_used_mib * 100 / self.mem_total_mib
         } else {
             0
-        };
-        let disk_pct = if self.disk_total_mib > 0 {
+        }
+    }
+
+    pub(crate) fn disk_percent(&self) -> u64 {
+        if self.disk_total_mib > 0 {
             self.disk_used_mib * 100 / self.disk_total_mib
         } else {
             0
-        };
-        format!("load={:.2} mem={mem_pct}% disk={disk_pct}%", self.load_1m)
+        }
     }
 }
 
@@ -1044,8 +1080,15 @@ fn parse_meminfo_kib(value: &str) -> Option<u64> {
 /// minted earlier. Setup first rejects backend-unsupported explicit inputs.
 /// Warnings are dropped here; they are surfaced once at the handler via
 /// [`CoopConfig::validate_and_warn`].
+#[cfg(test)]
 pub fn boot_preflight(cfg: &CoopConfig) -> Result<()> {
-    cfg.validate().map(drop)
+    boot_preflight_for_agents(cfg, &crate::agents::AgentSet::default())
+}
+
+pub fn boot_preflight_for_agents(cfg: &CoopConfig, agents: &crate::agents::AgentSet) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    crate::firecracker_install::require_managed_path(&cfg.firecracker_bin)?;
+    cfg.validate_for_agents(agents).map(drop)
 }
 
 fn setup_preflight(
@@ -1058,7 +1101,8 @@ fn setup_preflight(
         &opts.extra_packages,
         opts.post_install.as_ref(),
     )?;
-    boot_preflight(cfg)
+    let agents = crate::setup::preflight_setup_agent_selection(cfg, opts)?;
+    boot_preflight_for_agents(cfg, &agents)
 }
 
 /// VM backend for managing guest lifecycle.
@@ -1108,6 +1152,14 @@ pub trait VmBackend: std::fmt::Display {
         cfg: &CoopConfig,
         running: RunningInstance,
     ) -> Result<(StoppedInstance, StopOutcome)>;
+    /// Stop a VM started for a resize while retaining the operation lock.
+    /// No user forwards or agent bootstrap were installed on this boot.
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance>;
     /// Finish backend cleanup for a confirmed-stopped instance.
     /// Lima has no host TAP; Firecracker deletes it while the operation lock
     /// carried by `stopped` prevents a concurrent restart.
@@ -1132,19 +1184,22 @@ pub trait VmBackend: std::fmt::Display {
     /// survives restarts rather than being reset from the global config.
     ///
     /// Firecracker writes the JSON atomically and does not boot the VM;
-    /// Lima must `limactl start` to validate and apply the new spec, and
-    /// restores the previous `lima.yaml` if that start fails. When
+    /// Lima must `limactl start` to validate and apply the new spec. A failed
+    /// start restores the previous configuration only after the backend
+    /// confirms the instance is stopped. When
     /// `start_after` is true the instance is left running; otherwise it
     /// ends stopped (Lima stops it again after the validation boot).
-    /// Gated on a [`StoppedInstance`] like [`Self::resize_disk`].
+    /// Consumes the [`StoppedInstance`] because applying the change may boot
+    /// the VM. The returned guard retains the operation lock without claiming
+    /// the instance is still stopped.
     fn set_machine_resources(
         &self,
         cfg: &CoopConfig,
-        stopped: &StoppedInstance,
+        stopped: StoppedInstance,
         mem: Option<VmMemory>,
         vcpus: Option<NonZeroU8>,
         start_after: bool,
-    ) -> Result<()>;
+    ) -> Result<InstanceOperationGuard>;
     /// Save a stopped instance's filesystem and matching metadata as image
     /// `image`. Takes a [`StoppedInstance`] observation and lock through
     /// publication. Overwriting an existing image is the caller's decision,
@@ -1169,10 +1224,19 @@ pub trait VmBackend: std::fmt::Display {
         image: &ImageName,
     ) -> Result<()>;
     fn is_running(&self, inst: &Instance) -> bool;
+    /// Point-in-time observations for list output, in input order.
+    /// Never use these observations to authorize lifecycle operations.
+    fn list_running(&self, instances: &[Instance]) -> Vec<bool> {
+        instances.iter().map(|inst| self.is_running(inst)).collect()
+    }
+    /// Fallible batch probe for decisions that require every instance's state
+    /// to be known. Unlike `list_running`, an uncertain state cannot select a
+    /// different instance by omission.
+    fn probe_running_states(&self, instances: &[Instance]) -> Result<Vec<bool>>;
     /// Probe the live state of `inst`, returning a `RunningInstance`
-    /// when it is up. This is the single chokepoint for "is this VM
-    /// alive?" — call sites that need to operate on a running VM
-    /// should ask via this method rather than open-coding the check.
+    /// when it is up. Call sites that need to operate on a running VM
+    /// should ask via this method rather than open-coding the check; on Lima,
+    /// unnamed status uses [`Self::visit_running_for_status`] to share one inventory.
     ///
     /// The two failure modes are kept distinct so callers probe once
     /// and never conflate them: `Ok(None)` means the instance is
@@ -1182,16 +1246,28 @@ pub trait VmBackend: std::fmt::Display {
     /// consumed; callers that need it in the not-running branch can
     /// clone before calling.
     fn as_running(&self, cfg: &CoopConfig, inst: Instance) -> Result<Option<RunningInstance>>;
+    /// Visit instances for an unnamed status report in input order. Lima can
+    /// share one inventory while retaining the stopped/uncertain distinction.
+    fn visit_running_for_status(
+        &self,
+        cfg: &CoopConfig,
+        instances: &[Instance],
+        visit: &mut dyn FnMut(usize, Option<RunningInstance>) -> Result<()>,
+    ) -> Result<()> {
+        for (index, inst) in instances.iter().enumerate() {
+            visit(index, self.as_running(cfg, inst.clone())?)?;
+        }
+        Ok(())
+    }
     /// Probe the live state of `inst` and return a [`StoppedInstance`]
     /// only when it is confirmed stopped. The dual of [`Self::as_running`] — used
     /// to gate operations (like `resize_disk`) that require the VM to
     /// be stopped. Returns `Err` for running, absent, unknown, or failed probes.
     fn as_stopped(&self, inst: Instance) -> Result<StoppedInstance>;
-    /// Render a human-readable status report for a running instance.
-    /// Takes `&RunningInstance` so the precondition is part of the
-    /// signature — status reporting probes the live guest (load,
-    /// memory) and only makes sense while the VM is up.
-    fn status(&self, cfg: &CoopConfig, running: &RunningInstance) -> Result<String>;
+    /// Probe and render a named human status report. `None` means the instance
+    /// is confirmed stopped; an uncertain state remains an error. Lima shares
+    /// one inventory entry between the state probe and report construction.
+    fn status_named(&self, cfg: &CoopConfig, inst: &Instance) -> Result<Option<String>>;
     /// Stream logs from a running instance.
     ///
     /// Takes `&RunningInstance` so the running precondition is part
@@ -1200,6 +1276,11 @@ pub trait VmBackend: std::fmt::Display {
     /// is producing new output.
     fn stream_logs(&self, cfg: &CoopConfig, running: &RunningInstance, mode: LogMode)
     -> Result<()>;
+    /// Show a bounded snapshot after a confirmed stop. Following a stopped VM
+    /// has no meaning, so this path has no `LogMode` parameter.
+    fn snapshot_stopped_logs(&self, _inst: &Instance) -> Result<()> {
+        bail!("This VM is stopped and has no saved logs; run `coop logs` while it is running")
+    }
     fn ssh_target(&self, cfg: &CoopConfig, inst: &Instance) -> Result<SshTarget>;
     fn disk_path(&self, inst: &Instance) -> Result<PathBuf>;
     /// The address the guest uses to reach a server running on the host,
@@ -1215,8 +1296,7 @@ pub trait VmBackend: std::fmt::Display {
     ///
     /// On Firecracker this means the template rootfs (`rootfs-template.ext4`).
     /// On Lima it means both the base disk (`lima-base.img`) and the start
-    /// template (`lima-template.yaml`). Used by `coop quickstart` to skip
-    /// `setup` when nothing needs building.
+    /// template (`lima-template.yaml`).
     fn image_is_built(&self, cfg: &CoopConfig, image: &ImageName) -> bool;
 }
 
@@ -1244,14 +1324,86 @@ fn start_firecracker_existing(cfg: &CoopConfig, inst: &Instance) -> Result<()> {
     if inst.probe_liveness()? {
         bail!("Instance '{}' is already running", inst.name);
     }
-    boot_preflight(cfg)?;
+    boot_preflight_for_agents(cfg, &inst.agents()?)?;
+    crate::firecracker_install::configured_firecracker(&cfg.firecracker_bin)?;
+    crate::firecracker_service::require_system_manager()?;
+    crate::firecracker_jail::require_jail_tools()?;
+    crate::firecracker_runtime::ensure_jailed(inst)?;
     let vm = crate::vm::FirecrackerVm::new(cfg, inst);
     vm.configure()?;
     if inst.firecracker_network() == FirecrackerNetworkMode::Open {
         crate::network::setup_tap(&cfg.network, inst)?;
     }
-    let running = vm.start()?;
-    running.wait_for_boot()
+    start_firecracker_with_cleanup(cfg, inst, vm)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_firecracker_with_cleanup(
+    cfg: &CoopConfig,
+    inst: &Instance,
+    vm: crate::vm::FirecrackerVm<'_, crate::vm::Configured>,
+) -> Result<()> {
+    crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
+    let result = vm
+        .start()
+        .and_then(|running| running.wait_for_boot())
+        .and_then(|()| crate::disk_growth::complete_if_pending(cfg, inst));
+    let Err(error) = result else { return Ok(()) };
+    match inst.probe_liveness() {
+        Ok(false) => {
+            let runtime = crate::vm::cleanup_runtime_paths(inst)
+                .and_then(|()| crate::firecracker_jail::cleanup_stopped(inst));
+            let network = crate::network::teardown_tap(&cfg.network, inst);
+            match (runtime, network) {
+                (Ok(()), Ok(())) => Err(error.context("Firecracker is confirmed stopped")),
+                (Err(cleanup), Ok(())) | (Ok(()), Err(cleanup)) => {
+                    Err(error.context(format!("Stopped Firecracker cleanup failed: {cleanup:#}")))
+                }
+                (Err(runtime), Err(network)) => Err(error.context(format!(
+                    "Stopped Firecracker runtime and TAP cleanup failed: {runtime:#}; {network:#}"
+                ))),
+            }
+        }
+        Ok(true) => Err(error.context(
+            "Firecracker service remains running; inspect it before stopping or retrying",
+        )),
+        Err(probe) => Err(error.context(format!(
+            "Firecracker process state is uncertain ({probe:#}); PID, sockets, TAP, and disk retained"
+        ))),
+    }
+}
+
+/// A failed readiness wait does not prove the VM stopped. Only roll back a
+/// machine spec after a fresh liveness probe confirms that it is stopped.
+#[cfg(not(target_os = "macos"))]
+fn recover_firecracker_machine_start(
+    name: &str,
+    start_error: anyhow::Error,
+    state: Result<bool>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> anyhow::Error {
+    match state {
+        Ok(true) => start_error.context(format!(
+            "Instance '{name}' started but did not become ready. It is still running with the \
+             resized machine resources; inspect it with `coop status {name}` and stop it \
+             before retrying the resize",
+        )),
+        Ok(false) => match rollback() {
+            Ok(()) => start_error.context(format!(
+                "Instance '{name}' is stopped; restored its previous machine resources \
+                 after the failed start",
+            )),
+            Err(revert) => start_error.context(format!(
+                "Instance '{name}' is stopped, but restoring its previous machine \
+                 resources failed: {revert:#}. Inspect its machine config before retrying",
+            )),
+        },
+        Err(probe) => start_error.context(format!(
+            "Could not determine whether instance '{name}' is running after the failed \
+             start: {probe:#}. Its resized machine resources remain configured; inspect \
+             the instance before retrying",
+        )),
+    }
 }
 
 /// Build the legacy Linux/Firecracker TCP control transport.
@@ -1264,7 +1416,7 @@ pub(crate) fn legacy_firecracker_tcp_target(
     cfg: &CoopConfig,
     inst: &Instance,
 ) -> Result<SshTarget> {
-    let guest_user = persisted_guest_user(cfg, &inst.image);
+    let guest_user = persisted_instance_guest_user(cfg, inst)?;
     Ok(SshTarget::tcp(
         Hostname::from(inst.guest_ip()),
         cfg.ssh_port,
@@ -1279,7 +1431,7 @@ pub(crate) fn firecracker_ssh_target(cfg: &CoopConfig, inst: &Instance) -> Resul
     match inst.firecracker_control() {
         FirecrackerControlMode::LegacyTcp => legacy_firecracker_tcp_target(cfg, inst),
         FirecrackerControlMode::Vsock | FirecrackerControlMode::VsockIsolated => {
-            let guest_user = persisted_guest_user(cfg, &inst.image);
+            let guest_user = persisted_instance_guest_user(cfg, inst)?;
             let guest_port =
                 NonZeroU32::new(22).context("fixed SSH vsock port must be non-zero")?;
             SshTarget::firecracker_vsock(
@@ -1347,7 +1499,10 @@ impl VmBackend for FirecrackerBackend {
         if inst.probe_liveness()? {
             bail!("Instance '{}' is already running", inst.name);
         }
-        boot_preflight(cfg)?;
+        boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::firecracker_install::configured_firecracker(&cfg.firecracker_bin)?;
+        crate::firecracker_service::require_system_manager()?;
+        crate::firecracker_jail::require_jail_tools()?;
         crate::config::validate_firecracker_modes(
             inst.firecracker_control(),
             inst.firecracker_network(),
@@ -1362,11 +1517,11 @@ impl VmBackend for FirecrackerBackend {
         if inst.firecracker_network() == FirecrackerNetworkMode::Open {
             crate::network::setup_tap(&cfg.network, inst)?;
         }
-        let running = vm.start()?;
-        running.wait_for_boot()
+        start_firecracker_with_cleanup(cfg, inst, vm)
     }
 
     fn start_existing(&self, cfg: &CoopConfig, inst: &Instance) -> Result<()> {
+        crate::restore_intent::ensure_contract_ready(inst)?;
         let _operation = lock_instance_operation(inst)?;
         crate::config::validate_firecracker_modes(
             inst.firecracker_control(),
@@ -1382,6 +1537,7 @@ impl VmBackend for FirecrackerBackend {
         stopped: StoppedInstance,
     ) -> Result<InstanceOperationGuard> {
         let inst = stopped.instance();
+        crate::restore_intent::ensure_contract_ready(inst)?;
         crate::config::validate_firecracker_modes(
             inst.firecracker_control(),
             inst.firecracker_network(),
@@ -1398,6 +1554,8 @@ impl VmBackend for FirecrackerBackend {
     ) -> Result<(StoppedInstance, StopOutcome)> {
         let (inst, _target) = running.into_parts();
         let operation = lock_instance_operation(&inst)?;
+        crate::model_apply::cancel(&inst)?;
+        crate::web_editor::stop(&inst)?;
         let outcome = if inst.probe_liveness()? {
             let vm = crate::vm::FirecrackerVm::from_running_unchecked(cfg, &inst);
             vm.stop()?;
@@ -1408,8 +1566,23 @@ impl VmBackend for FirecrackerBackend {
         Ok((StoppedInstance::new(inst, operation), outcome))
     }
 
+    fn stop_started_with_guard(
+        &self,
+        cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        if inst.probe_liveness()? {
+            crate::vm::FirecrackerVm::from_running_unchecked(cfg, inst).stop()?;
+        }
+        Ok(operation.into_stopped(inst.clone()))
+    }
+
     fn cleanup_stopped(&self, cfg: &CoopConfig, stopped: &StoppedInstance) -> Result<()> {
-        let runtime = crate::vm::cleanup_runtime_paths(stopped.instance());
+        let runtime = crate::vm::cleanup_runtime_paths(stopped.instance())
+            .and_then(|()| crate::firecracker_jail::cleanup_stopped(stopped.instance()));
         let network = crate::network::teardown_tap(&cfg.network, stopped.instance());
         match (runtime, network) {
             (Ok(()), Ok(())) => Ok(()),
@@ -1422,44 +1595,56 @@ impl VmBackend for FirecrackerBackend {
 
     fn destroy_instance(&self, cfg: &CoopConfig, inst: &Instance) -> Result<()> {
         let _operation = lock_instance_operation(inst)?;
+        crate::model_apply::cancel(inst)?;
+        crate::proxy::stop_checked(inst)?;
+        let _selection = crate::github_assignment::lock_selection(inst)?;
         if inst.probe_liveness()? {
+            crate::web_editor::stop(inst)?;
             let vm = crate::vm::FirecrackerVm::from_running_unchecked(cfg, inst);
             vm.stop()?;
         }
+        crate::vm::cleanup_runtime_paths(inst)?;
+        crate::firecracker_jail::cleanup_stopped(inst)?;
         crate::network::teardown_tap(&cfg.network, inst)?;
-        if inst.dir.exists()
-            && let Err(e) = Cmd::new("rm").args(["-rf"]).arg(&inst.dir).sudo().run()
-        {
-            tracing::debug!(
-                "Failed to remove instance dir {} (non-fatal): {e}",
-                inst.dir.display()
-            );
+        if inst.dir.exists() {
+            // A failed patch-time unmount must not let rm descend into the
+            // guest filesystem or unlink its still-mounted backing file.
+            crate::privileged_disk::ensure_disk_unmounted(&inst.rootfs_path())?;
+            Cmd::new("rm")
+                .args(["-rf", "--"])
+                .arg(&inst.dir)
+                .sudo()
+                .run()
+                .context("Cannot remove destroyed Firecracker instance data")?;
         }
+        crate::firecracker_jail::release_identity(inst)?;
         Ok(())
     }
 
     fn destroy_shared(&self, cfg: &CoopConfig) {
         let images_dir = cfg.images_dir();
         if images_dir.exists()
-            && let Err(e) = Cmd::new("rm").args(["-rf"]).arg(&images_dir).sudo().run()
+            && let Err(e) = Cmd::new("rm")
+                .args(["-rf", "--"])
+                .arg(&images_dir)
+                .sudo()
+                .run()
         {
             tracing::debug!("Failed to remove images dir (non-fatal): {e}");
         }
 
         crate::network::teardown_all(&cfg.network);
-        tracing::info!("Removing kernel and Firecracker binary");
-        for path in [cfg.vm.kernel_path.clone(), cfg.firecracker_bin.clone()] {
+        tracing::info!("Removing kernel and legacy data-directory Firecracker binaries");
+        for path in [
+            cfg.vm.kernel_path.to_path_buf(),
+            cfg.data_dir.join("firecracker"),
+            cfg.data_dir.join("jailer"),
+        ] {
             if path.exists()
-                && let Err(e) = Cmd::new("rm").arg("-f").arg(&path).sudo().run()
+                && let Err(e) = Cmd::new("rm").arg("-f").arg("--").arg(&path).sudo().run()
             {
                 tracing::debug!("Failed to remove {} (non-fatal): {e}", path.display());
             }
-        }
-        let jailer = cfg.data_dir.join("jailer");
-        if jailer.exists()
-            && let Err(e) = Cmd::new("rm").arg("-f").arg(&jailer).sudo().run()
-        {
-            tracing::debug!("Failed to remove jailer (non-fatal): {e}");
         }
     }
 
@@ -1469,7 +1654,7 @@ impl VmBackend for FirecrackerBackend {
             bail!("Image '{image}' does not exist");
         }
         Cmd::new("rm")
-            .args(["-rf"])
+            .args(["-rf", "--"])
             .arg(&dir)
             .sudo()
             .run()
@@ -1491,26 +1676,26 @@ impl VmBackend for FirecrackerBackend {
     fn set_machine_resources(
         &self,
         cfg: &CoopConfig,
-        stopped: &StoppedInstance,
+        stopped: StoppedInstance,
         mem: Option<VmMemory>,
         vcpus: Option<NonZeroU8>,
         start_after: bool,
-    ) -> Result<()> {
+    ) -> Result<InstanceOperationGuard> {
         let inst = stopped.instance();
         // Snapshot the prior spec so a failed validation boot can be rolled
-        // back — otherwise `configure()` would re-read the rejected value on
-        // every subsequent `coop start` and the instance would stay wedged.
+        // back once the VM is confirmed stopped. Otherwise `configure()`
+        // would re-read the rejected value on every subsequent `coop start`.
         let previous = crate::vm::machine_resources(inst)?;
         crate::vm::set_machine_resources(inst, mem.map(VmMemory::get), vcpus)?;
-        if start_after && let Err(e) = start_firecracker_existing(cfg, inst) {
-            if let Err(revert) =
-                crate::vm::set_machine_resources(inst, Some(previous.0), Some(previous.1))
-            {
-                tracing::error!("Failed to revert machine config after failed start: {revert}");
-            }
-            return Err(e.context("Failed to start after reconfigure — reverted machine config"));
+        if start_after && let Err(start_error) = start_firecracker_existing(cfg, inst) {
+            return Err(recover_firecracker_machine_start(
+                inst.name.as_str(),
+                start_error,
+                inst.probe_liveness(),
+                || crate::vm::set_machine_resources(inst, Some(previous.0), Some(previous.1)),
+            ));
         }
-        Ok(())
+        Ok(stopped.into_operation_guard())
     }
 
     fn commit_disk(
@@ -1542,6 +1727,10 @@ impl VmBackend for FirecrackerBackend {
         inst.is_running()
     }
 
+    fn probe_running_states(&self, instances: &[Instance]) -> Result<Vec<bool>> {
+        instances.iter().map(Instance::probe_liveness).collect()
+    }
+
     fn as_running(&self, cfg: &CoopConfig, inst: Instance) -> Result<Option<RunningInstance>> {
         if !inst.probe_liveness()? {
             return Ok(None);
@@ -1560,12 +1749,16 @@ impl VmBackend for FirecrackerBackend {
                 inst.name,
             );
         }
+        crate::web_editor::stop(&inst)?;
         Ok(StoppedInstance::new(inst, lock))
     }
 
-    fn status(&self, cfg: &CoopConfig, running: &RunningInstance) -> Result<String> {
+    fn status_named(&self, cfg: &CoopConfig, inst: &Instance) -> Result<Option<String>> {
+        let Some(running) = self.as_running(cfg, inst.clone())? else {
+            return Ok(None);
+        };
         let vm = crate::vm::FirecrackerVm::from_running_unchecked(cfg, running.instance());
-        vm.status()
+        vm.status().map(Some)
     }
 
     fn stream_logs(
@@ -1576,6 +1769,17 @@ impl VmBackend for FirecrackerBackend {
     ) -> Result<()> {
         let vm = crate::vm::FirecrackerVm::from_running_unchecked(cfg, running.instance());
         vm.stream_logs(mode)
+    }
+
+    fn snapshot_stopped_logs(&self, inst: &Instance) -> Result<()> {
+        let _operation = lock_instance_operation(inst)?;
+        if inst.probe_liveness()? {
+            bail!(
+                "Instance '{}' started while reading its saved logs; retry `coop logs`",
+                inst.name
+            );
+        }
+        crate::firecracker_jail::snapshot_stopped_log(inst)
     }
 
     fn ssh_target(&self, cfg: &CoopConfig, inst: &Instance) -> Result<SshTarget> {
@@ -1634,13 +1838,16 @@ impl VmBackend for LimaBackend {
         mounts: &[crate::config::Mount],
     ) -> Result<()> {
         let _operation = lock_instance_operation(inst)?;
-        boot_preflight(cfg)?;
+        boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::create_and_start(cfg, inst, disk_gib, mounts)
     }
 
     fn start_existing(&self, cfg: &CoopConfig, inst: &Instance) -> Result<()> {
+        crate::restore_intent::ensure_contract_ready(inst)?;
         let _operation = lock_instance_operation(inst)?;
-        boot_preflight(cfg)?;
+        boot_preflight_for_agents(cfg, &inst.agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(inst)?;
         crate::lima::start_existing(cfg, inst)
     }
 
@@ -1649,7 +1856,9 @@ impl VmBackend for LimaBackend {
         cfg: &CoopConfig,
         stopped: StoppedInstance,
     ) -> Result<InstanceOperationGuard> {
-        boot_preflight(cfg)?;
+        crate::restore_intent::ensure_contract_ready(stopped.instance())?;
+        boot_preflight_for_agents(cfg, &stopped.instance().agents()?)?;
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::start_existing(cfg, stopped.instance())?;
         Ok(stopped.into_operation_guard())
     }
@@ -1661,6 +1870,8 @@ impl VmBackend for LimaBackend {
     ) -> Result<(StoppedInstance, StopOutcome)> {
         let (inst, _target) = running.into_parts();
         let operation = lock_instance_operation(&inst)?;
+        crate::model_apply::cancel(&inst)?;
+        crate::web_editor::stop(&inst)?;
         let outcome = match crate::lima::probe_state(&inst)? {
             Some(crate::lima::LimaState::Running) => {
                 crate::lima::stop_running(&inst)?;
@@ -1673,8 +1884,29 @@ impl VmBackend for LimaBackend {
         Ok((StoppedInstance::new(inst, operation), outcome))
     }
 
+    fn stop_started_with_guard(
+        &self,
+        _cfg: &CoopConfig,
+        inst: &Instance,
+        operation: InstanceOperationGuard,
+    ) -> Result<StoppedInstance> {
+        crate::model_apply::cancel(inst)?;
+        crate::web_editor::stop(inst)?;
+        match crate::lima::probe_state(inst)? {
+            Some(crate::lima::LimaState::Running) => crate::lima::stop_running(inst)?,
+            Some(crate::lima::LimaState::Stopped) => {}
+            Some(state) => bail!("Lima instance '{}' is {state}; cannot stop", inst.name),
+            None => bail!("Lima instance '{}' is absent", inst.name),
+        }
+        Ok(operation.into_stopped(inst.clone()))
+    }
+
     fn destroy_instance(&self, _cfg: &CoopConfig, inst: &Instance) -> Result<()> {
         let _operation = lock_instance_operation(inst)?;
+        crate::model_apply::cancel(inst)?;
+        crate::proxy::stop_checked(inst)?;
+        let _selection = crate::github_assignment::lock_selection(inst)?;
+        crate::web_editor::stop(inst)?;
         crate::lima::destroy(inst)?;
         if inst.dir.exists()
             && let Err(e) = fs::remove_dir_all(&inst.dir)
@@ -1719,18 +1951,22 @@ impl VmBackend for LimaBackend {
     fn set_machine_resources(
         &self,
         cfg: &CoopConfig,
-        stopped: &StoppedInstance,
+        stopped: StoppedInstance,
         mem: Option<VmMemory>,
         vcpus: Option<NonZeroU8>,
         start_after: bool,
-    ) -> Result<()> {
+    ) -> Result<InstanceOperationGuard> {
+        // Lima boots to validate the new resources even when start_after is
+        // false, so it must invalidate the previous boot's agent choice.
+        crate::agent_boot_state::AgentBootState::Disabled.save(stopped.instance())?;
         crate::lima::set_machine_resources(
             cfg,
             stopped.instance(),
             mem.map(VmMemory::get),
             vcpus,
             start_after,
-        )
+        )?;
+        Ok(stopped.into_operation_guard())
     }
 
     fn commit_disk(
@@ -1756,18 +1992,34 @@ impl VmBackend for LimaBackend {
         crate::lima::is_running(inst)
     }
 
+    fn list_running(&self, instances: &[Instance]) -> Vec<bool> {
+        crate::lima::list_running(instances)
+    }
+
+    fn probe_running_states(&self, instances: &[Instance]) -> Result<Vec<bool>> {
+        crate::lima::probe_running_states(instances)
+    }
+
     fn as_running(&self, cfg: &CoopConfig, inst: Instance) -> Result<Option<RunningInstance>> {
-        match crate::lima::probe_state(&inst)? {
-            Some(crate::lima::LimaState::Running) => {}
-            Some(crate::lima::LimaState::Stopped) => return Ok(None),
-            None => bail!("Lima instance '{}' is absent", inst.name),
-            Some(state) => bail!(
-                "Lima instance '{}' is {state}; running state is unknown",
-                inst.name
-            ),
-        }
-        let target = crate::lima::ssh_target(cfg, &inst)?;
-        Ok(Some(RunningInstance::new(inst, target)))
+        crate::lima::running_ssh_target(cfg, &inst)
+            .map(|target| target.map(|target| RunningInstance::new(inst, target)))
+    }
+
+    fn visit_running_for_status(
+        &self,
+        cfg: &CoopConfig,
+        instances: &[Instance],
+        visit: &mut dyn FnMut(usize, Option<RunningInstance>) -> Result<()>,
+    ) -> Result<()> {
+        crate::lima::visit_running_ssh_targets(cfg, instances, &mut |index, target| {
+            let inst = instances
+                .get(index)
+                .context("Lima returned an extra instance status")?;
+            visit(
+                index,
+                target.map(|target| RunningInstance::new(inst.clone(), target)),
+            )
+        })
     }
 
     fn as_stopped(&self, inst: Instance) -> Result<StoppedInstance> {
@@ -1777,11 +2029,12 @@ impl VmBackend for LimaBackend {
             Some(state) => bail!("Lima instance '{}' is {state}, not stopped", inst.name),
             None => bail!("Lima instance '{}' is absent, not stopped", inst.name),
         }
+        crate::web_editor::stop(&inst)?;
         Ok(StoppedInstance::new(inst, lock))
     }
 
-    fn status(&self, cfg: &CoopConfig, running: &RunningInstance) -> Result<String> {
-        crate::lima::status(cfg, running.instance())
+    fn status_named(&self, cfg: &CoopConfig, inst: &Instance) -> Result<Option<String>> {
+        crate::lima::status_named(cfg, inst)
     }
 
     fn stream_logs(
@@ -1825,37 +2078,6 @@ pub type PlatformBackend = FirecrackerBackend;
 
 // ── Shared guest operations ───────────────────────────────────
 
-/// Detect the GitHub `owner/repo` slug for an existing instance, if any.
-///
-/// Looks at the saved workspace state in priority order: a `git-repo`
-/// clone records the original URL (parsed for a slug); a `workspace` /
-/// `mount` source has a host path we can scan for a `.git/config`
-/// `origin`. Returns `None` when no slug can be derived — pat-mode
-/// then falls back to a clear error.
-///
-/// An unreadable or stale-format `workspace.json` (e.g. a pre-#147 file
-/// that no longer deserializes) is logged at `WARN` with the loader's
-/// migration hint before returning `None`, so the lost repo context is
-/// diagnosable rather than silently degrading to "no token forwarded".
-pub fn detect_instance_repo(
-    inst: &crate::config::Instance,
-) -> Option<crate::github_repo::RepoSlug> {
-    use crate::workspace::WorkspaceSource;
-
-    let state = crate::workspace::try_load_or_warn(
-        inst,
-        "GitHub repo detection is disabled (pat-mode tokens will not be forwarded)",
-    )?;
-    match &state.source {
-        WorkspaceSource::GitRepo { url } => url.slug().cloned(),
-        WorkspaceSource::Workspace { host_path } | WorkspaceSource::Mount { host_path } => {
-            crate::github_repo::detect_workspace_repo(host_path)
-                .ok()
-                .flatten()
-        }
-    }
-}
-
 /// Resolve tokens and build env vars to forward via SSH `SendEnv`.
 ///
 /// Collects values from config and the process environment into an
@@ -1866,60 +2088,93 @@ pub fn detect_instance_repo(
 /// policy can forward them. Isolated-only suppressed credentials are never
 /// resolved.
 ///
-/// When `github = "pat"`, `repo` selects the matching entry under
-/// `[github.pat]`. Pass the slug resolved from `--git-repo` or
-/// `git remote get-url origin` of the workspace. Pass `None` when no
-/// repo context is available; pat-mode then yields no token (the start
-/// flow surfaces a clearer error elsewhere).
+/// Test adapter for forwarding unrelated credentials without a VM.
 #[cfg(test)]
 pub fn prepare_env_forwarding(
     cfg: &CoopConfig,
-    repo: Option<&crate::github_repo::RepoSlug>,
+    _repo: Option<&crate::github_repo::RepoSlug>,
     suppress_anthropic_key: bool,
     suppress_openai_key: bool,
 ) -> Result<EnvForward> {
     prepare_env_forwarding_for_network(
         cfg,
-        repo,
-        suppress_anthropic_key,
-        suppress_openai_key,
-        crate::config::FirecrackerNetworkMode::Open,
+        &match cfg.github.as_ref() {
+            Some(GitHubAuth::Auto) => crate::github_assignment::GitHubSelection::Auto,
+            Some(GitHubAuth::Env) => crate::github_assignment::GitHubSelection::Env,
+            Some(GitHubAuth::Pat(_)) => crate::github_assignment::GitHubSelection::Unbound,
+            _ => crate::github_assignment::GitHubSelection::Off,
+        },
+        CredentialForwardingPolicy::new(
+            cfg,
+            suppress_anthropic_key,
+            suppress_openai_key,
+            crate::config::FirecrackerNetworkMode::Open,
+        ),
     )
 }
 
+/// The saved `--env` snapshot has a distinct historical rule for
+/// `CODEX_ACCESS_TOKEN` under `ChatGPT` account auth. Keep that distinction
+/// explicit until changing it is reviewed as a behavior change.
 #[derive(Clone, Copy)]
-struct CredentialForwardingPolicy {
-    suppress_anthropic_key: bool,
-    suppress_openai_key: bool,
-    codex_proxy_active: bool,
-    openai_suppression_reason: &'static str,
+pub(crate) enum ForwardingSource {
+    Configured,
+    PersistedOverride,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CredentialForwardingPolicy {
+    anthropic_proxy_active: bool,
+    openai_proxy_active: bool,
+    codex_account_auth: bool,
     network: crate::config::FirecrackerNetworkMode,
+    selected: SelectedAgents,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedAgents {
+    claude: bool,
+    codex: bool,
+    grok: bool,
 }
 
 impl CredentialForwardingPolicy {
-    fn suppression_reason(self, name: &str) -> &'static str {
-        if self.network == crate::config::FirecrackerNetworkMode::Isolated {
-            "isolated network mode"
-        } else if name == "OPENAI_API_KEY" {
-            self.openai_suppression_reason
-        } else {
-            "proxy mode"
+    pub(crate) fn new(
+        cfg: &CoopConfig,
+        anthropic_proxy_active: bool,
+        openai_proxy_active: bool,
+        network: crate::config::FirecrackerNetworkMode,
+    ) -> Self {
+        Self {
+            anthropic_proxy_active,
+            openai_proxy_active,
+            codex_account_auth: cfg.codex.auth.uses_chatgpt_account(),
+            network,
+            selected: SelectedAgents {
+                claude: true,
+                codex: true,
+                grok: true,
+            },
         }
     }
 
-    fn suppressed_names(self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        if self.suppress_anthropic_key {
-            names.push("ANTHROPIC_API_KEY");
-        }
-        if self.suppress_openai_key {
-            names.push("OPENAI_API_KEY");
-        }
-        if self.codex_proxy_active {
-            names.push("CODEX_ACCESS_TOKEN");
-        }
+    pub(crate) fn with_agents(mut self, agents: &crate::agents::AgentSet) -> Self {
+        use crate::agents::AgentId;
+        self.selected = SelectedAgents {
+            claude: agents.contains(AgentId::Claude),
+            codex: agents.contains(AgentId::Codex),
+            grok: agents.contains(AgentId::Grok),
+        };
+        self
+    }
+
+    pub(crate) fn suppression_reason(
+        self,
+        name: &str,
+        source: ForwardingSource,
+    ) -> Option<&'static str> {
         if self.network == crate::config::FirecrackerNetworkMode::Isolated {
-            names.extend([
+            const ISOLATED_SUPPRESSED: &[&str] = &[
                 "ANTHROPIC_API_KEY",
                 "OPENAI_API_KEY",
                 "CODEX_ACCESS_TOKEN",
@@ -1929,55 +2184,81 @@ impl CredentialForwardingPolicy {
                 "GITHUB_TOKEN",
                 "GH_TOKEN",
                 crate::model_state::CODEX_LOCAL_ENV_KEY,
-            ]);
-            names.sort_unstable();
-            names.dedup();
+            ];
+            if ISOLATED_SUPPRESSED.contains(&name) {
+                return Some("isolated network mode");
+            }
         }
-        names
+        match name {
+            "ANTHROPIC_API_KEY" if self.anthropic_proxy_active => Some("proxy mode"),
+            "OPENAI_API_KEY" if self.codex_account_auth => Some("codex.auth = \"chatgpt\""),
+            "OPENAI_API_KEY" if self.openai_proxy_active => Some("proxy mode"),
+            "CODEX_ACCESS_TOKEN"
+                if self.openai_proxy_active
+                    || (matches!(source, ForwardingSource::Configured)
+                        && self.codex_account_auth) =>
+            {
+                Some("proxy mode")
+            }
+            _ => None,
+        }
     }
 }
 
 fn populate_builtin_credentials(
     cfg: &CoopConfig,
-    repo: Option<&crate::github_repo::RepoSlug>,
+    selection: &crate::github_assignment::GitHubSelection,
     policy: CredentialForwardingPolicy,
     env: &mut EnvForward,
 ) -> Result<()> {
-    if policy.suppress_anthropic_key {
-        tracing::debug!("proxy mode: not forwarding ANTHROPIC_API_KEY into the guest");
-    } else if let Some(key) = &cfg.claude.api_key {
-        let resolved = crate::config::resolve_cmd_value(key.expose())
-            .context("Failed to resolve claude.api_key")?;
-        env.set("ANTHROPIC_API_KEY", resolved)?;
-    } else if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        env.set("ANTHROPIC_API_KEY", key)?;
+    if policy.selected.claude {
+        if policy
+            .suppression_reason("ANTHROPIC_API_KEY", ForwardingSource::Configured)
+            .is_some()
+        {
+            tracing::debug!("proxy mode: not forwarding ANTHROPIC_API_KEY into the guest");
+        } else if let Some(key) = &cfg.claude.api_key {
+            let resolved = crate::config::resolve_cmd_value(key.expose())
+                .context("Failed to resolve claude.api_key")?;
+            env.set("ANTHROPIC_API_KEY", resolved)?;
+        } else if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+            env.set("ANTHROPIC_API_KEY", key)?;
+        }
     }
 
-    if policy.suppress_openai_key {
-        tracing::debug!(
-            "{}: not forwarding OPENAI_API_KEY into the guest",
-            policy.suppression_reason("OPENAI_API_KEY")
-        );
-    } else if let Some(key) = &cfg.codex.api_key {
-        let resolved = crate::config::resolve_cmd_value(key.expose())
-            .context("Failed to resolve codex.api_key")?;
-        env.set("OPENAI_API_KEY", resolved)?;
-    } else if let Ok(key) = std::env::var("OPENAI_API_KEY") {
-        env.set("OPENAI_API_KEY", key)?;
+    if policy.selected.codex {
+        if let Some(reason) =
+            policy.suppression_reason("OPENAI_API_KEY", ForwardingSource::Configured)
+        {
+            tracing::debug!("{}: not forwarding OPENAI_API_KEY into the guest", reason);
+        } else if let Some(key) = &cfg.codex.api_key {
+            let resolved = crate::config::resolve_cmd_value(key.expose())
+                .context("Failed to resolve codex.api_key")?;
+            env.set("OPENAI_API_KEY", resolved)?;
+        } else if let Ok(key) = std::env::var("OPENAI_API_KEY") {
+            env.set("OPENAI_API_KEY", key)?;
+        }
     }
 
-    if policy.network == crate::config::FirecrackerNetworkMode::Isolated {
+    if policy
+        .suppression_reason("XAI_API_KEY", ForwardingSource::Configured)
+        .is_some()
+    {
         tracing::debug!("isolated network mode: not resolving or forwarding XAI_API_KEY");
         tracing::debug!("isolated network mode: not resolving or forwarding GITHUB_TOKEN");
     } else {
-        if let Some(key) = &cfg.grok.api_key {
-            let resolved = crate::config::resolve_cmd_value(key.expose())
-                .context("Failed to resolve grok.api_key")?;
-            env.set("XAI_API_KEY", resolved)?;
-        } else if let Ok(key) = std::env::var("XAI_API_KEY") {
-            env.set("XAI_API_KEY", key)?;
+        if policy.selected.grok {
+            if let Some(key) = &cfg.grok.api_key {
+                let resolved = crate::config::resolve_cmd_value(key.expose())
+                    .context("Failed to resolve grok.api_key")?;
+                env.set("XAI_API_KEY", resolved)?;
+            } else if let Ok(key) = std::env::var("XAI_API_KEY") {
+                env.set("XAI_API_KEY", key)?;
+            }
         }
-        if let Some(token) = resolve_github_token(cfg.github.as_ref(), repo)? {
+        if let Some(token) =
+            resolve_github_token(cfg.github.as_ref(), selection, &HostGitHubTokenSources)?
+        {
             env.set("GITHUB_TOKEN", token)?;
         } else {
             tracing::debug!("no GITHUB_TOKEN forwarded to guest");
@@ -1988,45 +2269,33 @@ fn populate_builtin_credentials(
 
 pub(crate) fn prepare_env_forwarding_for_network(
     cfg: &CoopConfig,
-    repo: Option<&crate::github_repo::RepoSlug>,
-    suppress_anthropic_key: bool,
-    suppress_openai_key: bool,
-    network: crate::config::FirecrackerNetworkMode,
+    selection: &crate::github_assignment::GitHubSelection,
+    policy: CredentialForwardingPolicy,
 ) -> Result<EnvForward> {
     let claude = &cfg.claude;
-    let codex = &cfg.codex;
     let grok = &cfg.grok;
-    let codex_account_auth = codex.auth.uses_chatgpt_account();
-    let policy = CredentialForwardingPolicy {
-        suppress_anthropic_key,
-        suppress_openai_key: suppress_openai_key || codex_account_auth,
-        codex_proxy_active: suppress_openai_key,
-        openai_suppression_reason: if codex_account_auth {
-            "codex.auth = \"chatgpt\""
-        } else {
-            "proxy mode"
-        },
-        network,
-    };
+    let codex = &cfg.codex;
     let mut env = EnvForward::default();
-    populate_builtin_credentials(cfg, repo, policy, &mut env)?;
-    let suppressed = policy.suppressed_names();
-
-    let suppression_reason = |name: &str| policy.suppression_reason(name);
+    populate_builtin_credentials(cfg, selection, policy, &mut env)?;
 
     // User-specified env_forward vars from process environment, plus
     // host names referenced by Grok stdio MCP `env` mappings (those
     // become `${NAME}` in the guest config and must exist there).
-    let grok_mcp_env_names = grok.stdio_env_host_names();
+    let grok_mcp_env_names = if policy.selected.grok {
+        grok.stdio_env_host_names()
+    } else {
+        Vec::new()
+    };
     for name in claude
         .env_forward
         .iter()
-        .chain(codex.env_forward.iter())
-        .chain(grok.env_forward.iter())
+        .filter(|_| policy.selected.claude)
+        .chain(codex.env_forward.iter().filter(|_| policy.selected.codex))
+        .chain(grok.env_forward.iter().filter(|_| policy.selected.grok))
         .chain(grok_mcp_env_names.iter())
     {
-        if suppressed.contains(&name.as_str()) {
-            let reason = suppression_reason(name.as_str());
+        if let Some(reason) = policy.suppression_reason(name.as_str(), ForwardingSource::Configured)
+        {
             tracing::warn!("{reason}: ignoring env_forward entry '{name}'");
             continue;
         }
@@ -2042,8 +2311,8 @@ pub(crate) fn prepare_env_forwarding_for_network(
     // an inherited one. Warn on collision so the override is visible —
     // values are not logged (they may be secrets).
     for (name, value) in &cfg.guest_env {
-        if suppressed.contains(&name.as_str()) {
-            let reason = suppression_reason(name.as_str());
+        if let Some(reason) = policy.suppression_reason(name.as_str(), ForwardingSource::Configured)
+        {
             tracing::warn!("{reason}: ignoring guest_env entry '{name}'");
             continue;
         }
@@ -2090,9 +2359,18 @@ pub fn bootstrap_agents(
         setup_github_auth(session)?;
     }
 
-    bootstrap_claude(session, cfg, inst, mode, guest_host)?;
-    bootstrap_codex(session, cfg, inst, mode, guest_host)?;
-    bootstrap_grok(session, cfg, inst, mode, inst.firecracker_network())?;
+    let agents = inst.agents()?;
+    for agent in agents.iter() {
+        match agent {
+            crate::agents::AgentId::Claude => {
+                bootstrap_claude(session, cfg, inst, mode, guest_host)?;
+            }
+            crate::agents::AgentId::Codex => bootstrap_codex(session, cfg, inst, mode, guest_host)?,
+            crate::agents::AgentId::Grok => {
+                bootstrap_grok(session, cfg, inst, mode, inst.firecracker_network())?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -2118,7 +2396,7 @@ fn bootstrap_claude(
     guest_host: &str,
 ) -> Result<()> {
     let claude = &cfg.claude;
-    let claude_bin = persisted_guest_user(cfg, &inst.image).claude_bin();
+    let claude_bin = persisted_instance_guest_user(cfg, inst)?.claude_bin();
 
     if let BootMode::FirstBoot = mode {
         let needs_claude_cli = !claude.marketplaces.is_empty()
@@ -2142,8 +2420,8 @@ fn bootstrap_claude(
     // Overlay customizations and refresh their narrow preferences before any Claude invocation.
     let staged_config = prepare_claude_config_import(&session.target, &claude.config_dir)?;
 
-    // Managed permissions: pre-accept bypass mode so `coop ca` and
-    // `coop claude` skip prompts without an interactive acceptance step.
+    // Managed permissions: pre-accept bypass mode so `coop claude`
+    // skips prompts without an interactive acceptance step.
     // The same file carries the local-model `env` block when this VM is
     // in local mode, so the routing is refreshed on every boot and
     // survives stop/start.
@@ -2177,7 +2455,8 @@ fn bootstrap_claude(
         if let BootMode::FirstBoot = mode {
             // Compute delta: only install marketplaces/plugins not already
             // baked into the golden image
-            let (missing_marketplaces, missing_plugins) = compute_plugin_delta(cfg, &inst.image);
+            let (missing_marketplaces, missing_plugins) =
+                compute_plugin_delta_for_instance(cfg, inst);
 
             if !missing_marketplaces.is_empty() {
                 install_marketplaces(session, &claude_bin, &missing_marketplaces)?;
@@ -2196,7 +2475,8 @@ fn bootstrap_claude(
         Ok(())
     })();
     if result.is_err() && proxy.is_some() {
-        crate::proxy::stop_provider(inst, crate::proxy::Provider::Anthropic);
+        crate::proxy::stop_provider_checked(inst, crate::proxy::Provider::Anthropic)
+            .context("Claude bootstrap failed and proxy cleanup is incomplete")?;
     }
     result
 }
@@ -2320,7 +2600,7 @@ fn bootstrap_codex(
         if let BootMode::FirstBoot = mode {
             let codex_bin = crate::guest::codex_bin();
             let (missing_marketplaces, missing_plugins) =
-                compute_codex_plugin_delta(cfg, &inst.image);
+                compute_codex_plugin_delta_for_instance(cfg, inst);
 
             if !missing_marketplaces.is_empty() {
                 install_codex_marketplaces(session, &codex_bin, &missing_marketplaces)?;
@@ -2339,7 +2619,8 @@ fn bootstrap_codex(
         Ok(())
     })();
     if result.is_err() && proxy.is_some() {
-        crate::proxy::stop_provider(inst, crate::proxy::Provider::Openai);
+        crate::proxy::stop_provider_checked(inst, crate::proxy::Provider::Openai)
+            .context("Codex bootstrap failed and proxy cleanup is incomplete")?;
     }
     result
 }
@@ -2358,7 +2639,7 @@ fn bootstrap_grok(
     network: crate::config::FirecrackerNetworkMode,
 ) -> Result<()> {
     let grok = &cfg.grok;
-    let grok_bin = persisted_guest_user(cfg, &inst.image).grok_bin();
+    let grok_bin = persisted_instance_guest_user(cfg, inst)?.grok_bin();
 
     if let BootMode::FirstBoot = mode {
         let needs_grok_cli = !grok.marketplaces.is_empty()
@@ -2384,7 +2665,8 @@ fn bootstrap_grok(
     write_workspace_folder_trust(&session.target)?;
 
     if let BootMode::FirstBoot = mode {
-        let (missing_marketplaces, missing_plugins) = compute_grok_plugin_delta(cfg, &inst.image);
+        let (missing_marketplaces, missing_plugins) =
+            compute_grok_plugin_delta_for_instance(cfg, inst);
 
         if !missing_marketplaces.is_empty() {
             install_grok_marketplaces(session, &grok_bin, &missing_marketplaces)?;
@@ -2507,7 +2789,7 @@ pub fn ensure_codex_account_guest_support(target: &SshTarget) -> Result<()> {
 }
 
 /// Load the persisted guest user for an image, falling back to the
-/// default `ubuntu` when no `template_config.json` exists yet (e.g.
+/// default `ubuntu` when no `template-config.json` exists yet (e.g.
 /// the SSH target is being requested before setup has written the
 /// config). Returning the default keeps pre-existing call sites
 /// working unchanged on legacy images.
@@ -2515,6 +2797,15 @@ pub fn persisted_guest_user(cfg: &CoopConfig, image: &ImageName) -> crate::guest
     crate::setup::TemplateConfig::load_for(cfg, image)
         .map(|tc| tc.guest_user)
         .unwrap_or_default()
+}
+
+/// The instance snapshot pins the guest identity to the copied disk. Legacy
+/// instances retain the historical source-image lookup and fallback.
+pub fn persisted_instance_guest_user(
+    cfg: &CoopConfig,
+    inst: &Instance,
+) -> Result<crate::guest::GuestUser> {
+    inst.source_guest_user(cfg)
 }
 
 /// Pure core of the `FirstBoot` install delta: the wanted marketplaces and
@@ -2585,29 +2876,92 @@ fn compute_grok_plugin_delta(cfg: &CoopConfig, image: &ImageName) -> (Vec<String
     )
 }
 
+fn compute_plugin_delta_for_instance(
+    cfg: &CoopConfig,
+    inst: &Instance,
+) -> (Vec<String>, Vec<String>) {
+    let (baked_m, baked_p) = inst
+        .source_template(cfg)
+        .ok()
+        .map(|tc| (tc.marketplaces, tc.plugins))
+        .unwrap_or_default();
+    plugin_delta(
+        &cfg.claude.marketplaces,
+        &cfg.claude.plugins,
+        &baked_m,
+        &baked_p,
+    )
+}
+
+fn compute_codex_plugin_delta_for_instance(
+    cfg: &CoopConfig,
+    inst: &Instance,
+) -> (Vec<String>, Vec<String>) {
+    let (baked_m, baked_p) = inst
+        .source_template(cfg)
+        .ok()
+        .map(|tc| (tc.codex_marketplaces, tc.codex_plugins))
+        .unwrap_or_default();
+    plugin_delta(
+        &cfg.codex.marketplaces,
+        &cfg.codex.plugins,
+        &baked_m,
+        &baked_p,
+    )
+}
+
+fn compute_grok_plugin_delta_for_instance(
+    cfg: &CoopConfig,
+    inst: &Instance,
+) -> (Vec<String>, Vec<String>) {
+    let (baked_m, baked_p) = inst
+        .source_template(cfg)
+        .ok()
+        .map(|tc| (tc.grok_marketplaces, tc.grok_plugins))
+        .unwrap_or_default();
+    plugin_delta(
+        &cfg.grok.marketplaces,
+        &cfg.grok.plugins,
+        &baked_m,
+        &baked_p,
+    )
+}
+
 /// Reject first-boot agent work that would require guest IP egress before an
 /// isolated Firecracker VM is started. Prepared images and local marketplace
 /// directories remain usable; pending remote installs fail with recovery
 /// guidance instead of hanging in a guest that has no network device.
+#[cfg(test)]
 pub(crate) fn preflight_isolated_first_boot(cfg: &CoopConfig, image: &ImageName) -> Result<()> {
+    preflight_isolated_first_boot_for_agents(cfg, image, &crate::agents::AgentSet::default())
+}
+
+pub(crate) fn preflight_isolated_first_boot_for_agents(
+    cfg: &CoopConfig,
+    image: &ImageName,
+    agents: &crate::agents::AgentSet,
+) -> Result<()> {
     let tool_deltas = [
         (
-            "Claude",
+            crate::agents::AgentId::Claude,
             compute_plugin_delta(cfg, image),
             &cfg.claude.marketplaces,
         ),
         (
-            "Codex",
+            crate::agents::AgentId::Codex,
             compute_codex_plugin_delta(cfg, image),
             &cfg.codex.marketplaces,
         ),
         (
-            "Grok Build",
+            crate::agents::AgentId::Grok,
             compute_grok_plugin_delta(cfg, image),
             &cfg.grok.marketplaces,
         ),
     ];
     for (tool, (marketplaces, plugins), configured_marketplaces) in tool_deltas {
+        if !agents.contains(tool) {
+            continue;
+        }
         let remote_marketplace = marketplaces
             .iter()
             .any(|entry| !Path::new(entry).is_absolute());
@@ -2618,35 +2972,48 @@ pub(crate) fn preflight_isolated_first_boot(cfg: &CoopConfig, image: &ImageName)
                     .any(|entry| !Path::new(entry).is_absolute()));
         if remote_marketplace || plugin_needs_remote_source {
             bail!(
-                "{tool} has pending remote marketplace/plugin installation, which is unavailable \
+                "{} has pending remote marketplace/plugin installation, which is unavailable \
                  in isolated network mode. Prepare the image while networking is open, use a \
-                 local absolute-path marketplace, or switch the stopped VM to open networking"
+                 local absolute-path marketplace, or switch the stopped VM to open networking",
+                tool.display(),
             );
         }
     }
     Ok(())
 }
 
-/// Resolve a GitHub token for the guest given the configured auth strategy
-/// and the resolved target repo (when known).
+trait GitHubTokenSources {
+    fn env_token(&self) -> Option<String>;
+    fn cli_token(&self) -> Option<String>;
+}
+
+struct HostGitHubTokenSources;
+
+impl GitHubTokenSources for HostGitHubTokenSources {
+    fn env_token(&self) -> Option<String> {
+        std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())
+    }
+
+    fn cli_token(&self) -> Option<String> {
+        gh_auth_token()
+    }
+}
+
+/// Resolve a GitHub token for the guest from the VM's effective selection.
 ///
 /// Returns `Ok(None)` when no token should be forwarded; errors when a
 /// strategy was selected but the lookup is unrecoverable (e.g. pat-mode
 /// with an entry that fails to resolve).
 fn resolve_github_token(
     strategy: Option<&GitHubAuth>,
-    repo: Option<&crate::github_repo::RepoSlug>,
+    selection: &crate::github_assignment::GitHubSelection,
+    sources: &impl GitHubTokenSources,
 ) -> Result<Option<String>> {
-    // Default to Off — never forward tokens without explicit opt-in.
-    // Users must set `github = "auto"` / `"env"` / `"pat"` in
-    // config.toml to enable GitHub auth in the guest.
-    match strategy.unwrap_or(&GitHubAuth::Off) {
-        GitHubAuth::Auto => Ok(std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .or_else(gh_auth_token)),
-        GitHubAuth::Env => {
-            let token = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty());
+    use crate::github_assignment::GitHubSelection;
+    match selection {
+        GitHubSelection::Auto => Ok(sources.env_token().or_else(|| sources.cli_token())),
+        GitHubSelection::Env => {
+            let token = sources.env_token();
             if token.is_none() {
                 tracing::warn!(
                     "github: \"env\" requires GITHUB_TOKEN to be set. \
@@ -2655,38 +3022,18 @@ fn resolve_github_token(
             }
             Ok(token)
         }
-        GitHubAuth::Off => Ok(None),
-        GitHubAuth::Pat(_) => {
-            let Some(slug) = repo else {
-                tracing::warn!(
-                    "github: \"pat\" requires a resolvable repo (via --git-repo or \
-                     workspace origin). No token will be forwarded."
-                );
-                return Ok(None);
-            };
-            // Missing entry is not fatal: follow-up commands (shell / exec /
-            // claude / codex / restart) must still work without a token,
-            // matching the "off" mode shape. The wizard's pre-flight prompt
-            // is the discovery path for missing entries.
-            if strategy.and_then(|s| s.pat_entry(slug)).is_none() {
-                tracing::warn!(
-                    "github: \"pat\" mode has no [github.pat.\"{slug}\"] entry. \
-                     No token forwarded. Run `coop github setup-pat --repo {slug}` \
-                     to add one."
-                );
-                return Ok(None);
-            }
-            resolve_pat_token(strategy, slug).map(Some)
-        }
+        GitHubSelection::Disabled | GitHubSelection::Off | GitHubSelection::Unbound => Ok(None),
+        GitHubSelection::Bound(binding) => resolve_pat_token(strategy, binding).map(Some),
     }
 }
 
 /// Look up a `[github.pat."repo"]` entry and resolve its `token` via
 /// the `cmd:` indirection.
-pub(crate) fn resolve_pat_token(
+fn resolve_pat_token(
     strategy: Option<&GitHubAuth>,
-    repo: &crate::github_repo::RepoSlug,
+    binding: &crate::github_assignment::BoundPatEntry,
 ) -> Result<String> {
+    let repo = binding.repo();
     let entry = strategy
         .and_then(|s| s.pat_entry(repo))
         .with_context(|| crate::github_pat::missing_entry_error(repo))?;
@@ -3452,15 +3799,13 @@ fn merge_managed_claude_settings(
 /// replaced with managed defaults, then the import snapshot is reapplied.
 ///
 /// The write is staged to a temp file and renamed into place so a
-/// `claude`/`coop ca` session reading the file concurrently (during a
+/// `claude` session reading the file concurrently (during a
 /// live `coop model` switch) never observes a truncated file. The rename
 /// is atomic because the temp file is in the same directory.
 fn write_managed_claude_settings(
     target: &SshTarget,
     local_env: &BTreeMap<String, String>,
 ) -> Result<()> {
-    target.exec(RemoteCommand::new().literal("mkdir -p ~/.claude"))?;
-
     // Read and merge as one fallible step so a read failure falls back to
     // managed defaults rather than aborting boot. `capture` decodes the file as
     // UTF-8, so a non-UTF-8 settings.json fails here; that is corrupt input,
@@ -3481,7 +3826,7 @@ fn write_managed_claude_settings(
     target
         .exec_with_stdin(
             RemoteCommand::new().literal(
-                "t=\"$(mktemp ~/.claude/settings.json.XXXXXX)\" && \
+                "mkdir -p ~/.claude && t=\"$(mktemp ~/.claude/settings.json.XXXXXX)\" && \
                  cat > \"$t\" && mv \"$t\" ~/.claude/settings.json",
             ),
             merged.as_bytes(),
@@ -3728,7 +4073,7 @@ fn start_agent_proxy(
         // Not in proxy mode for this provider: ensure no proxy from a previous
         // boot (e.g. before a switch to local mode, or after the config was
         // removed) keeps running against this instance.
-        crate::proxy::stop_provider(inst, provider);
+        crate::proxy::stop_provider_checked(inst, provider)?;
         return Ok(None);
     };
     Ok(Some(crate::proxy::start_provider(
@@ -4528,38 +4873,30 @@ fn register_mcp_servers(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CloneRecovery<'a> {
+    NewVm,
+    Reprovision(&'a crate::config::InstanceName),
+}
+
 /// Clone a git repository inside the guest VM via SSH.
 ///
-/// For GitHub HTTPS URLs, resolves a token on the host and forwards it to
-/// git in the guest via stdin and a one-shot credential helper. Token
-/// resolution honours VM assignment before the configured GitHub strategy:
-///
-/// - An active VM assignment selects its stored entry independently of the
-///   clone URL. Missing entries and retrieval failures return an error.
-/// - `github = "pat"` with a matching `[github.pat."owner/repo"]` entry
-///   uses the configured PAT. This is the user's explicit per-repo intent,
-///   so it takes precedence over the host-side fallback. If the entry's
-///   `cmd:` resolution fails, the error is propagated rather than silently
-///   substituting a broader-scoped host token.
-/// - Every other configuration (`off`, `auto`, `env`, or `pat` with no
-///   matching entry) opportunistically uses `gh auth token` then
-///   `GITHUB_TOKEN` — see [`host_github_token`] for why the non-PAT modes
-///   don't gate this fallback.
-///
-/// The token never appears on argv, so it stays out of `/proc/<pid>/cmdline`
-/// and the ssh debug log. If no token is available, falls back to an
-/// unauthenticated clone (which works for public repos).
-pub fn clone_git_repo(
+/// Clone with the same explicit VM credential decision used for sessions.
+/// The token travels through stdin and never appears on argv.
+pub(crate) fn clone_git_repo(
     target: &SshTarget,
     github: Option<&GitHubAuth>,
     repo_url: &str,
-    assigned: Option<&crate::github_repo::RepoSlug>,
+    selection: &crate::github_assignment::GitHubSelection,
+    recovery: CloneRecovery<'_>,
 ) -> Result<()> {
-    tracing::info!("Cloning {repo_url} into guest /workspace");
+    validate_clone_url(repo_url)?;
+    let display_url = safe_clone_url(repo_url);
+    tracing::info!("Cloning {display_url} into guest /workspace");
 
     let is_github = is_github_https_url(repo_url);
     let token = if is_github {
-        resolve_clone_token(github, repo_url, assigned)?
+        resolve_clone_token(github, selection, &HostGitHubTokenSources)?
     } else {
         None
     };
@@ -4567,66 +4904,84 @@ pub fn clone_git_repo(
     let result = match token.as_deref() {
         Some(t) => clone_with_token(target, repo_url, t),
         None => clone_without_auth(target, repo_url),
-    };
+    }
+    .map_err(|_| anyhow::anyhow!("Guest clone command failed"));
 
     let token_attempted = token.is_some();
     result.with_context(|| {
-        if token_attempted {
-            format!("Failed to clone {repo_url} in guest (host-resolved token rejected)")
-        } else if is_github {
-            format!(
-                "Failed to clone {repo_url} in guest. \
-                 If this is a private repo, configure a PAT with \
-                 `coop github setup-pat --repo <owner/repo>`, run `gh auth login`, \
-                 or set `GITHUB_TOKEN` on the host before starting the VM."
-            )
-        } else {
-            format!("Failed to clone {repo_url} in guest")
-        }
+        clone_failure_context(&display_url, is_github, token_attempted, recovery)
     })?;
 
     tracing::info!("Repository cloned to /workspace");
     Ok(())
 }
 
-/// If `strategy` is `Pat` mode and a `[github.pat."owner/repo"]` entry
-/// exists for `repo_url`, return the matching slug. Otherwise `None`.
-///
-/// Without a VM assignment, this selects a configured PAT for cloning.
-/// Returning `None` directs [`resolve_clone_token`] to fall through to
-/// [`host_github_token`] — preserving the pre-PAT behaviour for `Auto`,
-/// `Env`, `Off`, and `Pat`-without-a-matching-entry.
-fn clone_pat_slug(
-    strategy: Option<&GitHubAuth>,
-    repo_url: &str,
-) -> Option<crate::github_repo::RepoSlug> {
-    let strategy = strategy?;
-    let GitHubAuth::Pat(_) = strategy else {
-        return None;
+fn clone_failure_context(
+    display_url: &str,
+    is_github: bool,
+    token_attempted: bool,
+    recovery: CloneRecovery<'_>,
+) -> String {
+    if token_attempted {
+        return format!("Failed to clone {display_url} in guest using the selected token");
+    }
+    if !is_github {
+        return format!("Failed to clone {display_url} in guest");
+    }
+    let retry = match recovery {
+        CloneRecovery::NewVm => {
+            "rerun `coop up --git-repo <url> --pat-entry OWNER/REPO` with an existing PAT entry"
+                .to_string()
+        }
+        CloneRecovery::Reprovision(name) => format!(
+            "bind a configured entry with `coop github assign-pat --vm {name} --repo OWNER/REPO`, then retry reprovisioning"
+        ),
     };
-    let slug = crate::github_repo::parse_repo_slug_from_url(repo_url)?;
-    strategy.pat_entry(&slug).is_some().then_some(slug)
+    format!(
+        "Failed to clone {display_url} in guest. If this is a private repo, {retry}, \
+         or choose github = \"auto\"/\"env\"."
+    )
 }
 
-/// Resolve the token to use for `git clone` of `repo_url`.
-///
-/// An active VM assignment wins and fails closed on lookup/retrieval errors.
-/// Otherwise PAT mode with a matching entry wins — the user's per-repo intent
-/// overrides the opportunistic host lookup. Every other configuration
-/// (including `Pat` mode without a matching entry) falls back to
-/// [`host_github_token`].
+pub(crate) fn validate_clone_url(repo_url: &str) -> Result<()> {
+    if repo_url.chars().any(char::is_control) {
+        bail!("--git-repo URL contains control characters");
+    }
+    if let Ok(url) = url::Url::parse(repo_url) {
+        let public_ssh_user = matches!(url.scheme(), "ssh" | "git+ssh")
+            && url.username() == "git"
+            && url.password().is_none();
+        if (!url.username().is_empty() || url.password().is_some()) && !public_ssh_user {
+            bail!(
+                "--git-repo URL userinfo is unsupported; use a VM PAT binding or github = \"auto\"/\"env\""
+            );
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!("--git-repo URL query and fragment are unsupported");
+        }
+    }
+    Ok(())
+}
+
+/// Resolve only the selected mode. The clone URL is never an authority input.
 fn resolve_clone_token(
     strategy: Option<&GitHubAuth>,
-    repo_url: &str,
-    assigned: Option<&crate::github_repo::RepoSlug>,
+    selection: &crate::github_assignment::GitHubSelection,
+    sources: &impl GitHubTokenSources,
 ) -> Result<Option<String>> {
-    if let Some(repo) = assigned {
-        return resolve_pat_token(strategy, repo).map(Some);
+    resolve_github_token(strategy, selection, sources)
+}
+
+pub(crate) fn safe_clone_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return "<clone target>".to_string();
+    };
+    if url.set_username("").is_err() || url.set_password(None).is_err() {
+        return "<clone target>".to_string();
     }
-    if let Some(slug) = clone_pat_slug(strategy, repo_url) {
-        return resolve_pat_token(strategy, &slug).map(Some);
-    }
-    Ok(host_github_token())
+    url.set_query(None);
+    url.set_fragment(None);
+    format!("{:?}", url.as_str())
 }
 
 fn clone_without_auth(target: &SshTarget, repo_url: &str) -> Result<()> {
@@ -4634,7 +4989,7 @@ fn clone_without_auth(target: &SshTarget, repo_url: &str) -> Result<()> {
         .literal(
             "sudo mkdir -p /workspace && \
              sudo chown $(whoami):$(whoami) /workspace && \
-             git clone ",
+             git clone --end-of-options ",
         )
         .arg(repo_url)
         .literal(
@@ -4669,7 +5024,7 @@ fn build_clone_with_token_script(repo_url: &str) -> RemoteCommand {
              export GH_TOKEN\n\
              sudo mkdir -p /workspace\n\
              sudo chown \"$(whoami):$(whoami)\" /workspace\n\
-             git -c credential.helper='!f() { echo username=x-access-token; echo \"password=$GH_TOKEN\"; }; f' clone ",
+             git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo \"password=$GH_TOKEN\"; }; f' clone --end-of-options ",
         )
         .arg(repo_url)
         .literal(
@@ -4679,46 +5034,11 @@ fn build_clone_with_token_script(repo_url: &str) -> RemoteCommand {
 }
 
 /// Returns true when `url` is an `https://github.com/...` URL with no userinfo.
-///
-/// Userinfo (`https://user:pass@github.com/...`) means the caller is supplying
-/// their own credentials, so we leave the URL alone.
 fn is_github_https_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
     matches!(rest.split_once('/'), Some((host, _)) if host == "github.com")
-}
-
-/// Best-effort host-side GitHub token fallback for `git clone`.
-///
-/// Prefers `gh auth token` (uses the user's configured GitHub login),
-/// falls back to `GITHUB_TOKEN`. Returns `None` when neither is available.
-///
-/// Used by [`resolve_clone_token`] when no `[github.pat."owner/repo"]`
-/// entry matches the repo being cloned. The remaining `GitHubAuth` modes
-/// (`Auto`, `Env`, `Off`) intentionally don't gate this fallback: the
-/// token is consumed once via stdin in a one-shot `credential.helper`,
-/// never enters the guest env, and the in-memory copy dies with the ssh
-/// child — so the threat that the [`resolve_github_token`] gate defends
-/// against (a persistent in-guest token visible to every guest process)
-/// doesn't apply. `Pat` mode is the exception, handled upstream in
-/// [`resolve_clone_token`], because a configured PAT entry is an explicit
-/// per-repo intent statement and would be surprising to silently ignore.
-fn host_github_token() -> Option<String> {
-    select_host_token(
-        gh_auth_token().as_deref(),
-        std::env::var("GITHUB_TOKEN").ok().as_deref(),
-    )
-}
-
-/// Pure picker: prefer the `gh` value, fall back to `GITHUB_TOKEN`.
-/// Both inputs are trimmed; an all-whitespace or empty string is absent.
-fn select_host_token(gh: Option<&str>, env: Option<&str>) -> Option<String> {
-    let normalize = |s: &str| {
-        let t = s.trim();
-        (!t.is_empty()).then(|| t.to_string())
-    };
-    gh.and_then(normalize).or_else(|| env.and_then(normalize))
 }
 
 /// Run `gh auth token` and return the trimmed stdout, if any.
@@ -4739,6 +5059,88 @@ fn gh_auth_token() -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn failed_firecracker_reconfigure_rolls_back_only_when_stopped() {
+        let rolled_back = std::cell::Cell::new(false);
+        let error = recover_firecracker_machine_start(
+            "example",
+            anyhow::anyhow!("start failed"),
+            Ok(true),
+            || {
+                rolled_back.set(true);
+                Ok(())
+            },
+        );
+        assert!(!rolled_back.get());
+        assert!(error.to_string().contains("still running"), "{error:#}");
+
+        let error = recover_firecracker_machine_start(
+            "example",
+            anyhow::anyhow!("start failed"),
+            Err(anyhow::anyhow!("probe failed")),
+            || {
+                rolled_back.set(true);
+                Ok(())
+            },
+        );
+        assert!(!rolled_back.get());
+        assert!(
+            error.to_string().contains("Could not determine"),
+            "{error:#}"
+        );
+
+        let error = recover_firecracker_machine_start(
+            "example",
+            anyhow::anyhow!("start failed"),
+            Ok(false),
+            || {
+                rolled_back.set(true);
+                Ok(())
+            },
+        );
+        assert!(rolled_back.get());
+        assert!(error.to_string().contains("restored"), "{error:#}");
+
+        let error = recover_firecracker_machine_start(
+            "example",
+            anyhow::anyhow!("start failed"),
+            Ok(false),
+            || Err(anyhow::anyhow!("rollback failed")),
+        );
+        assert!(error.to_string().contains("rollback failed"), "{error:#}");
+        assert!(format!("{error:#}").contains("start failed"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn machine_resource_transition_retains_operation_lock() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let inst = Instance {
+            name: crate::config::InstanceName::new("test").unwrap(),
+            index: crate::config::InstanceIndex::new(0).unwrap(),
+            dir: root.path().join("instance"),
+            image: ImageName::new("default").unwrap(),
+            firecracker_control: FirecrackerControlMode::LegacyTcp,
+        };
+        let cfg = CoopConfig::default();
+        crate::vm::FirecrackerVm::new(&cfg, &inst)
+            .configure()
+            .unwrap();
+        let backend = FirecrackerBackend::new();
+        let stopped = backend.as_stopped(inst.clone()).unwrap();
+        let operation = backend
+            .set_machine_resources(&cfg, stopped, Some(cfg.vm.mem_size_mib), None, false)
+            .unwrap();
+        assert!(
+            crate::fs_util::lock_sibling_bounded(&inst.dir, Duration::from_millis(100)).is_err()
+        );
+        drop(operation);
+        assert!(
+            crate::fs_util::lock_sibling_bounded(&inst.dir, Duration::from_millis(100)).is_ok()
+        );
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
@@ -4842,6 +5244,7 @@ mod tests {
             firecracker_control: FirecrackerControlMode::LegacyTcp,
         };
         std::fs::create_dir(&inst.dir).unwrap();
+        inst.save().unwrap();
         let cfg = CoopConfig::default();
         let backend = FirecrackerBackend::new();
         let target = backend.ssh_target(&cfg, &inst).unwrap();
@@ -4993,7 +5396,7 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
 
     #[test]
     fn persisted_firecracker_control_mode_selects_one_transport_without_fallback() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::private_tempdir().unwrap();
         let cfg = CoopConfig {
             data_dir: crate::config::ConfigPath::new(root.path()),
             ..CoopConfig::default()
@@ -5005,6 +5408,8 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
             image: ImageName::new("default").unwrap(),
             firecracker_control: FirecrackerControlMode::LegacyTcp,
         };
+        crate::fs_util::private_dir(&inst.dir).unwrap();
+        inst.save().unwrap();
 
         let tcp = firecracker_ssh_target(&cfg, &inst).unwrap();
         assert_eq!(tcp.connection_description(), "172.16.0.2:22");
@@ -5134,12 +5539,13 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
         let teardown = command_args(&target.mux_teardown_command(socket).unwrap());
         assert!(teardown.windows(2).any(|args| args == ["-p", "22"]));
         assert_eq!(
-            &teardown[teardown.len() - 5..],
+            &teardown[teardown.len() - 6..],
             [
                 "-O",
                 "exit",
                 "-o",
                 "ControlPath=/tmp/coop-test-control.sock",
+                "--",
                 "ubuntu@192.0.2.1",
             ]
         );
@@ -5318,6 +5724,17 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
         boot_preflight(&CoopConfig::default()).unwrap();
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn boot_preflight_rejects_custom_vmm_before_instance_mutation() {
+        let cfg = CoopConfig {
+            firecracker_bin: crate::config::ConfigPath::new("/bin/false"),
+            ..CoopConfig::default()
+        };
+        let error = boot_preflight(&cfg).unwrap_err().to_string();
+        assert!(error.contains("Custom firecracker_bin"));
+    }
+
     #[test]
     fn lima_setup_rejects_explicit_inputs_before_boot_preflight_or_mutation() {
         let root = crate::test_support::private_tempdir().unwrap();
@@ -5331,6 +5748,7 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
         let opts = SetupOptions {
             skip_confirm: true,
             rebuild: false,
+            agents: None,
             profiles: Vec::new(),
             extra_packages: vec!["ripgrep".to_string()],
             post_install: Some(root.path().join("setup.sh")),
@@ -5598,28 +6016,6 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
     }
 
     #[test]
-    fn detect_instance_repo_none_when_state_missing() {
-        let dir = crate::test_support::private_tempdir().unwrap();
-        let inst = temp_instance(dir.path());
-        assert!(detect_instance_repo(&inst).is_none());
-    }
-
-    #[test]
-    fn detect_instance_repo_none_on_stale_format() {
-        let dir = crate::test_support::private_tempdir().unwrap();
-        let inst = temp_instance(dir.path());
-        // Pre-#147 flat shape: `host_path` at the top level and a bare
-        // `source` string. The current loader rejects this; detection must
-        // degrade to `None` rather than panic.
-        std::fs::write(
-            inst.workspace_state_path(),
-            r#"{"host_path":"/x","guest_path":"/workspace","source":"mount"}"#,
-        )
-        .unwrap();
-        assert!(detect_instance_repo(&inst).is_none());
-    }
-
-    #[test]
     fn hostname_rejects_too_long() {
         let long = "a".repeat(MAX_HOSTNAME_LEN + 1);
         assert!(Hostname::new(long).is_err());
@@ -5691,18 +6087,6 @@ Filesystem     1M-blocks  Used Available Use% Mounted on
         assert!(s.contains("Load: 1.50"));
         assert!(s.contains("Mem: 512/2048 MiB (25%)"));
         assert!(s.contains("Disk: 5000/20000 MiB (25%)"));
-    }
-
-    #[test]
-    fn resource_usage_summary() {
-        let usage = ResourceUsage {
-            load_1m: 0.42,
-            mem_used_mib: 1024,
-            mem_total_mib: 2048,
-            disk_used_mib: 10000,
-            disk_total_mib: 20000,
-        };
-        assert_eq!(usage.summary(), "load=0.42 mem=50% disk=50%");
     }
 
     #[test]
@@ -7597,7 +7981,6 @@ url = "https://example.com/m"
 
     #[test]
     fn is_github_https_url_rejects_userinfo() {
-        // Caller is supplying their own credentials — leave URL alone.
         assert!(!is_github_https_url(
             "https://user:pass@github.com/owner/repo"
         ));
@@ -7612,36 +7995,34 @@ url = "https://example.com/m"
     }
 
     #[test]
-    fn select_host_token_prefers_gh_over_env() {
-        let pick = select_host_token(Some("gh-token"), Some("env-token"));
-        assert_eq!(pick.as_deref(), Some("gh-token"));
+    fn clone_url_display_redacts_userinfo_and_controls() {
+        let safe = safe_clone_url(
+            "https://user:secret@github.com/owner/repo%0A.git?token=querysecret#fragmentsecret",
+        );
+        assert!(!safe.contains("secret"));
+        assert!(!safe.contains("user:"));
+        assert!(safe.contains("repo%0A.git"));
+        assert_eq!(safe_clone_url("not a url\nsecret"), "<clone target>");
+        validate_clone_url("ssh://git@github.com/owner/repo.git").unwrap();
+        assert!(validate_clone_url("https://user:secret@github.com/owner/repo.git").is_err());
+        assert!(validate_clone_url("https://github.com/owner/repo.git?token=secret").is_err());
+        assert!(validate_clone_url("https://github.com/owner/repo.git#secret").is_err());
+        assert!(validate_clone_url("https://github.com/owner/repo.git\nsecret").is_err());
+        assert!(validate_clone_url("https://github.com/owner/repo.git\u{0000}secret").is_err());
     }
 
     #[test]
-    fn select_host_token_falls_back_to_env_when_gh_absent() {
-        let pick = select_host_token(None, Some("env-token"));
-        assert_eq!(pick.as_deref(), Some("env-token"));
-    }
+    fn clone_failure_recovery_matches_vm_lifecycle() {
+        let url = "https://github.com/owner/private.git";
+        let creation = clone_failure_context(url, true, false, CloneRecovery::NewVm);
+        assert!(creation.contains("coop up --git-repo <url> --pat-entry OWNER/REPO"));
+        assert!(!creation.contains("assign-pat --vm"));
 
-    #[test]
-    fn select_host_token_falls_back_to_env_when_gh_is_blank() {
-        let pick = select_host_token(Some("   \n"), Some("env-token"));
-        assert_eq!(pick.as_deref(), Some("env-token"));
-    }
-
-    #[test]
-    fn select_host_token_trims_both_paths() {
-        let pick = select_host_token(Some("  gh-token\n"), None);
-        assert_eq!(pick.as_deref(), Some("gh-token"));
-        let pick = select_host_token(None, Some("\tenv-token  "));
-        assert_eq!(pick.as_deref(), Some("env-token"));
-    }
-
-    #[test]
-    fn select_host_token_returns_none_when_both_absent_or_blank() {
-        assert_eq!(select_host_token(None, None), None);
-        assert_eq!(select_host_token(Some(""), Some("")), None);
-        assert_eq!(select_host_token(Some(" "), Some("\n")), None);
+        let name = crate::config::InstanceName::new("retained").unwrap();
+        let reprovision =
+            clone_failure_context(url, true, false, CloneRecovery::Reprovision(&name));
+        assert!(reprovision.contains("assign-pat --vm retained --repo OWNER/REPO"));
+        assert!(!reprovision.contains("--pat-entry"));
     }
 
     #[test]
@@ -7659,13 +8040,15 @@ url = "https://example.com/m"
         );
         assert!(
             script.contains(
-                "credential.helper='!f() { echo username=x-access-token; \
+                "credential.helper= -c credential.helper='!f() { echo username=x-access-token; \
                  echo \"password=$GH_TOKEN\"; }; f'"
             ),
             "credential helper malformed: {script}"
         );
         assert!(
-            script.contains(" clone 'https://github.com/owner/repo.git' /workspace\n"),
+            script.contains(
+                " clone --end-of-options 'https://github.com/owner/repo.git' /workspace\n"
+            ),
             "missing escaped clone target: {script}"
         );
     }
@@ -7699,80 +8082,108 @@ url = "https://example.com/m"
         })
     }
 
-    #[test]
-    fn clone_pat_slug_matches_when_entry_exists() {
-        let auth = pat_auth_with(&[("owner/repo", "github_pat_dummy")]);
-        let expected = crate::github_repo::RepoSlug::new("owner/repo").unwrap();
-        assert_eq!(
-            clone_pat_slug(Some(&auth), "https://github.com/owner/repo.git"),
-            Some(expected)
-        );
+    struct FixtureGitHubTokenSources {
+        env: Option<String>,
+        cli: Option<String>,
     }
 
-    #[test]
-    fn clone_pat_slug_none_when_no_matching_entry() {
-        let auth = pat_auth_with(&[("other/repo", "github_pat_dummy")]);
-        assert!(clone_pat_slug(Some(&auth), "https://github.com/owner/repo.git").is_none());
-    }
+    impl GitHubTokenSources for FixtureGitHubTokenSources {
+        fn env_token(&self) -> Option<String> {
+            self.env.clone()
+        }
 
-    #[test]
-    fn clone_pat_slug_none_when_not_pat_mode() {
-        // Even though the URL would parse to a slug, non-Pat modes never
-        // route through the PAT branch — the host fallback handles them.
-        for strategy in [
-            None,
-            Some(GitHubAuth::Auto),
-            Some(GitHubAuth::Env),
-            Some(GitHubAuth::Off),
-        ] {
-            assert!(
-                clone_pat_slug(strategy.as_ref(), "https://github.com/owner/repo.git").is_none(),
-                "expected None for strategy {:?}",
-                strategy.as_ref().map(GitHubAuth::mode_name)
-            );
+        fn cli_token(&self) -> Option<String> {
+            self.cli.clone()
         }
     }
 
     #[test]
-    fn clone_pat_slug_none_for_non_github_url() {
-        let auth = pat_auth_with(&[("owner/repo", "github_pat_dummy")]);
-        // Non-GitHub URLs can't yield a slug, so PAT lookup never fires.
-        assert!(clone_pat_slug(Some(&auth), "https://gitlab.com/owner/repo").is_none());
-    }
-
-    #[test]
-    fn resolve_clone_token_returns_configured_pat_literal() {
-        // Literal (non-`cmd:`) tokens pass through resolve_cmd_value
-        // unchanged. The PAT is returned even if no host gh/env token
-        // exists — the test for "PAT bypassed" is that it survives
-        // independently of the host's environment.
-        let auth = pat_auth_with(&[("owner/repo", "github_pat_literal")]);
-        let token =
-            resolve_clone_token(Some(&auth), "https://github.com/owner/repo.git", None).unwrap();
-        assert_eq!(token.as_deref(), Some("github_pat_literal"));
-    }
-
-    #[test]
-    fn assigned_clone_selection_never_falls_back() {
-        let assigned = crate::github_repo::RepoSlug::new("owner/assigned").unwrap();
-        let url = "https://github.com/owner/repo.git";
+    fn clone_uses_only_vm_selection_and_never_host_fallback() {
+        use crate::github_assignment::{GitHubSelection, select};
+        let tmp = crate::test_support::private_tempdir().unwrap();
         let auth = pat_auth_with(&[
             ("owner/repo", "github_pat_default"),
-            ("owner/assigned", "github_pat_selected"),
+            ("owner/chosen", "github_pat_selected"),
         ]);
+        let mut cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(tmp.path()),
+            github: Some(auth),
+            ..CoopConfig::default()
+        };
+        let inst = cfg
+            .allocate_instance(
+                Some(&crate::config::InstanceName::new("clone").unwrap()),
+                &ImageName::new("default").unwrap(),
+                None,
+            )
+            .unwrap();
+        let unbound = select(&cfg, &inst).unwrap();
+        assert!(matches!(unbound, GitHubSelection::Unbound));
+        for sources in [
+            FixtureGitHubTokenSources {
+                env: Some("github_pat_host_env".to_string()),
+                cli: None,
+            },
+            FixtureGitHubTokenSources {
+                env: None,
+                cli: Some("github_pat_host_gh".to_string()),
+            },
+        ] {
+            for selection in [
+                unbound.clone(),
+                GitHubSelection::Off,
+                GitHubSelection::Disabled,
+            ] {
+                assert_eq!(
+                    resolve_clone_token(cfg.github.as_ref(), &selection, &sources).unwrap(),
+                    None
+                );
+            }
+        }
+        let sources = FixtureGitHubTokenSources {
+            env: Some("github_pat_host_env".to_string()),
+            cli: Some("github_pat_host_gh".to_string()),
+        };
         assert_eq!(
-            resolve_clone_token(Some(&auth), url, Some(&assigned))
+            resolve_clone_token(cfg.github.as_ref(), &GitHubSelection::Auto, &sources)
+                .unwrap()
+                .as_deref(),
+            Some("github_pat_host_env")
+        );
+        assert_eq!(
+            resolve_clone_token(cfg.github.as_ref(), &GitHubSelection::Env, &sources)
+                .unwrap()
+                .as_deref(),
+            Some("github_pat_host_env")
+        );
+        let cli_only = FixtureGitHubTokenSources {
+            env: None,
+            cli: Some("github_pat_host_gh".to_string()),
+        };
+        assert_eq!(
+            resolve_clone_token(cfg.github.as_ref(), &GitHubSelection::Auto, &cli_only)
+                .unwrap()
+                .as_deref(),
+            Some("github_pat_host_gh")
+        );
+        crate::github_assignment::assign(
+            &cfg,
+            &inst,
+            crate::github_repo::RepoSlug::new("owner/chosen").unwrap(),
+        )
+        .unwrap();
+        let bound = select(&cfg, &inst).unwrap();
+        assert_eq!(
+            resolve_clone_token(cfg.github.as_ref(), &bound, &sources)
                 .unwrap()
                 .as_deref(),
             Some("github_pat_selected")
         );
-        let missing = pat_auth_with(&[("owner/repo", "github_pat_default")]);
-        assert!(resolve_clone_token(Some(&missing), url, Some(&assigned)).is_err());
-        let failed = pat_auth_with(&[
-            ("owner/repo", "github_pat_default"),
-            ("owner/assigned", "cmd:exit 42"),
-        ]);
-        assert!(resolve_clone_token(Some(&failed), url, Some(&assigned)).is_err());
+        cfg.github = Some(pat_auth_with(&[("owner/repo", "github_pat_default")]));
+        assert!(select(&cfg, &inst).is_err());
+        assert!(resolve_clone_token(cfg.github.as_ref(), &bound, &sources).is_err());
+        cfg.github = Some(pat_auth_with(&[("owner/chosen", "cmd:exit 42")]));
+        assert!(resolve_clone_token(cfg.github.as_ref(), &bound, &sources).is_err());
     }
 
     fn forwarding_session(entries: &[(&str, &str)]) -> SshSession {
@@ -7796,7 +8207,8 @@ url = "https://example.com/m"
     // built for SSH. This needs neither a VM nor a host-wide environment change.
     fn forwarding_guest(ssh: &Command) -> Command {
         let mut guest = Command::new("/bin/sh");
-        guest.env_clear();
+        // sshd sets SHELL to the provisioned guest account’s login shell.
+        guest.env_clear().env("SHELL", "/bin/bash");
         for (name, value) in ssh.get_envs() {
             guest.env(name, value.unwrap());
         }
@@ -8098,6 +8510,45 @@ url = "https://example.com/m"
         assert!(
             forwarded.contains("ANTHROPIC_API_KEY"),
             "non-proxy mode should still forward the configured key"
+        );
+    }
+
+    #[test]
+    fn absent_agents_never_resolve_builtin_credential_commands() {
+        use crate::agents::{AgentId, AgentSet};
+
+        let mut cfg = CoopConfig {
+            github: None,
+            ..CoopConfig::default()
+        };
+        cfg.claude.api_key = Some(crate::config::Secret::new("cmd:exit 23".to_string()));
+        cfg.grok.api_key = Some(crate::config::Secret::new("cmd:exit 23".to_string()));
+        let codex = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        let policy = CredentialForwardingPolicy::new(
+            &cfg,
+            false,
+            false,
+            crate::config::FirecrackerNetworkMode::Open,
+        )
+        .with_agents(&codex);
+        let env = prepare_env_forwarding_for_network(
+            &cfg,
+            &crate::github_assignment::GitHubSelection::Off,
+            policy,
+        )
+        .unwrap();
+        assert!(!env.contains("ANTHROPIC_API_KEY"));
+        assert!(!env.contains("XAI_API_KEY"));
+
+        cfg.codex.api_key = Some(crate::config::Secret::new("cmd:exit 23".to_string()));
+        assert!(
+            prepare_env_forwarding_for_network(
+                &cfg,
+                &crate::github_assignment::GitHubSelection::Off,
+                policy,
+            )
+            .is_err(),
+            "the installed agent's resolver must still run and fail"
         );
     }
 

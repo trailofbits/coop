@@ -20,6 +20,7 @@ pub(crate) struct UpOpts<'a> {
     pub(crate) transport: ProjectTransport,
     pub(crate) extra_mount: Vec<config::Mount>,
     pub(crate) git_repo: Option<&'a str>,
+    pub(crate) pat_entry: Option<&'a github_repo::RepoSlug>,
     pub(crate) vcpus: Option<u8>,
     pub(crate) mem: Option<config::VmMemory>,
     pub(crate) disk: Option<config::GiB>,
@@ -108,17 +109,20 @@ pub(crate) fn cmd_up(
     let transport = opts.transport;
     let project_dir = resolve_project_dir(opts.dir)?;
 
-    let project_mount = config::Mount {
-        host_path: project_dir.clone(),
-        guest_path: workspace::default_workspace_path(),
-    };
     if !opts.new_instance
         && let Some(inst) = find_workspace_instance(cfg, &project_dir)?
     {
+        if opts.pat_entry.is_some() {
+            bail!(
+                "--pat-entry applies only when creating a VM; use coop github assign-pat --vm {} --repo OWNER/REPO",
+                inst.name
+            );
+        }
         ensure_up_project_name_matches(&inst, &project_dir, opts)?;
         ensure_up_existing_inputs_are_compatible(&inst, transport, opts)?;
         if be.is_running(&inst) {
             reject_running_up_restart_inputs(&inst, opts)?;
+            ensure_running_disk_growth_complete(&inst)?;
             resume_running_creation(be, cfg, &inst)?;
             tracing::info!(
                 "Instance '{}' is already running for {}",
@@ -136,7 +140,18 @@ pub(crate) fn cmd_up(
 
     ensure_profile_image(be, cfg, opts.profile_target.as_ref())?;
 
-    create_up_instance(be, cfg, config_path, opts, &project_dir, &project_mount)
+    create_up_instance(be, cfg, config_path, opts, &project_dir)
+}
+
+fn ensure_running_disk_growth_complete(inst: &config::Instance) -> Result<()> {
+    anyhow::ensure!(
+        !crate::disk_growth::is_pending(inst)?,
+        "Disk growth is pending for running instance '{}'. Stop it with `coop stop {}`, then retry `coop start {}` before resuming setup",
+        inst.name,
+        inst.name,
+        inst.name,
+    );
+    Ok(())
 }
 
 fn cmd_up_git_repo(
@@ -146,15 +161,27 @@ fn cmd_up_git_repo(
     opts: &UpOpts<'_>,
     repo_url: &str,
 ) -> Result<()> {
+    backend::validate_clone_url(repo_url)?;
     if !opts.new_instance
         && let Some(inst) = find_git_repo_instance(cfg, repo_url)?
     {
+        if opts.pat_entry.is_some() {
+            bail!(
+                "--pat-entry applies only when creating a VM; use coop github assign-pat --vm {} --repo OWNER/REPO",
+                inst.name
+            );
+        }
         ensure_up_git_repo_name_matches(&inst, repo_url, opts)?;
         ensure_up_existing_inputs_are_compatible_for_git_repo(&inst, opts)?;
         if be.is_running(&inst) {
             reject_running_up_restart_inputs(&inst, opts)?;
+            ensure_running_disk_growth_complete(&inst)?;
             resume_running_creation(be, cfg, &inst)?;
-            tracing::info!("Instance '{}' is already running for {repo_url}", inst.name);
+            tracing::info!(
+                "Instance '{}' is already running for {}",
+                inst.name,
+                backend::safe_clone_url(repo_url)
+            );
             return Ok(());
         }
 
@@ -174,32 +201,29 @@ fn create_up_instance(
     config_path: &Path,
     opts: &UpOpts<'_>,
     project_dir: &Path,
-    project_mount: &config::Mount,
 ) -> Result<()> {
     apply_vm_overrides(cfg, opts.vcpus, opts.mem, None)?;
     let persisted_guest_env = merge_runtime_guest_env(cfg, &opts.runtime.guest_env);
-    let mut mounts = opts.extra_mount.clone();
-
-    let (workspace_dir, rule) = match opts.transport {
+    let (workspace_dir, mounts) = match opts.transport {
         ProjectTransport::Copy => (
             Some(project_dir_to_str(project_dir)?),
-            workspace::WorkspaceMountRule::CopyProject,
+            workspace::ValidatedMounts::copied_project(opts.extra_mount.clone())?,
         ),
-        ProjectTransport::Mount => {
-            mounts.insert(0, project_mount.clone());
-            (None, workspace::WorkspaceMountRule::ProjectMountedOrNone)
-        }
+        ProjectTransport::Mount => (
+            None,
+            workspace::ValidatedMounts::mounted_project(project_dir, opts.extra_mount.clone())?,
+        ),
     };
-    let mounts = workspace::ValidatedMounts::assemble(rule, mounts)?.into_vec();
 
     let start_opts = StartOpts {
         name: None,
         workspace_dir: workspace_dir.as_deref(),
         git_repo: None,
+        pat_entry: opts.pat_entry,
         no_agents: opts.runtime.no_agents,
         no_prompt: opts.runtime.no_prompt,
         disk: opts.disk,
-        mounts,
+        mounts: mounts.into_vec(),
         exclude_git: opts.runtime.exclude_git,
         forward_ports: opts.runtime.forward_ports.clone(),
         config_path,
@@ -227,15 +251,13 @@ fn create_git_repo_instance(
 ) -> Result<()> {
     apply_vm_overrides(cfg, opts.vcpus, opts.mem, None)?;
     let persisted_guest_env = merge_runtime_guest_env(cfg, &opts.runtime.guest_env);
-    let mounts = opts.extra_mount.clone();
-    let mounts =
-        workspace::ValidatedMounts::assemble(workspace::WorkspaceMountRule::GitRepoClone, mounts)?
-            .into_vec();
+    let mounts = workspace::ValidatedMounts::git_repo_clone(opts.extra_mount.clone())?.into_vec();
 
     let start_opts = StartOpts {
         name: None,
         workspace_dir: None,
         git_repo: Some(repo_url),
+        pat_entry: opts.pat_entry,
         no_agents: opts.runtime.no_agents,
         no_prompt: opts.runtime.no_prompt,
         disk: opts.disk,
@@ -247,14 +269,10 @@ fn create_git_repo_instance(
         persisted_guest_env,
     };
 
-    let derived_name = opts
-        .name
-        .cloned()
-        .or_else(|| github_repo::git_repo_default_instance_name(repo_url));
     allocate_and_start(
         be,
         cfg,
-        derived_name.as_ref(),
+        opts.name,
         &opts.effective_image(),
         None,
         &start_opts,
@@ -277,6 +295,7 @@ fn ensure_profile_image(
         &setup::SetupOptions {
             skip_confirm: true,
             rebuild: false,
+            agents: None,
             profiles: resolved_profiles,
             extra_packages: Vec::new(),
             post_install: None,
@@ -315,6 +334,7 @@ fn runtime_start_opts_from_up<'a>(opts: &'a UpOpts<'_>, config_path: &'a Path) -
         name: None,
         workspace_dir: None,
         git_repo: None,
+        pat_entry: None,
         no_agents: opts.runtime.no_agents,
         no_prompt: opts.runtime.no_prompt,
         disk: None,
@@ -489,7 +509,8 @@ fn ensure_up_git_repo_name_matches(
     if let Some(name) = opts.name {
         anyhow::ensure!(
             &inst.name == name,
-            "Git repo {repo_url} is already associated with instance '{}', not '{}'.",
+            "Git repo {} is already associated with instance '{}', not '{}'.",
+            backend::safe_clone_url(repo_url),
             inst.name,
             name,
         );
@@ -523,7 +544,7 @@ fn reject_running_up_restart_inputs(inst: &config::Instance, opts: &UpOpts<'_>) 
 /// matches `workspace` (after canonicalisation). Returns `None` when no
 /// instance has been started for this directory; bails when multiple do
 /// (the caller has to pick one explicitly).
-pub(super) fn find_workspace_instance(
+fn find_workspace_instance(
     cfg: &config::CoopConfig,
     workspace: &Path,
 ) -> Result<Option<config::Instance>> {
@@ -547,7 +568,7 @@ pub(super) fn find_workspace_instance(
             bail!(
                 "Multiple instances share workspace {}:\n  {}\n\
                  Pick one explicitly with `coop start <name>` (for a stopped\n\
-                 instance) or `coop claude <name>` (for a running one).",
+                 instance) or `coop shell <name>` (for a running one).",
                 canonical.display(),
                 names.join(", "),
             )
@@ -578,9 +599,10 @@ fn find_git_repo_instance(
         _ => {
             let names: Vec<_> = matching.iter().map(|i| i.name.as_str()).collect();
             bail!(
-                "Multiple instances share git repo {repo_url}:\n  {}\n\
+                "Multiple instances share git repo {}:\n  {}\n\
                  Pick one explicitly with `coop start <name>` (for a stopped\n\
-                 instance) or `coop claude <name>` (for a running one).",
+                 instance) or `coop shell <name>` (for a running one).",
+                backend::safe_clone_url(repo_url),
                 names.join(", "),
             )
         }
@@ -609,8 +631,9 @@ pub(crate) struct StartOpts<'a> {
     pub(crate) name: Option<&'a config::InstanceName>,
     pub(crate) workspace_dir: Option<&'a str>,
     pub(crate) git_repo: Option<&'a str>,
+    pub(crate) pat_entry: Option<&'a github_repo::RepoSlug>,
     pub(crate) no_agents: bool,
-    /// Skip the interactive PAT auto-prompt unconditionally.
+    /// Skip the interactive VM PAT binding prompt.
     pub(crate) no_prompt: bool,
     pub(crate) disk: Option<config::GiB>,
     pub(crate) mounts: Vec<config::Mount>,
@@ -619,7 +642,7 @@ pub(crate) struct StartOpts<'a> {
     /// `cfg.forward_ports` at start time (CLI overrides on guest-port
     /// collision).
     pub(crate) forward_ports: Vec<config::PortForward>,
-    /// Path to the on-disk config file. Re-read after the auto-prompt
+    /// Path to the on-disk config file. Re-read after the binding prompt
     /// in case the wizard added a new `[github.pat."..."]` entry.
     pub(crate) config_path: &'a Path,
     /// CLI override for `post_start` from `config.toml`. `None` means
@@ -705,9 +728,8 @@ pub(crate) fn cmd_start(
 }
 
 /// Allocate a fresh instance and run the first-boot start, cleaning up any
-/// partial state on error. Used by project-oriented flows that create
-/// instances (`coop up` and `coop quickstart`).
-pub(super) fn allocate_and_start(
+/// partial state on error. Used by project-oriented `coop up` flows.
+fn allocate_and_start(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
     name: Option<&config::InstanceName>,
@@ -720,33 +742,74 @@ pub(super) fn allocate_and_start(
         // Validate before persisting an instance: old Firecracker images do not
         // necessarily contain the guest listener required by vsock control.
         be.validate_image_control(cfg, image, cfg.vm.firecracker_control)?;
+        cfg.validate_and_warn_for_agents(&setup::TemplateConfig::load_for(cfg, image)?.agents)?;
     }
-    let inst = cfg.allocate_instance(name, image, workspace_path)?;
+    let (inst, _provisioning) =
+        allocate_up_instance(cfg, name, image, workspace_path, opts.git_repo)?;
     tracing::info!("Starting instance '{}' (index {})", inst.name, inst.index);
 
     let _guard = signal::install_handlers();
-    // Keep the global lock order consistent with reprovisioning: an instance's
-    // provisioning lock is always acquired before its image publication lock.
-    // Re-lock and revalidate the image immediately before the backend consumes
-    // it, since a commit could have replaced it after the pre-allocation check.
-    let result = (|| {
-        let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
-        start_instance(be, &mut *cfg, &inst, opts, Some(image))
-    })();
+    // Revalidate under the image lock before consuming the image. A commit
+    // could have replaced it after the pre-allocation check.
+    let result = start_instance(be, &mut *cfg, &inst, opts, Some(image));
 
     if let Err(error) = &result
         && error.is::<crate::creation_hooks::CreationIncomplete>()
     {
         return result.map(|()| inst);
     }
+    if let Err(error) = &result {
+        match crate::disk_growth::is_pending(&inst) {
+            #[cfg(not(target_os = "macos"))]
+            Ok(false) if error.is::<crate::disk_growth::GrowthGateError>() => {
+                crate::proxy::stop_checked(&inst)?;
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Guest growth or its completion record is uncertain; the instance and disk were retained. Check `coop status {}` and `coop logs {}` before continuing",
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                ));
+            }
+            Ok(true) => {
+                crate::proxy::stop_checked(&inst).with_context(|| {
+                    format!(
+                        "Guest growth failed for '{}'; instance data was retained, but credential proxy cleanup is incomplete",
+                        inst.name
+                    )
+                })?;
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Disk growth is still pending; the instance and its disk were retained. Check `coop status {}` and `coop logs {}`. If the VM is running, use `coop shell {}` for diagnosis; stop it before retrying growth",
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                ));
+            }
+            Err(marker_error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Could not inspect its disk growth intent ({marker_error:#}); instance data was retained for inspection",
+                    inst.name
+                ));
+            }
+            Ok(false) => {}
+        }
+    }
     if let Err(e) = &result {
         tracing::error!("Failed to start instance '{}': {e}", inst.name);
         if let Ok(target) = be.ssh_target(cfg, &inst) {
             port_forward::teardown_ssh_forwards(&inst, &target);
         }
-        crate::proxy::stop(&inst);
+        if let Err(cleanup_err) = crate::proxy::stop_checked(&inst) {
+            return Err(anyhow::anyhow!(
+                "Failed to start instance '{}': {e:#}; credential proxy cleanup is incomplete: {cleanup_err:#}; instance records were retained for retry",
+                inst.name,
+            ));
+        }
         if let Err(cleanup_err) = be.destroy_instance(cfg, &inst) {
-            tracing::debug!("Cleanup failed (non-fatal): {cleanup_err}");
+            tracing::warn!(
+                "Failed-start cleanup retained instance '{}': {cleanup_err}",
+                inst.name
+            );
         }
         if let Err(ssh_err) = workspace::remove_ssh_config(&inst) {
             tracing::debug!("SSH config cleanup failed (non-fatal): {ssh_err}");
@@ -754,6 +817,26 @@ pub(super) fn allocate_and_start(
     }
 
     result.map(|()| inst)
+}
+
+fn allocate_up_instance(
+    cfg: &config::CoopConfig,
+    name: Option<&config::InstanceName>,
+    image: &config::ImageName,
+    workspace_path: Option<&Path>,
+    repo_url: Option<&str>,
+) -> Result<(config::Instance, crate::fs_util::FileLock)> {
+    let generated_name = repo_url.and_then(github_repo::git_repo_default_instance_name);
+    let allocation_name = if let Some(name) = name {
+        config::AllocationName::Explicit(name)
+    } else if let Some(path) = workspace_path {
+        config::AllocationName::Workspace(path)
+    } else if let Some(name) = generated_name.as_ref() {
+        config::AllocationName::Generated(name)
+    } else {
+        config::AllocationName::Index
+    };
+    cfg.allocate_for_provisioning(allocation_name, image)
 }
 
 /// Find a stopped instance to restart, if applicable.
@@ -868,32 +951,73 @@ fn restart_instance(
     inst: &config::Instance,
     opts: &StartOpts<'_>,
 ) -> Result<()> {
+    crate::restore_intent::ensure_contract_ready(inst)?;
+    cfg.validate_and_warn_for_agents(&inst.agents()?)?;
     let _provisioning = crate::creation_hooks::lock_provisioning(inst)?;
     let stopped = be.as_stopped(inst.clone())?;
-    drop(restart_confirmed_instance(be, cfg, stopped, opts)?);
+    drop(restart_confirmed_instance(
+        be,
+        cfg,
+        stopped,
+        opts,
+        RestartPurpose::Normal,
+    )?);
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartPurpose {
+    Normal,
+    Resize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "normal and maintenance restarts share one lock-sensitive boot and forward sequence"
+)]
 fn restart_confirmed_instance(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
     stopped: backend::StoppedInstance,
     opts: &StartOpts<'_>,
+    purpose: RestartPurpose,
 ) -> Result<backend::InstanceOperationGuard> {
-    let inst = stopped.instance().clone();
+    let mut inst = stopped.instance().clone();
     tracing::info!("Restarting stopped instance '{}'", inst.name);
     preflight_isolated_bootstrap(cfg, &inst, opts.no_agents, backend::BootMode::Restart)?;
 
     let _guard = signal::install_handlers();
 
-    // Pre-flight: same auto-prompt as a fresh start. Uses the instance's
-    // recorded workspace-state to recover the repo slug.
-    let repo = backend::detect_instance_repo(&inst);
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated
-        && crate::github_assignment::active(cfg, &inst)?.is_none()
-    {
-        pat_prompt::maybe_prompt(cfg, opts.config_path, repo.as_ref(), opts.no_prompt)?;
-    }
+    // Interactive PAT binding cannot hold the operation lock. A resize
+    // restarts without a prompt, so it retains the lock across disk mutation
+    // and boot. The provisioning lock serializes ordinary coop starts while
+    // an interactive restart re-acquires its stopped proof.
+    let mut stopped = if purpose == RestartPurpose::Resize {
+        stopped
+    } else {
+        drop(stopped);
+        // The recorded workspace supplies a suggestion, never credential authority.
+        let hint = if pat_prompt::RepoHint::needed(cfg, &inst) {
+            pat_prompt::RepoHint::for_instance(&inst)
+                .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+        } else {
+            pat_prompt::RepoHint::unrecorded()
+        };
+        if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
+            pat_prompt::maybe_prompt_existing_vm(
+                cfg,
+                opts.config_path,
+                &inst,
+                &hint,
+                &pat_prompt::SystemPromptIo::new(opts.no_prompt),
+            )?;
+        }
+        be.as_stopped(inst.clone())?
+    };
+    let current = cfg.resolve_instance(Some(&inst.name))?;
+    *stopped.instance_mut() = current.clone();
+    inst = current;
+    preflight_isolated_bootstrap(cfg, &inst, opts.no_agents, backend::BootMode::Restart)?;
 
     // Re-apply the forward set the instance was last started with.
     // CLI `--forward-port` on a restart appends/overrides; otherwise the
@@ -920,15 +1044,19 @@ fn restart_confirmed_instance(
         cfg.guest_env.insert(key.clone(), value.clone());
     }
 
-    let files = crate::guest_files::StagedFiles::prepare(
-        &cfg.guest_files,
-        &backend::persisted_guest_user(cfg, &inst.image),
-        &[],
-    )?;
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
-        crate::github_assignment::active(cfg, &inst)?;
+    let files = if purpose == RestartPurpose::Normal {
+        Some(crate::guest_files::StagedFiles::prepare(
+            &cfg.guest_files,
+            &backend::persisted_instance_guest_user(cfg, &inst)?,
+            &[],
+        )?)
+    } else {
+        None
+    };
+    crate::github_assignment::select(cfg, &inst)?;
+    if purpose == RestartPurpose::Normal {
+        crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
     }
-    crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
     let operation = be.start_confirmed_stopped(cfg, stopped)?;
 
     signal::check_shutdown()?;
@@ -958,23 +1086,34 @@ fn restart_confirmed_instance(
     }
     .save(&inst)?;
 
-    files.install(&target)?;
+    if let Some(files) = files {
+        files.install(&target)?;
+    }
     bootstrap_on_boot(
         be,
         cfg,
         &inst,
         &target,
-        repo.as_ref(),
-        opts,
+        opts.no_agents,
         backend::BootMode::Restart,
+        true,
     )?;
+    if purpose == RestartPurpose::Resize {
+        anyhow::ensure!(
+            be.as_running(cfg, inst.clone())?.is_some(),
+            "Instance '{}' stopped during resize restart; the disk change remains recorded",
+            inst.name
+        );
+        tracing::info!("Instance '{}' restarted after resize", inst.name);
+        return Ok(operation);
+    }
     // User-supplied creation and post-start hooks are intentionally outside
     // the lifecycle lock: they are unbounded guest commands, and holding the
     // lock would prevent a concurrent stop/destroy from recovering a hung
     // hook. Reacquire and revalidate before reporting restart success.
     drop(operation);
-    let command = creation_post_start(be, cfg, &inst, opts)?;
-    run_configured_post_start(cfg, &inst, &target, repo.as_ref(), command.as_deref())?;
+    let command = creation_post_start(be, cfg, &inst, opts.post_start_override)?;
+    run_configured_post_start(cfg, &inst, &target, command.as_deref())?;
 
     let operation = backend::InstanceOperationGuard::acquire(&inst)?;
     anyhow::ensure!(
@@ -997,9 +1136,8 @@ fn restart_confirmed_instance(
 /// `--mount` host path's `.git/config` origin → `None`.
 ///
 /// The mount fallback matches the "first mount is the workspace"
-/// convention used by `push`/`pull`, so the slug a user sees here is the
-/// same one `detect_instance_repo` will recover on `coop shell` / `exec`
-/// / `restart`.
+/// convention used by `push`/`pull`. The result is only a prompt hint;
+/// session and clone credentials require a VM binding.
 fn resolve_start_repo(opts: &StartOpts<'_>) -> Result<Option<github_repo::RepoSlug>> {
     if let Some(url) = opts.git_repo
         && let Some(slug) = github_repo::parse_repo_slug_from_url(url)
@@ -1029,7 +1167,8 @@ fn start_instance(
     opts: &StartOpts<'_>,
     image_to_consume: Option<&config::ImageName>,
 ) -> Result<()> {
-    preflight_isolated_bootstrap(cfg, inst, opts.no_agents, backend::BootMode::FirstBoot)?;
+    #[cfg(target_os = "macos")]
+    crate::lima::check_requested_mounts(cfg, &opts.mounts)?;
     if inst.firecracker_network() == config::FirecrackerNetworkMode::Isolated
         && opts.git_repo.is_some()
     {
@@ -1038,15 +1177,26 @@ fn start_instance(
              clone on the host and use workspace copy, prepare the image, or switch to open"
         );
     }
-    // Derive the GitHub repo slug as early as possible so the auto-prompt
-    // can fire before any VM cost is incurred, and so pat-mode token
-    // forwarding works at bootstrap time.
-    let repo = resolve_start_repo(opts)?;
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated
-        && crate::github_assignment::active(cfg, inst)?.is_none()
-    {
-        pat_prompt::maybe_prompt(cfg, opts.config_path, repo.as_ref(), opts.no_prompt)?;
-    }
+    // Read a Git origin only to suggest an entry for an interactive binding.
+    let hint = if !pat_prompt::RepoHint::needed(cfg, inst) || opts.pat_entry.is_some() {
+        pat_prompt::RepoHint::unrecorded()
+    } else {
+        pat_prompt::RepoHint::for_start(
+            resolve_start_repo(opts)?,
+            opts.git_repo,
+            opts.workspace_dir
+                .map(Path::new)
+                .or_else(|| opts.mounts.first().map(|m| m.host_path.as_path())),
+        )
+    };
+    pat_prompt::maybe_prompt_new_vm(
+        cfg,
+        opts.config_path,
+        inst,
+        &hint,
+        opts.pat_entry,
+        &pat_prompt::SystemPromptIo::new(opts.no_prompt),
+    )?;
 
     // Forwards are checked up-front so an in-use host port fails fast,
     // before any VM cost is incurred. The actual `-L` tunnels are
@@ -1059,13 +1209,31 @@ fn start_instance(
         .transpose()?;
     if let Some(image) = image_to_consume {
         be.validate_image_control(cfg, image, cfg.vm.firecracker_control)?;
+        let template = setup::TemplateConfig::load_for(cfg, image)?;
+        inst.set_source_template(template)?;
     }
-    let payload = BootPayload::prepare(be, cfg, &inst.image, &opts.mounts, forwards)?;
+    preflight_isolated_bootstrap(cfg, inst, opts.no_agents, backend::BootMode::FirstBoot)?;
+    let payload = BootPayload::prepare(
+        be,
+        cfg,
+        &backend::persisted_instance_guest_user(cfg, inst)?,
+        &opts.mounts,
+        forwards,
+    )?;
     crate::creation_hooks::CreationState::select(cfg, opts.post_start_override)?.save(inst)?;
     be.create_and_start(cfg, inst, opts.disk, &opts.mounts)?;
     drop(image_lock);
 
-    provision_first_boot(be, cfg, inst, opts, repo.as_ref(), &payload)
+    let inputs = FirstBootInputs {
+        source: FirstBootSource::from_options(opts.workspace_dir, opts.git_repo),
+        clone_recovery: backend::CloneRecovery::NewVm,
+        mounts: &opts.mounts,
+        exclude_git: opts.exclude_git,
+        no_agents: opts.no_agents,
+        post_start_override: opts.post_start_override,
+        persisted_guest_env: &opts.persisted_guest_env,
+    };
+    provision_first_boot(be, cfg, inst, &inputs, &payload)
 }
 
 struct BootPayload {
@@ -1073,20 +1241,48 @@ struct BootPayload {
     files: crate::guest_files::StagedFiles,
 }
 
+/// Inputs shared by a newly created VM and a restored blank disk. Creation
+/// flags such as disk size and prompt policy cannot be read during provisioning.
+struct FirstBootInputs<'a> {
+    source: FirstBootSource<'a>,
+    clone_recovery: backend::CloneRecovery<'a>,
+    mounts: &'a [config::Mount],
+    exclude_git: bool,
+    no_agents: bool,
+    post_start_override: Option<&'a str>,
+    persisted_guest_env: &'a std::collections::BTreeMap<guest_env_state::EnvVarName, String>,
+}
+
+#[derive(Clone, Copy)]
+enum FirstBootSource<'a> {
+    None,
+    Workspace(&'a str),
+    GitRepo(&'a str),
+}
+
+impl<'a> FirstBootSource<'a> {
+    fn from_options(workspace_dir: Option<&'a str>, git_repo: Option<&'a str>) -> Self {
+        if let Some(path) = workspace_dir {
+            Self::Workspace(path)
+        } else if let Some(url) = git_repo {
+            Self::GitRepo(url)
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl BootPayload {
     fn prepare(
         be: &backend::PlatformBackend,
         cfg: &config::CoopConfig,
-        image: &config::ImageName,
+        guest_user: &crate::guest::GuestUser,
         mounts: &[config::Mount],
         forwards: Vec<config::PortForward>,
     ) -> Result<Self> {
         let live_mounts = if be.mounts_are_live() { mounts } else { &[] };
-        let files = crate::guest_files::StagedFiles::prepare(
-            &cfg.guest_files,
-            &backend::persisted_guest_user(cfg, image),
-            live_mounts,
-        )?;
+        let files =
+            crate::guest_files::StagedFiles::prepare(&cfg.guest_files, guest_user, live_mounts)?;
         Ok(Self { forwards, files })
     }
 }
@@ -1102,19 +1298,13 @@ impl BootPayload {
 /// [`backend::BootMode::Restart`] path, which assumes plugins, MCP servers
 /// and `/workspace` survived on the guest disk.
 ///
-/// Reads only these `opts` fields: `workspace_dir`, `git_repo`, `mounts`,
-/// `exclude_git`, `persisted_guest_env`, `post_start_override`, plus what
-/// [`bootstrap_on_boot`] consumes (`no_agents`).
-/// The creation-only fields (`disk`, `forward_ports`) are **not** read — the
-/// resolved forward set arrives in `payload`, because callers merge it
-/// differently. Reaching for one of those fields here would silently change
-/// behavior for `reprovision_instance` only, which passes placeholders for them.
+/// The resolved forward set arrives in `payload`, because callers merge it
+/// differently. `FirstBootInputs` contains only fields both paths can supply.
 fn provision_first_boot(
     be: &backend::PlatformBackend,
     cfg: &config::CoopConfig,
     inst: &config::Instance,
-    opts: &StartOpts<'_>,
-    repo: Option<&github_repo::RepoSlug>,
+    inputs: &FirstBootInputs<'_>,
     payload: &BootPayload,
 ) -> Result<()> {
     let forwards = payload.forwards.as_slice();
@@ -1143,7 +1333,7 @@ fn provision_first_boot(
 
     // Persist CLI `--env` entries for later commands that reload config.
     guest_env_state::GuestEnvState {
-        entries: opts.persisted_guest_env.clone(),
+        entries: (*inputs.persisted_guest_env).clone(),
     }
     .save(inst)?;
     payload.files.install(&target)?;
@@ -1152,9 +1342,9 @@ fn provision_first_boot(
         cfg,
         inst,
         &target,
-        repo,
-        opts,
+        inputs.no_agents,
         backend::BootMode::FirstBoot,
+        false,
     )?;
 
     signal::check_shutdown()?;
@@ -1162,7 +1352,7 @@ fn provision_first_boot(
     // Mounts may be additional data directories or the workspace source
     // itself. Only mount-only instances record the first mount as the
     // workspace identity.
-    let workspace_state = if let Some(ws_dir) = opts.workspace_dir {
+    let workspace_state = if let FirstBootSource::Workspace(ws_dir) = inputs.source {
         let ws_path = std::path::Path::new(ws_dir);
         anyhow::ensure!(
             ws_path.is_dir(),
@@ -1173,7 +1363,7 @@ fn provision_first_boot(
             .canonicalize()
             .with_context(|| format!("Failed to resolve {ws_dir}"))?;
 
-        workspace::copy_workspace(&target, &abs_path, opts.exclude_git)?;
+        workspace::copy_workspace(&target, &abs_path, inputs.exclude_git)?;
 
         let state = workspace::WorkspaceState {
             guest_path: workspace::default_workspace_path(),
@@ -1183,13 +1373,14 @@ fn provision_first_boot(
         };
         state.save(inst)?;
         Some(state)
-    } else if let Some(repo_url) = opts.git_repo {
-        let assignment = crate::github_assignment::active(cfg, inst)?;
+    } else if let FirstBootSource::GitRepo(repo_url) = inputs.source {
+        let selection = crate::github_assignment::select(cfg, inst)?;
         backend::clone_git_repo(
             &target,
             cfg.github.as_ref(),
             repo_url,
-            assignment.as_ref().map(|a| &a.repo),
+            &selection,
+            inputs.clone_recovery,
         )?;
 
         let state = workspace::WorkspaceState {
@@ -1204,20 +1395,20 @@ fn provision_first_boot(
         None
     };
 
-    if !opts.mounts.is_empty() {
+    if !inputs.mounts.is_empty() {
         if be.mounts_are_live() {
             // Lima: virtiofs already serves the host directory live. No
             // sync step, but we still record state so `push`/`pull` and
             // PAT slug detection work for follow-up commands.
             if workspace_state.is_none() {
-                workspace::record_mount_state(inst, &opts.mounts)?;
+                workspace::record_mount_state(inst, inputs.mounts)?;
             }
-            warn_on_live_git_mounts(&opts.mounts);
+            warn_on_live_git_mounts(inputs.mounts);
         } else {
             if workspace_state.is_some() {
-                workspace::sync_mount_contents(&target, &opts.mounts, opts.exclude_git)?;
+                workspace::sync_mount_contents(&target, inputs.mounts, inputs.exclude_git)?;
             } else {
-                workspace::sync_mounts(&target, inst, &opts.mounts, opts.exclude_git)?;
+                workspace::sync_mounts(&target, inst, inputs.mounts, inputs.exclude_git)?;
             }
             tracing::warn!(
                 "Firecracker mounts use one-time sync, not live filesystem sharing. \
@@ -1227,14 +1418,27 @@ fn provision_first_boot(
         }
     }
 
-    let command = creation_post_start(be, cfg, inst, opts)?;
-    run_configured_post_start(cfg, inst, &target, repo, command.as_deref())?;
+    let command = creation_post_start(be, cfg, inst, inputs.post_start_override)?;
+    run_configured_post_start(cfg, inst, &target, command.as_deref())?;
 
     tracing::info!(
         "Instance '{}' started — SSH: {}",
         inst.name,
         target.connection_description(),
     );
+    Ok(())
+}
+
+fn finish_restore_provisioning(inst: &config::Instance) -> Result<()> {
+    // The replacement image, bootstrap, and workspace are ready. A failing
+    // creation hook has its own retry state and leaves shell/exec available
+    // so the user can repair the guest before retrying.
+    if matches!(
+        crate::restore_intent::RestoreIntent::load(inst)?.map(|intent| intent.phase),
+        Some(crate::restore_intent::RestorePhase::ProvisioningPending)
+    ) {
+        crate::restore_intent::RestoreIntent::clear(inst)?;
+    }
     Ok(())
 }
 
@@ -1282,6 +1486,7 @@ pub(crate) fn resolve_running(
                      Create one with: coop up . --name {name}"
                 )
             })?;
+        crate::restore_intent::ensure_contract_ready(&inst)?;
         let Some(running) = be.as_running(cfg, inst)? else {
             bail!(
                 "Instance '{name}' is not running.\n\
@@ -1291,8 +1496,17 @@ pub(crate) fn resolve_running(
         return Ok(running);
     }
 
-    let (running, stopped): (Vec<_>, Vec<_>) =
-        instances.into_iter().partition(|i| be.is_running(i));
+    let states = be.probe_running_states(&instances)?;
+    anyhow::ensure!(
+        states.len() == instances.len(),
+        "Backend returned an incomplete instance state inventory"
+    );
+    let (running, stopped): (Vec<_>, Vec<_>) = instances
+        .into_iter()
+        .zip(states)
+        .partition(|(_, running)| *running);
+    let running: Vec<_> = running.into_iter().map(|(inst, _)| inst).collect();
+    let stopped: Vec<_> = stopped.into_iter().map(|(inst, _)| inst).collect();
 
     match running.len() {
         1 => {
@@ -1300,6 +1514,7 @@ pub(crate) fn resolve_running(
                 .into_iter()
                 .next()
                 .context("Instance list unexpectedly empty")?;
+            crate::restore_intent::ensure_contract_ready(&inst)?;
             be.as_running(cfg, inst)?
                 .context("Instance stopped unexpectedly while resolving")
         }
@@ -1342,12 +1557,51 @@ pub(crate) fn cmd_shell(
     name: Option<&config::InstanceName>,
     command: &[String],
 ) -> Result<()> {
-    let session = open_ssh_session(be, cfg, name)?;
+    let session = match recovery_shell_session(be, cfg, name)? {
+        Some(session) => session,
+        None => open_ssh_session(be, cfg, name)?,
+    };
     if command.is_empty() {
         ssh::run_interactive(&session, &[])
     } else {
-        ssh::run_command(&session, command)
+        ssh::run_command(&session, command, std::process::Stdio::inherit())
     }
+}
+
+/// A failed reprovision grow leaves the replacement guest running with an
+/// incomplete restore contract. Permit a named recovery shell without loading
+/// or forwarding any host credentials or guest environment state.
+fn recovery_shell_session(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    name: Option<&config::InstanceName>,
+) -> Result<Option<backend::SshSession>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let Some(inst) = cfg
+        .list_instances()?
+        .into_iter()
+        .find(|inst| &inst.name == name)
+    else {
+        return Ok(None);
+    };
+    let provisioning = matches!(
+        crate::restore_intent::RestoreIntent::load(&inst)?.map(|intent| intent.phase),
+        Some(crate::restore_intent::RestorePhase::ProvisioningPending)
+    );
+    if !provisioning || !crate::disk_growth::is_pending(&inst)? {
+        return Ok(None);
+    }
+    let session = be
+        .as_running(cfg, inst)?
+        .map(backend::RunningInstance::into_parts)
+        .map(|(_, target)| backend::SshSession {
+            target,
+            env: backend::EnvForward::default(),
+        })
+        .context("The reprovisioned VM is stopped; inspect its logs or retry restore")?;
+    Ok(Some(session))
 }
 
 /// Build a remote command by prepending `binary` to `args`.
@@ -1436,7 +1690,7 @@ pub(crate) fn cmd_exec(
     command: &[String],
 ) -> Result<()> {
     let session = open_ssh_session(be, cfg, name)?;
-    ssh::exec_command(&session, command)
+    ssh::run_command(&session, command, std::process::Stdio::null())
 }
 
 /// Resolve a running instance and prepare an SSH session with env
@@ -1450,17 +1704,11 @@ pub(crate) fn open_ssh_session(
     name: Option<&config::InstanceName>,
 ) -> Result<backend::SshSession> {
     let running = resolve_running(be, cfg, name)?;
-    let repo = backend::detect_instance_repo(running.instance());
     let (inst, target) = running.into_parts();
-    prepare_session_from_target(cfg, Some(&inst), target, repo.as_ref())
+    prepare_session_from_target(cfg, &inst, target)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AgentKind {
-    Claude,
-    Codex,
-    Grok,
-}
+pub(crate) use crate::agents::AgentId as AgentKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IsolatedAgentPolicy {
@@ -1504,6 +1752,16 @@ pub(crate) fn open_agent_session(
     agent: AgentKind,
 ) -> Result<backend::SshSession> {
     let running = resolve_running(be, cfg, name)?;
+    if !running.instance().agents()?.contains(agent) {
+        bail!(
+            "Image '{}' for VM '{}' does not include {}; build another image with `--agent {}` and create or restore a VM from it",
+            running.instance().image,
+            running.instance().name,
+            agent.display(),
+            agent.name(),
+        );
+    }
+    crate::model_apply::ensure_ready(running.instance())?;
     crate::creation_hooks::ensure_complete(running.instance())?;
     ensure_isolated_agent_supported(
         cfg,
@@ -1512,9 +1770,8 @@ pub(crate) fn open_agent_session(
         agent,
         ProxyReadiness::Running(running.target()),
     )?;
-    let repo = backend::detect_instance_repo(running.instance());
     let (inst, target) = running.into_parts();
-    prepare_session_from_target(cfg, Some(&inst), target, repo.as_ref())
+    prepare_session_from_target(cfg, &inst, target)
 }
 
 fn ensure_isolated_agent_supported(
@@ -1618,6 +1875,7 @@ fn preflight_isolated_bootstrap(
         inst.firecracker_network(),
         no_agents,
         mode,
+        &inst.agents()?,
     )
 }
 
@@ -1628,12 +1886,13 @@ fn preflight_isolated_bootstrap_for_network(
     network: config::FirecrackerNetworkMode,
     no_agents: bool,
     mode: backend::BootMode,
+    agents: &crate::agents::AgentSet,
 ) -> Result<()> {
     match isolated_bootstrap_policy(network, no_agents, mode) {
         IsolatedBootstrapPolicy::Skip => return Ok(()),
         IsolatedBootstrapPolicy::AgentsOnly => {}
         IsolatedBootstrapPolicy::FirstBootAndAgents => {
-            backend::preflight_isolated_first_boot(cfg, image)?;
+            backend::preflight_isolated_first_boot_for_agents(cfg, image, agents)?;
         }
     }
     if model_state::ModelState::load_or_default(inst)?.mode != model_state::ModelMode::Remote {
@@ -1644,6 +1903,9 @@ fn preflight_isolated_bootstrap_for_network(
         (AgentKind::Claude, proxy::Provider::Anthropic),
         (AgentKind::Codex, proxy::Provider::Openai),
     ] {
+        if !agents.contains(agent) {
+            continue;
+        }
         if proxy_state::effective_upstream(inst, provider, &cfg.proxy)?.is_some() {
             has_proxy = true;
             ensure_isolated_agent_supported(cfg, inst, network, agent, ProxyReadiness::Configured)?;
@@ -1664,14 +1926,14 @@ fn creation_post_start(
     be: &backend::PlatformBackend,
     cfg: &config::CoopConfig,
     inst: &config::Instance,
-    opts: &StartOpts<'_>,
+    post_start_override: Option<&str>,
 ) -> Result<Option<String>> {
     crate::creation_hooks::set_preparation(inst, crate::creation_hooks::Preparation::Ready)?;
-    Ok(resume_creation(be, cfg, inst)?
-        .post_start(opts.post_start_override, cfg.post_start.as_deref()))
+    finish_restore_provisioning(inst)?;
+    Ok(resume_creation(be, cfg, inst)?.post_start(post_start_override, cfg.post_start.as_deref()))
 }
 
-pub(super) fn resume_running_creation(
+fn resume_running_creation(
     be: &backend::PlatformBackend,
     cfg: &config::CoopConfig,
     inst: &config::Instance,
@@ -1681,8 +1943,7 @@ pub(super) fn resume_running_creation(
         resume_creation(be, cfg, inst)?
     {
         let target = be.ssh_target(cfg, inst)?;
-        let repo = backend::detect_instance_repo(inst);
-        run_configured_post_start(cfg, inst, &target, repo.as_ref(), command.as_deref())?;
+        run_configured_post_start(cfg, inst, &target, command.as_deref())?;
     }
     Ok(())
 }
@@ -1697,10 +1958,11 @@ fn resume_creation(
             return Ok(crate::creation_hooks::CreationProgress::Unchanged);
         }
         let _guard = signal::install_handlers();
-        let repo = backend::detect_instance_repo(inst);
         let target = be.ssh_target(cfg, inst)?;
-        let session = prepare_session_from_target(cfg, Some(inst), target, repo.as_ref())?;
-        crate::creation_hooks::run_pending(inst, &session)
+        let session = prepare_session_from_target(cfg, inst, target)?;
+        crate::creation_hooks::run_pending(inst, &session, || {
+            Ok(be.as_running(cfg, inst.clone())?.is_some())
+        })
     })()
     .map_err(|source| crate::creation_hooks::CreationIncomplete::new(inst, source).into())
 }
@@ -1711,16 +1973,19 @@ fn bootstrap_on_boot(
     cfg: &config::CoopConfig,
     inst: &config::Instance,
     target: &backend::SshTarget,
-    repo: Option<&github_repo::RepoSlug>,
-    opts: &StartOpts<'_>,
+    no_agents: bool,
     mode: backend::BootMode,
+    operation_held: bool,
 ) -> Result<()> {
-    preflight_isolated_bootstrap(cfg, inst, opts.no_agents, mode)?;
-    let proxy_configured =
-        proxy_state::effective_upstream(inst, proxy::Provider::Anthropic, &cfg.proxy)?.is_some()
-            || proxy_state::effective_upstream(inst, proxy::Provider::Openai, &cfg.proxy)?
-                .is_some();
-    if opts.no_agents && proxy_configured {
+    preflight_isolated_bootstrap(cfg, inst, no_agents, mode)?;
+    let agents = inst.agents()?;
+    let proxy_configured = (agents.contains(AgentKind::Claude)
+        && proxy_state::effective_upstream(inst, proxy::Provider::Anthropic, &cfg.proxy)?
+            .is_some())
+        || (agents.contains(AgentKind::Codex)
+            && proxy_state::effective_upstream(inst, proxy::Provider::Openai, &cfg.proxy)?
+                .is_some());
+    if no_agents && proxy_configured {
         // Proxy mode suppresses the raw API keys on every session, but the
         // proxy + guest base-URL override are only set up during agent
         // bootstrap — which --no-agents skips. Warn so the loud auth failure
@@ -1733,30 +1998,50 @@ fn bootstrap_on_boot(
     // A failed read degrades to "not materialized", which at worst warns when
     // it need not. Aborting `--no-agents` — a path that otherwise never opens
     // this file — over an unreadable model.json would be the worse trade.
-    if no_agents_skips_codex_keyring(opts.no_agents, cfg.codex.auth, || {
-        model_state::ModelState::try_load(inst)
-            .ok()
-            .flatten()
-            .is_some_and(|state| state.codex_keyring_materialized)
-    }) {
+    if agents.contains(AgentKind::Codex)
+        && no_agents_skips_codex_keyring(no_agents, cfg.codex.auth, || {
+            model_state::ModelState::try_load(inst)
+                .ok()
+                .flatten()
+                .is_some_and(|state| state.codex_keyring_materialized)
+        })
+    {
         tracing::warn!("{}", NO_AGENTS_CHATGPT_WARNING);
     }
-    if opts.no_agents {
-        if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated
-            && let Some(assignment) = crate::github_assignment::active(cfg, inst)?
-        {
-            backend::resolve_pat_token(cfg.github.as_ref(), &assignment.repo)?;
-        }
+    if no_agents {
+        crate::proxy::stop_checked(inst)?;
         tracing::info!("Skipping guest agent bootstrap (--no-agents)");
         return Ok(());
     }
-    // Pass `Some(inst)` so proxy-mode key suppression (and the guest-env /
-    // Codex-local overlays) apply to the bootstrap session too — otherwise the
-    // raw ANTHROPIC_API_KEY would be forwarded via SendEnv during bootstrap,
-    // defeating proxy-mode non-exposure (issue #411).
-    let session = prepare_session_from_target(cfg, Some(inst), target.clone(), repo)?;
+    let generation = {
+        let _operation = (!operation_held)
+            .then(|| backend::lock_instance_operation(inst))
+            .transpose()?;
+        anyhow::ensure!(
+            be.as_running(cfg, inst.clone())?.is_some(),
+            "VM '{}' stopped before agent bootstrap",
+            inst.name
+        );
+        crate::model_apply::begin(inst)?
+    };
+    // Bootstrap uses this instance's proxy policy and persisted overlays too;
+    // omitting them would forward the raw ANTHROPIC_API_KEY during bootstrap
+    // and defeat proxy-mode non-exposure (issue #411).
+    let session = prepare_session_from_target(cfg, inst, target.clone())?;
     let guest_host = be.guest_host_address(&cfg.network);
-    backend::bootstrap_agents(&session, cfg, inst, mode, &guest_host)?;
+    crate::model_apply::with_generation(inst, generation, || {
+        backend::bootstrap_agents(&session, cfg, inst, mode, &guest_host)
+    })?;
+    let _operation = (!operation_held)
+        .then(|| backend::lock_instance_operation(inst))
+        .transpose()?;
+    anyhow::ensure!(
+        be.as_running(cfg, inst.clone())?.is_some(),
+        "VM '{}' stopped before its saved model configuration finished applying",
+        inst.name
+    );
+    crate::model_apply::finish(inst, generation)?;
+    crate::agent_boot_state::AgentBootState::Enabled.save(inst)?;
     Ok(())
 }
 
@@ -1765,7 +2050,6 @@ fn run_configured_post_start(
     cfg: &config::CoopConfig,
     inst: &config::Instance,
     target: &backend::SshTarget,
-    repo: Option<&github_repo::RepoSlug>,
     command: Option<&str>,
 ) -> Result<()> {
     let Some(command) = command else {
@@ -1773,7 +2057,7 @@ fn run_configured_post_start(
     };
     signal::check_shutdown()?;
     // Bootstrap may mint a proxy capability token; construct this session afterward.
-    let session = prepare_session_from_target(cfg, Some(inst), target.clone(), repo)?;
+    let session = prepare_session_from_target(cfg, inst, target.clone())?;
     backend::run_post_start(&session, command);
     Ok(())
 }
@@ -1811,48 +2095,46 @@ pub(crate) fn no_agents_skips_codex_keyring(
 /// without going through `resolve_running` — namely the post-boot bootstrap in
 /// fresh start and restart, where the instance isn't yet registered as running.
 ///
-/// When `inst` is `Some`, any persisted start-time guest environment for that
-/// instance is overlaid onto the resolved env-forward set. This keeps current
-/// `coop start --env KEY=VAL` values and legacy devcontainer `containerEnv`
-/// values available across the per-invocation config reload. Bootstrap callers
-/// inside fresh `start_instance` pass `None` because the in-memory
-/// `cfg.guest_env` is already authoritative for that one process; restart and
-/// every post-start command pass `Some` because the on-disk snapshot is the
-/// only place the original persisted set still lives.
+/// The instance is required because its persisted model, proxy, and guest
+/// environment state determine which credentials may enter this SSH session.
 pub(crate) fn prepare_session_from_target(
     cfg: &config::CoopConfig,
-    inst: Option<&config::Instance>,
+    inst: &config::Instance,
     target: backend::SshTarget,
-    repo: Option<&github_repo::RepoSlug>,
 ) -> Result<backend::SshSession> {
+    crate::restore_intent::ensure_contract_ready(inst)?;
     // Load the per-instance model selection once: it decides both the
     // proxy-mode key suppression and the Codex local-key forwarding below.
-    let model = match inst {
-        Some(inst) => Some(model_state::ModelState::load_or_default(inst)?),
-        None => None,
-    };
+    let model = model_state::ModelState::load_or_default(inst)?;
 
     // In proxy mode (issue #411: an effective upstream — `[proxy.<provider>]`
     // default or a per-VM override — and the VM in remote model mode) the raw
     // key must never be forwarded into the guest; the host-side proxy holds it
     // and the guest gets only the capability token. Overrides live in the
     // instance state, so this is resolved per provider and needs `inst`.
-    let remote = model
-        .as_ref()
-        .is_some_and(|m| m.mode == model_state::ModelMode::Remote);
-    let isolated = inst
-        .is_some_and(|inst| inst.firecracker_network() == config::FirecrackerNetworkMode::Isolated);
-    let (proxy_anthropic, proxy_openai) = match inst {
-        Some(inst) if remote => (
-            proxy_state::effective_upstream(inst, proxy::Provider::Anthropic, &cfg.proxy)?
-                .is_some(),
-            proxy_state::effective_upstream(inst, proxy::Provider::Openai, &cfg.proxy)?.is_some(),
-        ),
-        _ => (false, false),
+    let remote = model.mode == model_state::ModelMode::Remote;
+    let agents = inst.agents()?;
+    let isolated = inst.firecracker_network() == config::FirecrackerNetworkMode::Isolated;
+    let (proxy_anthropic, proxy_openai) = if remote {
+        (
+            agents.contains(AgentKind::Claude)
+                && proxy_state::effective_upstream(inst, proxy::Provider::Anthropic, &cfg.proxy)?
+                    .is_some(),
+            agents.contains(AgentKind::Codex)
+                && proxy_state::effective_upstream(inst, proxy::Provider::Openai, &cfg.proxy)?
+                    .is_some(),
+        )
+    } else {
+        (false, false)
     };
     let codex_account_auth = cfg.codex.auth.uses_chatgpt_account();
-    let suppress_anthropic_key = proxy_anthropic || isolated;
-    let suppress_openai_key = proxy_openai || codex_account_auth || isolated;
+    let forwarding_policy = backend::CredentialForwardingPolicy::new(
+        cfg,
+        proxy_anthropic,
+        proxy_openai,
+        inst.firecracker_network(),
+    )
+    .with_agents(&agents);
     // A per-VM proxy override can pair an OpenAI upstream with ChatGPT account
     // auth even though `CoopConfig::validate` rejects that combination in the
     // config file. Warn here so the reason is visible on every session, and
@@ -1865,74 +2147,48 @@ pub(crate) fn prepare_session_from_target(
         tracing::warn!("{}", backend::codex_chatgpt_proxy_conflict_message());
     }
 
-    let assignment = if isolated {
-        None
-    } else {
-        inst.map(|inst| crate::github_assignment::active(cfg, inst))
-            .transpose()?
-            .flatten()
-    };
-    let repo = assignment.as_ref().map(|a| &a.repo).or(repo);
-    let mut env = backend::prepare_env_forwarding_for_network(
-        cfg,
-        repo,
-        suppress_anthropic_key,
-        suppress_openai_key,
-        inst.map_or(config::FirecrackerNetworkMode::Open, |inst| {
-            inst.firecracker_network()
-        }),
-    )?;
-    if let Some(inst) = inst {
-        if let Some(state) = guest_env_state::GuestEnvState::try_load(inst)? {
-            for (name, value) in &state.entries {
-                // A raw provider key snapshotted via `coop start --env` must
-                // not re-enter the guest under either suppression mode: in
-                // proxy mode the host-side proxy holds it, and under
-                // `codex.auth = "chatgpt"` forwarding it would let Codex
-                // silently fall back to API billing. Skip and warn, matching
-                // `prepare_env_forwarding`.
-                if (suppress_anthropic_key && name.as_str() == "ANTHROPIC_API_KEY")
-                    || (suppress_openai_key && name.as_str() == "OPENAI_API_KEY")
-                    || ((proxy_openai || isolated) && name.as_str() == "CODEX_ACCESS_TOKEN")
-                    || (isolated && name.as_str() == "ANTHROPIC_AUTH_TOKEN")
-                    || (isolated && name.as_str() == "CLAUDE_CODE_OAUTH_TOKEN")
-                    || (isolated && name.as_str() == "XAI_API_KEY")
-                    || (isolated && name.as_str() == "GITHUB_TOKEN")
-                    || (isolated && name.as_str() == "GH_TOKEN")
-                    || (isolated && name.as_str() == model_state::CODEX_LOCAL_ENV_KEY)
-                {
-                    let reason = if isolated {
-                        "isolated network mode"
-                    } else if name.as_str() == "OPENAI_API_KEY" && codex_account_auth {
-                        "codex.auth = \"chatgpt\""
-                    } else {
-                        "proxy mode"
-                    };
-                    tracing::warn!("{reason}: ignoring runtime --env entry '{}'", name.as_str());
-                    continue;
-                }
-                env.set(name.as_str(), value.as_str())?;
-            }
-        }
-        // Codex reads its provider key from the env var named by `env_key`. In
-        // local-model mode that is the local endpoint's token; in remote proxy
-        // mode it is the per-instance capability token (the raw key stays on
-        // the host). Claude's token rides in settings.json instead. The two
-        // modes are mutually exclusive (mode is Local or Remote).
-        if let Some(model) = &model {
-            if !isolated
-                && model.mode == model_state::ModelMode::Local
-                && let Some(ep) = model.resolved_codex(&cfg.codex)
+    let selection = crate::github_assignment::select(cfg, inst)?;
+    let mut env = backend::prepare_env_forwarding_for_network(cfg, &selection, forwarding_policy)?;
+    if let Some(state) = guest_env_state::GuestEnvState::try_load(inst)? {
+        for (name, value) in &state.entries {
+            // A raw provider key snapshotted via `coop start --env` must
+            // not re-enter the guest under either suppression mode: in
+            // proxy mode the host-side proxy holds it, and under
+            // `codex.auth = "chatgpt"` forwarding it would let Codex
+            // silently fall back to API billing. Skip and warn, matching
+            // `prepare_env_forwarding`.
+            if let Some(reason) = forwarding_policy
+                .suppression_reason(name.as_str(), backend::ForwardingSource::PersistedOverride)
             {
-                env.set(model_state::CODEX_LOCAL_ENV_KEY, ep.auth_token_or_default())?;
-            } else if proxy_openai
-                && let Some(token) = proxy::read_capability_token(inst, proxy::Provider::Openai)
-            {
-                env.set(model_state::CODEX_LOCAL_ENV_KEY, token)?;
+                tracing::warn!("{reason}: ignoring runtime --env entry '{}'", name.as_str());
+                continue;
             }
+            env.set(name.as_str(), value.as_str())?;
         }
     }
+    // Codex reads its provider key from the env var named by `env_key`. In
+    // local-model mode that is the local endpoint's token; in remote proxy
+    // mode it is the per-instance capability token (the raw key stays on
+    // the host). Claude's token rides in settings.json instead. The two
+    // modes are mutually exclusive (mode is Local or Remote).
+    if codex_local_key_enabled(&agents, isolated, model.mode)
+        && let Some(ep) = model.resolved_codex(&cfg.codex)
+    {
+        env.set(model_state::CODEX_LOCAL_ENV_KEY, ep.auth_token_or_default())?;
+    } else if proxy_openai
+        && let Some(token) = proxy::read_capability_token(inst, proxy::Provider::Openai)
+    {
+        env.set(model_state::CODEX_LOCAL_ENV_KEY, token)?;
+    }
     Ok(backend::SshSession { target, env })
+}
+
+fn codex_local_key_enabled(
+    agents: &crate::agents::AgentSet,
+    isolated: bool,
+    mode: model_state::ModelMode,
+) -> bool {
+    agents.contains(AgentKind::Codex) && !isolated && mode == model_state::ModelMode::Local
 }
 
 pub(crate) fn cmd_stop(
@@ -1994,6 +2250,10 @@ fn stop_confirmed(
 /// Changes are stopped-only. `restart` explicitly permits stopping a running
 /// guest, persisting the target mode, and starting it again; a failed target
 /// boot leaves the requested mode selected and the instance stopped.
+#[expect(
+    clippy::too_many_lines,
+    reason = "network mode transition and recovery checks share one serialized operation"
+)]
 pub(crate) fn cmd_network(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
@@ -2047,7 +2307,7 @@ pub(crate) fn cmd_network(
         );
     }
     if was_running {
-        backend::boot_preflight(cfg)?;
+        backend::boot_preflight_for_agents(cfg, &inst.agents()?)?;
     }
     if was_running && target == config::FirecrackerNetworkMode::Isolated {
         preflight_isolated_bootstrap_for_network(
@@ -2057,6 +2317,7 @@ pub(crate) fn cmd_network(
             target,
             no_agents,
             backend::BootMode::Restart,
+            &inst.agents()?,
         )?;
     }
 
@@ -2075,7 +2336,7 @@ pub(crate) fn cmd_network(
 
     let operation = if restart_after_change {
         let opts = network_restart_options(&changed.name, config_path, no_agents);
-        match restart_confirmed_instance(be, cfg, stopped, &opts) {
+        match restart_confirmed_instance(be, cfg, stopped, &opts, RestartPurpose::Normal) {
             Ok(operation) => Some(operation),
             Err(start_error) => {
                 let cleanup = cmd_stop(be, cfg, &changed);
@@ -2126,6 +2387,7 @@ fn network_restart_options<'a>(
         name: Some(name),
         workspace_dir: None,
         git_repo: None,
+        pat_entry: None,
         no_agents,
         no_prompt: false,
         disk: None,
@@ -2161,7 +2423,8 @@ fn cleanup_confirmed_stop(
     stopped: &backend::StoppedInstance,
     cleanup: impl FnOnce(&backend::StoppedInstance) -> Result<()>,
 ) -> Result<()> {
-    crate::proxy::stop(stopped.instance());
+    crate::model_apply::cancel(stopped.instance())?;
+    crate::proxy::stop_checked(stopped.instance())?;
     cleanup(stopped)
 }
 
@@ -2180,7 +2443,6 @@ pub(crate) fn cmd_destroy(
         if let Ok(target) = be.ssh_target(cfg, &inst) {
             port_forward::teardown_ssh_forwards(&inst, &target);
         }
-        crate::proxy::stop(&inst);
         be.destroy_instance(cfg, &inst)?;
         workspace::remove_ssh_config(&inst)?;
         tracing::info!("Instance '{}' destroyed", inst.name);
@@ -2198,9 +2460,10 @@ pub(crate) fn cmd_list(
     instances.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     let summaries: Vec<json::InstanceSummary<'_>> = instances
         .iter()
-        .map(|inst| json::InstanceSummary {
+        .zip(be.list_running(&instances))
+        .map(|(inst, running)| json::InstanceSummary {
             name: &inst.name,
-            state: json::InstanceState::from_running(be.is_running(inst)),
+            state: json::InstanceState::from_running(running),
             network: be
                 .supports_firecracker_network_mode()
                 .then_some(inst.firecracker_network()),
@@ -2211,24 +2474,42 @@ pub(crate) fn cmd_list(
         return json::render_json(&summaries);
     }
 
+    write_instance_list(std::io::stdout().lock(), &summaries)
+        .map_err(|e| anyhow::anyhow!("Failed to write list: {e}"))
+}
+
+fn write_instance_list(
+    mut out: impl std::io::Write,
+    summaries: &[json::InstanceSummary<'_>],
+) -> std::io::Result<()> {
     if summaries.is_empty() {
-        writeln!(std::io::stdout(), "No instances found")
-            .map_err(|e| anyhow::anyhow!("Failed to write list: {e}"))?;
-        return Ok(());
+        return writeln!(out, "No instances found");
     }
-    writeln!(std::io::stdout(), "{:<16} {:<10} NETWORK", "NAME", "STATE")
-        .map_err(|e| anyhow::anyhow!("Failed to write list: {e}"))?;
-    for summary in &summaries {
-        writeln!(
-            std::io::stdout(),
-            "{:<16} {:<10} {}",
-            summary.name.as_str(),
-            summary.state.label(),
-            summary
-                .network
-                .map_or("n/a", config::FirecrackerNetworkMode::as_str),
-        )
-        .map_err(|e| anyhow::anyhow!("Failed to write list: {e}"))?;
+
+    let mut separator = "";
+    for (state, heading) in [
+        (json::InstanceState::Running, "Running"),
+        (json::InstanceState::Stopped, "Stopped"),
+    ] {
+        let mut group = summaries
+            .iter()
+            .filter(|summary| summary.state == state)
+            .peekable();
+        if group.peek().is_none() {
+            continue;
+        }
+        writeln!(out, "{separator}{heading}\n{:<16} NETWORK", "NAME")?;
+        for summary in group {
+            writeln!(
+                out,
+                "{:<16} {}",
+                summary.name.as_str(),
+                summary
+                    .network
+                    .map_or("n/a", config::FirecrackerNetworkMode::as_str),
+            )?;
+        }
+        separator = "\n";
     }
     Ok(())
 }
@@ -2240,7 +2521,16 @@ fn instance_status<'a>(
     cfg: &config::CoopConfig,
     inst: &'a config::Instance,
 ) -> Result<json::InstanceStatus<'a>> {
-    let (state, usage) = match be.as_running(cfg, inst.clone())? {
+    let running = be.as_running(cfg, inst.clone())?;
+    instance_status_from_running(be, inst, running)
+}
+
+fn instance_status_from_running<'a>(
+    be: &backend::PlatformBackend,
+    inst: &'a config::Instance,
+    running: Option<backend::RunningInstance>,
+) -> Result<json::InstanceStatus<'a>> {
+    let (state, usage) = match running {
         Some(running) => (
             json::InstanceState::Running,
             backend::query_resource_usage(running.target()),
@@ -2251,6 +2541,11 @@ fn instance_status<'a>(
         name: &inst.name,
         state,
         image: &inst.image,
+        agents: inst.agents()?,
+        restore_pending: crate::restore_intent::RestoreIntent::load(inst)?
+            .map(|intent| intent.phase),
+        disk_growth_pending: crate::disk_growth::is_pending(inst)?,
+        model_apply_pending: crate::model_apply::is_pending(inst)?,
         backend: json::BackendKind::of(be),
         network: be
             .supports_firecracker_network_mode()
@@ -2270,12 +2565,15 @@ pub(crate) fn cmd_status(
         if json_out {
             return json::render_json(&instance_status(be, cfg, &inst)?);
         }
-        let report = match be.as_running(cfg, inst.clone())? {
-            Some(running) => be.status(cfg, &running)?,
+        let named_status = be.status_named(cfg, &inst)?;
+        let is_running = named_status.is_some();
+        let report = match named_status {
+            Some(report) => report,
             None => format!(
-                "Instance '{}' (stopped)\n  Backend: {be}\n  Image: {}\n  Network: {}",
+                "Instance '{}' (stopped)\n  Backend: {be}\n  Image: {}\n  Agents: {}\n  Network: {}",
                 inst.name,
                 inst.image,
+                inst.agents()?.names(),
                 if be.supports_firecracker_network_mode() {
                     inst.firecracker_network().as_str()
                 } else {
@@ -2283,49 +2581,175 @@ pub(crate) fn cmd_status(
                 },
             ),
         };
+        let report = if is_running {
+            format!("{report}\n  Agents: {}", inst.agents()?.names())
+        } else {
+            report
+        };
+        let report = if let Some(intent) = crate::restore_intent::RestoreIntent::load(&inst)? {
+            format!(
+                "{report}\n  Restore: {:?} to {} (retry restore to recover)",
+                intent.phase, intent.image
+            )
+        } else {
+            report
+        };
+        let report = if crate::model_apply::is_pending(&inst)? {
+            format!("{report}\n  Model apply: pending (restart to apply saved configuration)")
+        } else {
+            report
+        };
+        let report = if crate::disk_growth::is_pending(&inst)? {
+            let next = if is_running {
+                "stop, then start to retry ext4 growth"
+            } else {
+                "start to finish ext4 growth"
+            };
+            format!("{report}\n  Disk growth: pending ({next})")
+        } else {
+            report
+        };
         writeln!(std::io::stdout(), "{report}")
             .map_err(|e| anyhow::anyhow!("Failed to write status: {e}"))?;
     } else {
         let instances = cfg.list_instances()?;
+        let mut statuses = Vec::with_capacity(instances.len());
+        be.visit_running_for_status(cfg, &instances, &mut |index, running| {
+            anyhow::ensure!(
+                index == statuses.len(),
+                "Backend returned out-of-order instance status"
+            );
+            let inst = instances
+                .get(index)
+                .context("Backend returned an extra instance status")?;
+            statuses.push(instance_status_from_running(be, inst, running)?);
+            Ok(())
+        })?;
+        anyhow::ensure!(
+            statuses.len() == instances.len(),
+            "Backend returned an incomplete instance status inventory"
+        );
+
         if json_out {
-            let statuses = instances
-                .iter()
-                .map(|inst| instance_status(be, cfg, inst))
-                .collect::<Result<Vec<_>>>()?;
             return json::render_json(&statuses);
         }
-        if instances.is_empty() {
-            writeln!(std::io::stdout(), "No instances found")
-                .map_err(|e| anyhow::anyhow!("Failed to write status: {e}"))?;
-            return Ok(());
-        }
-        for inst in &instances {
-            let (state, usage_str) = match be.as_running(cfg, inst.clone())? {
-                Some(running) => {
-                    let usage = backend::query_resource_usage(running.target())
-                        .map(|u| format!("  {}", u.summary()))
-                        .unwrap_or_default();
-                    ("running", usage)
-                }
-                None => ("stopped", String::new()),
-            };
-            writeln!(
-                std::io::stdout(),
-                "{:<16} {:<10} {:<10} {:<10} {}{usage_str}",
-                inst.name,
-                state,
-                inst.image,
-                if be.supports_firecracker_network_mode() {
-                    inst.firecracker_network().as_str()
-                } else {
-                    "n/a"
-                },
-                be,
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to write status: {e}"))?;
-        }
+        write_instance_status(std::io::stdout().lock(), &mut statuses, be)
+            .context("Failed to write status")?;
     }
     Ok(())
+}
+
+fn write_instance_status(
+    mut out: impl std::io::Write,
+    statuses: &mut [json::InstanceStatus<'_>],
+    backend: impl std::fmt::Display,
+) -> std::io::Result<()> {
+    if statuses.is_empty() {
+        return writeln!(out, "No instances found");
+    }
+
+    statuses.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    let show_network = statuses.iter().any(|status| status.network.is_some());
+    let show_restore = statuses
+        .iter()
+        .any(|status| status.restore_pending.is_some());
+    let show_growth = statuses.iter().any(|status| status.disk_growth_pending);
+    let running_count = statuses
+        .iter()
+        .filter(|status| status.state == json::InstanceState::Running)
+        .count();
+    let stopped_count = statuses.len() - running_count;
+    writeln!(
+        out,
+        "{backend} · {running_count} running · {stopped_count} stopped"
+    )?;
+
+    for (state, heading, count) in [
+        (json::InstanceState::Running, "Running", running_count),
+        (json::InstanceState::Stopped, "Stopped", stopped_count),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        let show_usage = state == json::InstanceState::Running;
+        let mut headers = vec!["NAME", "IMAGE"];
+        if show_restore {
+            headers.push("RESTORE");
+        }
+        if show_growth {
+            headers.push("DISK GROWTH");
+        }
+        if show_network {
+            headers.push("NETWORK");
+        }
+        let usage_start = headers.len();
+        if show_usage {
+            headers.extend(["LOAD (1M)", "MEM", "DISK"]);
+        }
+
+        // Validated names and all other cells are ASCII, so byte length is
+        // also the display width.
+        let mut widths: Vec<_> = headers.iter().map(|header| header.len()).collect();
+        let mut rows = Vec::with_capacity(count + 1);
+        rows.push(headers.into_iter().map(str::to_owned).collect());
+        for status in statuses.iter().filter(|status| status.state == state) {
+            let mut row = vec![status.name.to_string(), status.image.to_string()];
+            if show_restore {
+                row.push(pending_cell(status.restore_pending.is_some()));
+            }
+            if show_growth {
+                row.push(pending_cell(status.disk_growth_pending));
+            }
+            if show_network {
+                row.push(
+                    status
+                        .network
+                        .map_or("-", config::FirecrackerNetworkMode::as_str)
+                        .to_owned(),
+                );
+            }
+            if show_usage {
+                let usage = status.usage.as_ref().map_or_else(
+                    || ["-".to_owned(), "-".to_owned(), "-".to_owned()],
+                    |usage| {
+                        [
+                            format!("{:.2}", usage.load_1m),
+                            format!("{}%", usage.memory_percent()),
+                            format!("{}%", usage.disk_percent()),
+                        ]
+                    },
+                );
+                row.extend(usage);
+            }
+            for (cell, width) in row.iter().zip(&mut widths) {
+                *width = (*width).max(cell.len());
+            }
+            rows.push(row);
+        }
+
+        writeln!(out, "\n{heading}")?;
+        for row in rows {
+            for (index, (cell, width)) in row.iter().zip(&widths).enumerate() {
+                if index > 0 {
+                    write!(out, "  ")?;
+                }
+                if index >= usage_start {
+                    write!(out, "{cell:>width$}", width = *width)?;
+                } else if index + 1 < widths.len() {
+                    write!(out, "{cell:<width$}", width = *width)?;
+                } else {
+                    write!(out, "{cell}")?;
+                }
+            }
+            writeln!(out)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn pending_cell(pending: bool) -> String {
+    if pending { "pending" } else { "-" }.to_owned()
 }
 
 /// Inputs to `coop resize`. At least one of `disk`/`mem`/`vcpus` is set;
@@ -2338,11 +2762,12 @@ pub(crate) struct ResizeOpts<'a> {
     pub(crate) mem: Option<config::VmMemory>,
     pub(crate) vcpus: Option<std::num::NonZeroU8>,
     pub(crate) start: bool,
+    pub(crate) config_path: &'a Path,
 }
 
 pub(crate) fn cmd_resize(
     be: &backend::PlatformBackend,
-    cfg: &config::CoopConfig,
+    cfg: &mut config::CoopConfig,
     opts: &ResizeOpts<'_>,
 ) -> Result<()> {
     // A below-minimum `--mem` is rejected at the CLI boundary by
@@ -2350,7 +2775,45 @@ pub(crate) fn cmd_resize(
     // here; no half-applied instance can result from a bad value. (The CLI
     // ArgGroup guarantees at least one of size/mem/vcpus is present.)
     let inst = cfg.resolve_instance(opts.name)?;
-    let stopped = be.as_stopped(inst)?;
+    crate::restore_intent::ensure_contract_ready(&inst)?;
+    if let Some(disk_size) = opts.disk {
+        let current = current_disk_bytes(be, &inst)?;
+        let size = disk_size.resolve_from_bytes(current)?;
+        anyhow::ensure!(
+            size.as_bytes() >= current,
+            "Shrinking is not supported (current image: {}; requested: {})",
+            config::format_disk_bytes(current),
+            config::format_disk_bytes(size.as_bytes())
+        );
+    }
+    let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
+    let was_running = be.as_running(cfg, inst.clone())?.is_some();
+    let boot_agents = if was_running {
+        match crate::agent_boot_state::AgentBootState::load(&inst)? {
+            Some(crate::agent_boot_state::AgentBootState::Enabled) => true,
+            Some(crate::agent_boot_state::AgentBootState::Disabled) => false,
+            None => {
+                tracing::warn!(
+                    "Instance '{}' predates recorded agent boot state; resize will restart it without agent bootstrap",
+                    inst.name
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if was_running {
+        backend::boot_preflight_for_agents(cfg, &inst.agents()?)?;
+    }
+    let (stopped, stop_outcome) = if was_running {
+        stop_confirmed(be, cfg, &inst, true)?
+    } else {
+        (be.as_stopped(inst)?, backend::StopOutcome::AlreadyStopped)
+    };
+    let restart = stop_outcome == backend::StopOutcome::StoppedRunning;
+    let resized_inst = stopped.instance().clone();
+    let name = resized_inst.name.clone();
 
     if let Some(disk_size) = opts.disk {
         let new_size = match disk_size {
@@ -2362,17 +2825,66 @@ pub(crate) fn cmd_resize(
         be.resize_disk(cfg, &stopped, new_size)?;
     }
 
+    // A stopped Firecracker disk must boot once to complete online ext4
+    // growth before resize can report success. A running instance returns to
+    // running, while --start explicitly requests that state for any instance.
+    let grow_now = cfg!(target_os = "linux") && opts.disk.is_some();
+    let start_after = opts.start || restart || grow_now;
     if opts.mem.is_some() || opts.vcpus.is_some() {
-        // The backend applies mem/vcpu and, for `--start`, boots the
-        // instance itself (Lima must boot to validate regardless).
-        be.set_machine_resources(cfg, &stopped, opts.mem, opts.vcpus, opts.start)?;
-    } else if opts.start {
-        let inst = stopped.instance().clone();
-        drop(stopped);
-        be.start_existing(cfg, &inst)?;
+        // A running VM needs the normal restart path to restore its forwards
+        // and guest setup. For an initially stopped VM, the backend's start
+        // also retains its machine-resource rollback on a failed boot.
+        let backend_start = start_after && !restart;
+        let operation = be
+            .set_machine_resources(cfg, stopped, opts.mem, opts.vcpus, backend_start)
+            .with_context(|| {
+                format!(
+                    "Resize of instance '{name}' reached the machine-resource step; \
+                     inspect `coop status {name}` before retrying"
+                )
+            })?;
+        if restart {
+            let stopped = operation.into_stopped(resized_inst.clone());
+            let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
+            restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
+                .with_context(|| {
+                format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+            })?;
+        } else if backend_start && !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
+    } else if restart {
+        let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
+        restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
+            .with_context(|| {
+            format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+        })?;
+    } else if start_after {
+        let operation = be.start_confirmed_stopped(cfg, stopped).with_context(|| {
+            format!(
+                "Disk image resize for instance '{name}' completed before start failed. \
+                 The VM may have started; inspect it with `coop status {name}` before retrying"
+            )
+        })?;
+        if !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
     }
 
     Ok(())
+}
+
+fn finish_temporary_resize_boot(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    inst: &config::Instance,
+    operation: backend::InstanceOperationGuard,
+) -> Result<()> {
+    if let Ok(target) = be.ssh_target(cfg, inst) {
+        port_forward::teardown_ssh_forwards(inst, &target);
+    }
+    let stopped = be.stop_started_with_guard(cfg, inst, operation)?;
+    cleanup_confirmed_stop(&stopped, |stopped| be.cleanup_stopped(cfg, stopped))
 }
 
 /// Save a stopped instance's filesystem as a reusable image.
@@ -2389,6 +2901,7 @@ pub(crate) fn cmd_commit(
     force: bool,
 ) -> Result<()> {
     let inst = cfg.resolve_instance(name)?;
+    crate::restore_intent::ensure_contract_ready(&inst)?;
     let source_image = inst.image.clone();
 
     // Serialize disk/template/metadata publication as one image operation.
@@ -2405,15 +2918,22 @@ pub(crate) fn cmd_commit(
 
     let stopped = be.as_stopped(inst)?;
 
+    #[cfg(not(target_os = "macos"))]
+    if crate::disk_growth::is_pending(stopped.instance())? {
+        bail!(
+            "Instance '{}' has disk growth pending; start it and finish ext4 growth before committing",
+            stopped.instance().name
+        );
+    }
+
     // Carry the source image's template config over to the new image with a
     // fresh creation timestamp. This is the backend-agnostic half of the
     // image (guest_user, profiles, hashes) that `coop up` reads back. Load it
     // *before* writing any disk artifact so a missing or unreadable source
     // config fails fast, leaving no half-written image behind.
-    let mut template_config =
-        setup::TemplateConfig::load_for(cfg, &source_image).with_context(|| {
-            format!("Failed to load template config for source image '{source_image}'")
-        })?;
+    let mut template_config = stopped.instance().source_template(cfg).with_context(|| {
+        format!("Failed to load template config for source image '{source_image}'")
+    })?;
 
     template_config.created = setup::utc_timestamp();
     template_config.capabilities.clear();
@@ -2478,7 +2998,7 @@ pub(crate) struct ReprovisionOpts<'a> {
     pub(crate) yes: bool,
     pub(crate) no_agents: bool,
     pub(crate) no_prompt: bool,
-    /// Path to the on-disk config file, forwarded to the PAT auto-prompt.
+    /// Path to the on-disk config file, forwarded to the PAT binding prompt.
     pub(crate) config_path: &'a Path,
 }
 
@@ -2522,18 +3042,31 @@ pub(crate) fn cmd_restore(
     let _image_lock = setup::lock_image_publication(cfg, image)?;
 
     ensure_restore_image_usable(be, cfg, image, inst.firecracker_control())?;
+    let target_template = setup::TemplateConfig::load_for(cfg, image)?;
+    super::model::validate_restore_target(&inst, cfg, &target_template.agents)?;
 
     let stopped = be.as_stopped(inst)?;
+    crate::model_apply::cancel(stopped.instance())?;
+    crate::proxy::stop_checked(stopped.instance())?;
+    crate::restore_intent::RestoreIntent {
+        image: image.clone(),
+        template: target_template.clone(),
+        phase: crate::restore_intent::RestorePhase::DiskSwapPending,
+    }
+    .save(stopped.instance())?;
     crate::creation_hooks::restore_disk(
         stopped.instance(),
         &be.disk_path(stopped.instance())?,
         || be.restore_disk(cfg, &stopped, image),
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::disk_growth::clear(stopped.instance())?;
 
     // Persist lineage only after replacement finishes. A failed copy or network
     // patch can leave a partial disk; re-running restore completes replacement.
     let mut restored = stopped.instance().clone();
-    restored.set_image(image.clone())?;
+    restored.set_image_with_template(image.clone(), target_template)?;
+    crate::restore_intent::RestoreIntent::clear(&restored)?;
 
     tracing::info!(
         "Restored instance '{name}' from image '{image}'. \
@@ -2564,6 +3097,10 @@ pub(crate) fn cmd_restore(
 /// The plain [`cmd_restore`] path replaces the disk but leaves the follow-up
 /// `coop start` on the [`backend::BootMode::Restart`] path, which skips
 /// exactly the work a blank disk needs. This runs the first-boot path instead.
+#[expect(
+    clippy::too_many_lines,
+    reason = "reprovision coordinates image preflight, VM stop, disk swap, and guest recovery"
+)]
 fn reprovision_instance(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
@@ -2596,15 +3133,26 @@ fn reprovision_instance(
     // Resolved here rather than at the point of use: `Mount::from_parts`
     // canonicalizes and rejects a missing host directory.
     let ws_inputs = reprovision_workspace_inputs(workspace_state.as_ref())?;
+    #[cfg(target_os = "macos")]
+    crate::lima::check_requested_mounts(cfg, &ws_inputs.mounts)?;
     let forwards = config::merge_forward_ports(&cfg.forward_ports, &saved_forwards);
 
-    let repo = confirm_reprovision(cfg, &inst, &image, workspace_state.as_ref(), opts)?;
+    confirm_reprovision(cfg, &inst, &image, workspace_state.as_ref(), opts)?;
 
     // Interactive work is complete. Snapshot the selected image contract and
     // keep its publication lock through stop, copy, and lineage publication so
     // a forced concurrent commit cannot invalidate either preflight.
     let image_lock = setup::lock_image_publication(cfg, &image)?;
     validate_reprovision_image(be, cfg, &inst, &image, opts.no_agents)?;
+    let target_template = setup::TemplateConfig::load_for(cfg, &image)?;
+    super::model::validate_restore_target(&inst, cfg, &target_template.agents)?;
+    #[cfg(not(target_os = "macos"))]
+    ensure_reprovision_growth_supported(
+        cfg,
+        &image,
+        &target_template,
+        current_disk_bytes(be, &inst)?,
+    )?;
 
     // Installed before the stop, so a Ctrl-C during it is handled too.
     let _guard = signal::install_handlers();
@@ -2652,11 +3200,14 @@ fn reprovision_instance(
     // post-swap error context below needs it.
     let reprovisioned_name = inst.name.clone();
     let stopped = be.as_stopped(inst)?;
+    crate::model_apply::cancel(stopped.instance())?;
 
     // The replacement can be smaller than a previously resized disk. Record
     // the exact old length before the swap so no partial GiB is lost.
     let previous_disk_bytes = current_disk_bytes(be, stopped.instance())?;
     let previous_disk = config::GiB::from_bytes_ceil(previous_disk_bytes)?;
+    #[cfg(not(target_os = "macos"))]
+    ensure_reprovision_growth_supported(cfg, &image, &target_template, previous_disk_bytes)?;
 
     // Last chance to honour a Ctrl-C. `install_handlers` only sets a sticky
     // flag, so the SIGINT that arrived during the stop above is recorded but
@@ -2664,18 +3215,24 @@ fn reprovision_instance(
     // the swap. This is the longest window before the point of no return.
     signal::check_shutdown()?;
 
+    crate::restore_intent::RestoreIntent {
+        image: image.clone(),
+        template: target_template.clone(),
+        phase: crate::restore_intent::RestorePhase::DiskSwapPending,
+    }
+    .save(stopped.instance())?;
     crate::creation_hooks::restore_disk(
         stopped.instance(),
         &be.disk_path(stopped.instance())?,
         || be.restore_disk(cfg, &stopped, &image),
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::disk_growth::clear(stopped.instance())?;
 
     // Past this point the old disk is gone and there is nothing to roll back
-    // to, so every remaining step carries the same recovery advice: the
-    // instance survives, its guest is only partly provisioned, and re-running
-    // finishes the job. It also carries `previous_disk`, which only this
-    // process knows: nothing persists an instance's disk size, so a re-run
-    // measures the replacement image and skips the re-grow.
+    // to. Failures before creation preparation completes need disk-replacement
+    // recovery advice. It carries `previous_disk`, which only this process
+    // knows: a re-run measures the replacement image and skips the re-grow.
     let partial = || {
         reprovision_partial_message(
             &reprovisioned_name,
@@ -2687,7 +3244,12 @@ fn reprovision_instance(
 
     // Persist lineage only after replacement finishes.
     let mut inst = stopped.instance().clone();
-    inst.set_image(image.clone()).with_context(partial)?;
+    inst.set_image_with_template(image.clone(), target_template)
+        .with_context(partial)?;
+    let mut intent = crate::restore_intent::RestoreIntent::load(&inst)?
+        .context("Restore intent disappeared during reprovision")?;
+    intent.phase = crate::restore_intent::RestorePhase::ProvisioningPending;
+    intent.save(&inst).with_context(partial)?;
     drop(image_lock);
 
     let replacement_bytes = current_disk_bytes(be, &inst).with_context(partial)?;
@@ -2708,30 +3270,48 @@ fn reprovision_instance(
         cfg.guest_env.insert(key.clone(), value.clone());
     }
 
-    let start_opts = StartOpts {
-        name: Some(&inst.name),
-        workspace_dir: ws_inputs.workspace_dir.as_deref(),
-        git_repo: ws_inputs.git_repo.as_deref(),
-        no_agents: opts.no_agents,
-        no_prompt: opts.no_prompt,
-        // Creation-only: the disk already exists and was sized above.
-        disk: None,
-        mounts: ws_inputs.mounts,
+    let inputs = FirstBootInputs {
+        source: FirstBootSource::from_options(
+            ws_inputs.workspace_dir.as_deref(),
+            ws_inputs.git_repo.as_deref(),
+        ),
+        clone_recovery: backend::CloneRecovery::Reprovision(&inst.name),
+        mounts: &ws_inputs.mounts,
         // No command persists `--exclude-git`, so it cannot be replayed: a
         // workspace originally pushed without `.git/` is re-synced with it.
         exclude_git: false,
-        forward_ports: Vec::new(),
-        config_path: opts.config_path,
+        no_agents: opts.no_agents,
         post_start_override: None,
-        persisted_guest_env: saved_guest_env,
+        persisted_guest_env: &saved_guest_env,
     };
 
-    be.start_existing(cfg, &inst).with_context(partial)?;
-    provision_first_boot(be, cfg, &inst, &start_opts, repo.as_ref(), &payload)
-        .with_context(partial)?;
+    let provision_result = crate::restore_intent::with_provisioning_permit(&inst, || {
+        be.start_existing(cfg, &inst)?;
+        provision_first_boot(be, cfg, &inst, &inputs, &payload)
+    });
+    if let Err(error) = provision_result {
+        return Err(reprovision_error_with_recovery(&inst, error, partial));
+    }
 
     tracing::info!("Instance '{}' reprovisioned", inst.name);
     Ok(())
+}
+
+fn reprovision_error_with_recovery(
+    inst: &config::Instance,
+    error: anyhow::Error,
+    partial: impl FnOnce() -> String,
+) -> anyhow::Error {
+    // Only confirmed marker absence means the creation recipe alone is pending.
+    match crate::restore_intent::RestoreIntent::load(inst) {
+        Ok(None) => error,
+        Ok(Some(_)) => error.context(partial()),
+        Err(marker_error) => error
+            .context(format!(
+                "Failed to inspect restore intent: {marker_error:#}"
+            ))
+            .context(partial()),
+    }
 }
 
 fn preflight_reprovision_image(
@@ -2755,6 +3335,7 @@ fn validate_reprovision_image(
     no_agents: bool,
 ) -> Result<()> {
     ensure_restore_image_usable(be, cfg, image, inst.firecracker_control())?;
+    let target_agents = setup::TemplateConfig::load_for(cfg, image)?.agents;
     preflight_isolated_bootstrap_for_network(
         cfg,
         inst,
@@ -2762,6 +3343,7 @@ fn validate_reprovision_image(
         inst.firecracker_network(),
         no_agents,
         backend::BootMode::FirstBoot,
+        &target_agents,
     )
 }
 
@@ -2771,7 +3353,7 @@ fn confirm_reprovision(
     image: &config::ImageName,
     workspace_state: Option<&workspace::WorkspaceState>,
     opts: &ReprovisionOpts<'_>,
-) -> Result<Option<github_repo::RepoSlug>> {
+) -> Result<()> {
     if !opts.yes
         && !prompt::confirm(&reprovision_confirmation(
             &inst.name,
@@ -2787,13 +3369,22 @@ fn confirm_reprovision(
         );
     }
 
-    let repo = backend::detect_instance_repo(inst);
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated
-        && crate::github_assignment::active(cfg, inst)?.is_none()
-    {
-        pat_prompt::maybe_prompt(cfg, opts.config_path, repo.as_ref(), opts.no_prompt)?;
+    let hint = if pat_prompt::RepoHint::needed(cfg, inst) {
+        pat_prompt::RepoHint::for_instance(inst)
+            .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+    } else {
+        pat_prompt::RepoHint::unrecorded()
+    };
+    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
+        pat_prompt::maybe_prompt_existing_vm(
+            cfg,
+            opts.config_path,
+            inst,
+            &hint,
+            &pat_prompt::SystemPromptIo::new(opts.no_prompt),
+        )?;
     }
-    Ok(repo)
+    Ok(())
 }
 
 /// Reject a recorded workspace association that a reprovision could not act
@@ -2806,6 +3397,13 @@ fn check_reprovision_workspace_source(
     network: config::FirecrackerNetworkMode,
     state: Option<&workspace::WorkspaceState>,
 ) -> Result<()> {
+    if let Some(workspace::WorkspaceState {
+        source: workspace::WorkspaceSource::GitRepo { url },
+        ..
+    }) = state
+    {
+        backend::validate_clone_url(url.as_str())?;
+    }
     if network == config::FirecrackerNetworkMode::Isolated
         && state.is_some_and(|state| {
             matches!(&state.source, workspace::WorkspaceSource::GitRepo { .. })
@@ -2837,8 +3435,8 @@ fn check_reprovision_workspace_source(
     }
 
     // Neither arm can carry a non-UTF-8 path back to the guest: the
-    // `Workspace` arm goes through `StartOpts::workspace_dir`
-    // (`Option<&str>`), and the `Mount` arm through `Mount::from_parts`,
+    // `Workspace` arm goes through `FirstBootSource::Workspace`
+    // (`&str`), and the `Mount` arm through `Mount::from_parts`,
     // which also takes `&str`. Both would see only a lossy rendering naming a
     // different (missing) directory, so both would bail *after* the swap — and
     // identically on every re-run, making the "re-run to finish" advice
@@ -2858,8 +3456,8 @@ fn check_reprovision_workspace_source(
     Ok(())
 }
 
-/// The workspace-shaped `StartOpts` inputs, owned because `StartOpts` borrows
-/// them and they must outlive the call.
+/// The workspace inputs reconstructed for first-boot provisioning. Paths and
+/// URLs are owned because `FirstBootInputs` borrows them during provisioning.
 ///
 /// Named fields rather than a tuple: `workspace_dir` and `git_repo` are both
 /// `Option<String>`, so positional slots would let a swap turn a re-sync into
@@ -2882,7 +3480,7 @@ fn prepare_reprovision_payload(
     mounts: &[config::Mount],
     forwards: Vec<config::PortForward>,
 ) -> Result<BootPayload> {
-    BootPayload::prepare(be, cfg, image, mounts, forwards).with_context(|| {
+    BootPayload::prepare(be, cfg, &backend::persisted_guest_user(cfg, image), mounts, forwards).with_context(|| {
         format!(
             "Instance '{}' is stopped and was not reprovisioned. Fix the host input, then \
              re-run `coop restore {} --image {} --reprovision` or run `coop start {}` to bring it back as it was.",
@@ -2891,7 +3489,7 @@ fn prepare_reprovision_payload(
     })
 }
 
-/// Rebuild the workspace-shaped `StartOpts` inputs from the association the
+/// Rebuild the first-boot workspace inputs from the association the
 /// instance recorded at creation, so the first-boot sync repopulates the
 /// blank disk from the same source it was originally filled from.
 ///
@@ -3004,6 +3602,28 @@ fn current_disk_bytes(be: &backend::PlatformBackend, inst: &config::Instance) ->
         .len())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn ensure_reprovision_growth_supported(
+    cfg: &config::CoopConfig,
+    image: &config::ImageName,
+    metadata: &setup::TemplateConfig,
+    previous_bytes: u64,
+) -> Result<()> {
+    let image_bytes = std::fs::metadata(cfg.template_path_for(image))
+        .context("Cannot stat reprovision image")?
+        .len();
+    if previous_bytes > image_bytes
+        && !metadata
+            .capabilities
+            .contains(&setup::ImageCapability::FirecrackerOnlineExt4Growth)
+    {
+        bail!(
+            "Image '{image}' has not been verified to contain guest resize2fs. Reprovisioning would require regrowth. The current instance was not replaced; rebuild a base image or use an image committed with e2fsprogs installed"
+        );
+    }
+    Ok(())
+}
+
 fn reprovision_regrow_target(
     previous_bytes: u64,
     replacement_bytes: u64,
@@ -3048,6 +3668,203 @@ mod proofs {
 #[expect(clippy::expect_used, reason = "test code — panics are assertions")]
 mod tests {
     use crate::backend::VmBackend as _;
+
+    #[test]
+    fn codex_local_key_requires_codex_in_an_open_network_image() {
+        use crate::agents::{AgentId, AgentSet};
+        use crate::model_state::ModelMode;
+
+        let claude = AgentSet::new(vec![AgentId::Claude]).unwrap();
+        let codex = AgentSet::new(vec![AgentId::Codex]).unwrap();
+        assert!(!super::codex_local_key_enabled(
+            &claude,
+            false,
+            ModelMode::Local
+        ));
+        assert!(!super::codex_local_key_enabled(
+            &codex,
+            true,
+            ModelMode::Local
+        ));
+        assert!(!super::codex_local_key_enabled(
+            &codex,
+            false,
+            ModelMode::Remote
+        ));
+        assert!(super::codex_local_key_enabled(
+            &codex,
+            false,
+            ModelMode::Local
+        ));
+    }
+
+    #[test]
+    fn instance_list_groups_running_before_stopped() {
+        use crate::commands::json::{InstanceState, InstanceSummary};
+        use crate::config::{FirecrackerNetworkMode, InstanceName};
+
+        let alpha = InstanceName::new("alpha").unwrap();
+        let beta = InstanceName::new("beta").unwrap();
+        let gamma = InstanceName::new("gamma").unwrap();
+        let summaries = [
+            InstanceSummary {
+                name: &alpha,
+                state: InstanceState::Stopped,
+                network: None,
+            },
+            InstanceSummary {
+                name: &beta,
+                state: InstanceState::Running,
+                network: Some(FirecrackerNetworkMode::Open),
+            },
+            InstanceSummary {
+                name: &gamma,
+                state: InstanceState::Running,
+                network: Some(FirecrackerNetworkMode::Isolated),
+            },
+        ];
+        let mut out = Vec::new();
+        super::write_instance_list(&mut out, &summaries).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Running\n\
+             NAME             NETWORK\n\
+             beta             open\n\
+             gamma            isolated\n\n\
+             Stopped\n\
+             NAME             NETWORK\n\
+             alpha            n/a\n"
+        );
+    }
+
+    #[test]
+    fn instance_list_reports_empty_inventory() {
+        let mut out = Vec::new();
+        super::write_instance_list(&mut out, &[]).unwrap();
+        assert_eq!(out, b"No instances found\n");
+    }
+
+    #[test]
+    fn instance_status_groups_and_aligns_instances() {
+        use crate::backend::{PlatformBackend, ResourceUsage};
+        use crate::commands::json::{BackendKind, InstanceState, InstanceStatus};
+        use crate::config::{FirecrackerNetworkMode, InstanceName, default_image_name};
+
+        let image = default_image_name();
+        let names = ["zulu", "long-running-instance", "alpha", "beta"]
+            .map(|name| InstanceName::new(name).unwrap());
+        for (backend, network) in [
+            ("lima", None),
+            ("firecracker", Some(FirecrackerNetworkMode::Isolated)),
+        ] {
+            let mut statuses = [
+                (&names[0], InstanceState::Stopped, None),
+                (
+                    &names[1],
+                    InstanceState::Running,
+                    Some(ResourceUsage {
+                        load_1m: 0.42,
+                        mem_used_mib: 512,
+                        mem_total_mib: 1024,
+                        disk_used_mib: 256,
+                        disk_total_mib: 1024,
+                    }),
+                ),
+                (&names[2], InstanceState::Stopped, None),
+                (&names[3], InstanceState::Running, None),
+            ]
+            .map(|(name, state, usage)| InstanceStatus {
+                name,
+                state,
+                image: &image,
+                agents: crate::agents::AgentSet::default(),
+                restore_pending: None,
+                disk_growth_pending: false,
+                model_apply_pending: false,
+                backend: BackendKind::of(&PlatformBackend::new()),
+                network,
+                usage,
+            });
+            let mut out = Vec::new();
+            super::write_instance_status(&mut out, &mut statuses, backend).unwrap();
+
+            let (network_header, network_cell, stopped_network_header, stopped_network_cell) =
+                match network {
+                    Some(_) => ("NETWORK   ", "isolated  ", "    NETWORK", "  isolated"),
+                    None => ("", "", "", ""),
+                };
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!(
+                    "{backend} · 2 running · 2 stopped\n\n\
+                     Running\n\
+                     {:<21}  IMAGE    {network_header}LOAD (1M)  MEM  DISK\n\
+                     {:<21}  default  {network_cell}        -    -     -\n\
+                     {:<21}  default  {network_cell}     0.42  50%   25%\n\n\
+                     Stopped\n\
+                     NAME   IMAGE{stopped_network_header}\n\
+                     alpha  default{stopped_network_cell}\n\
+                     zulu   default{stopped_network_cell}\n",
+                    "NAME", "beta", "long-running-instance",
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn instance_status_omits_empty_groups() {
+        use crate::backend::PlatformBackend;
+        use crate::commands::json::{BackendKind, InstanceState, InstanceStatus};
+        use crate::config::{InstanceName, default_image_name};
+
+        let name = InstanceName::new("sample").unwrap();
+        let image = default_image_name();
+        let mut status = InstanceStatus {
+            name: &name,
+            state: InstanceState::Stopped,
+            image: &image,
+            agents: crate::agents::AgentSet::default(),
+            restore_pending: None,
+            disk_growth_pending: false,
+            model_apply_pending: false,
+            backend: BackendKind::of(&PlatformBackend::new()),
+            network: None,
+            usage: None,
+        };
+        let mut out = Vec::new();
+        super::write_instance_status(&mut out, std::slice::from_mut(&mut status), "lima").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "lima · 0 running · 1 stopped\n\nStopped\nNAME    IMAGE\nsample  default\n",
+        );
+
+        status.restore_pending = Some(crate::restore_intent::RestorePhase::DiskSwapPending);
+        let mut out = Vec::new();
+        super::write_instance_status(&mut out, std::slice::from_mut(&mut status), "lima").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "lima · 0 running · 1 stopped\n\nStopped\nNAME    IMAGE    RESTORE\nsample  default  pending\n",
+        );
+
+        status.restore_pending = None;
+        status.state = InstanceState::Running;
+        let mut out = Vec::new();
+        super::write_instance_status(&mut out, &mut [status], "lima").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "lima · 1 running · 0 stopped\n\n\
+             Running\n\
+             NAME    IMAGE    LOAD (1M)  MEM  DISK\n\
+             sample  default          -    -     -\n",
+        );
+    }
+
+    #[test]
+    fn instance_status_reports_empty_inventory() {
+        let mut out = Vec::new();
+        super::write_instance_status(&mut out, &mut [], "lima").unwrap();
+        assert_eq!(out, b"No instances found\n");
+    }
 
     #[test]
     fn restore_image_preflight_distinguishes_a_missing_image() {
@@ -3157,6 +3974,7 @@ mod tests {
             image: super::config::ImageName::new(super::config::DEFAULT_IMAGE).unwrap(),
             firecracker_control: super::config::FirecrackerControlMode::VsockIsolated,
         };
+        inst.save().unwrap();
         let mut cfg = super::config::CoopConfig::default();
         let upstream = super::config::ProxyUpstream {
             credential: super::config::Secret::new("test-credential".to_string()),
@@ -3170,6 +3988,7 @@ mod tests {
                 super::config::FirecrackerNetworkMode::Isolated,
                 false,
                 crate::backend::BootMode::Restart,
+                &crate::agents::AgentSet::default(),
             )
         };
 
@@ -3236,6 +4055,7 @@ mod tests {
             image: crate::config::ImageName::new("default").unwrap(),
             firecracker_control: crate::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
         crate::creation_hooks::CreationState::select(&cfg, None)
             .unwrap()
             .save(&inst)
@@ -3244,18 +4064,45 @@ mod tests {
             .unwrap();
         let recipe = inst.dir.join("creation.json");
         let before = std::fs::read(&recipe).unwrap();
-        std::fs::write(inst.pid_file_path(), std::process::id().to_string()).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read _", "custom-vmm"])
+            .arg("--config-file")
+            .arg(inst.vm_config_path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        let pid = child.id();
+        #[cfg(not(target_os = "linux"))]
+        let pid = std::process::id();
+        std::fs::write(inst.pid_file_path(), pid.to_string()).unwrap();
         #[cfg(target_os = "linux")]
         {
+            use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::fs::PermissionsExt as _;
+
+            let cmdline_path = format!("/proc/{pid}/cmdline");
+            let mut ready = false;
+            for _ in 0..500 {
+                if std::fs::read(&cmdline_path).is_ok_and(|bytes| {
+                    bytes
+                        .split(|byte| *byte == 0)
+                        .any(|arg| arg == inst.vm_config_path().as_os_str().as_bytes())
+                }) {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(ready, "fixture did not expose its instance config argument");
 
             // Inspect the real child without granting the fixture other privileged operations.
             let sudo = root.join("sudo");
             let script = format!(
                 "#!/bin/bash\nset -euo pipefail\n\
-                 [ \"$#\" -eq 2 ] && [ \"$1\" = cat ] && \\\n                 [ \"$2\" = /proc/{}/cmdline ] || exit 1\n\
-                 exec /bin/cat -- \"$2\"\n",
-                std::process::id()
+                 [ \"$#\" -eq 2 ] && [ \"$1\" = cat ] && \\\n                 [ \"$2\" = /proc/{pid}/cmdline ] || exit 1\n\
+                 exec /bin/cat -- \"$2\"\n"
             );
             std::fs::write(&sudo, script).unwrap();
             std::fs::set_permissions(sudo, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3271,6 +4118,11 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(std::fs::read(recipe).unwrap(), before);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     #[test]
@@ -3393,6 +4245,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repo_names_colliding_after_normalization_get_unique_suffixes() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = cfg_with_data_dir(tmp.path().join("data"));
+        let image = super::config::default_image_name();
+
+        let (first, _first_provisioning) = super::allocate_up_instance(
+            &cfg,
+            None,
+            &image,
+            None,
+            Some("https://example.com/org/a_b.git"),
+        )
+        .unwrap();
+        let (second, _second_provisioning) = super::allocate_up_instance(
+            &cfg,
+            None,
+            &image,
+            None,
+            Some("https://example.com/org/a-b.git"),
+        )
+        .unwrap();
+
+        assert_eq!(first.name.as_str(), "a-b");
+        assert_eq!(second.name.as_str(), "a-b-2");
+        assert!(first.dir.is_dir());
+        assert!(second.dir.is_dir());
+
+        let explicit = super::config::InstanceName::new("a-b").unwrap();
+        let error = super::allocate_up_instance(
+            &cfg,
+            Some(&explicit),
+            &image,
+            None,
+            Some("https://example.com/org/a-b.git"),
+        )
+        .err()
+        .expect("explicit duplicate name must fail allocation");
+        assert!(error.to_string().contains("already exists"), "{error:#}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unnamed_running_selection_propagates_uncertain_pid_state() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = cfg_with_data_dir(tmp.path().join("data"));
+        let name = super::config::InstanceName::new("uncertain").unwrap();
+        let image = super::config::ImageName::new("default").unwrap();
+        let inst = cfg.allocate_instance(Some(&name), &image, None).unwrap();
+        std::fs::write(inst.pid_file_path(), "invalid-pid").unwrap();
+
+        let error = super::resolve_running(&super::backend::PlatformBackend::new(), &cfg, None)
+            .err()
+            .expect("uncertain PID must stop automatic selection")
+            .to_string();
+        assert!(error.contains("Invalid Firecracker PID file"), "{error}");
+    }
+
     #[cfg(target_os = "linux")]
     fn private_test_root() -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt as _;
@@ -3426,6 +4336,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn reprovision_regrowth_rejects_unverified_image_before_disk_swap() {
+        let root = private_test_root();
+        let cfg = cfg_with_data_dir(root.path().join("data"));
+        let image = super::config::ImageName::new("legacy").unwrap();
+        write_legacy_firecracker_image(&cfg, &image);
+        let metadata = super::setup::TemplateConfig::load_for(&cfg, &image).unwrap();
+        let image_bytes = std::fs::metadata(cfg.template_path_for(&image))
+            .unwrap()
+            .len();
+
+        let error =
+            super::ensure_reprovision_growth_supported(&cfg, &image, &metadata, image_bytes + 1)
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("not been verified to contain guest resize2fs"));
+        super::ensure_reprovision_growth_supported(&cfg, &image, &metadata, image_bytes).unwrap();
+
+        let mut verified = metadata;
+        verified
+            .capabilities
+            .insert(super::setup::ImageCapability::FirecrackerOnlineExt4Growth);
+        super::ensure_reprovision_growth_supported(&cfg, &image, &verified, image_bytes + 1)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_up_cannot_resume_creation_while_growth_is_pending() {
+        let root = private_test_root();
+        let cfg = cfg_with_data_dir(root.path().join("data"));
+        let image = super::config::ImageName::new("base").unwrap();
+        let name = super::config::InstanceName::new("pending").unwrap();
+        let inst = cfg.allocate_instance(Some(&name), &image, None).unwrap();
+
+        super::ensure_running_disk_growth_complete(&inst).unwrap();
+        crate::disk_growth::mark_pending(&inst, super::config::GIB_BYTES).unwrap();
+        let error = super::ensure_running_disk_growth_complete(&inst).unwrap_err();
+        assert!(format!("{error:#}").contains("Stop it with `coop stop pending`"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn vsock_creation_rejects_legacy_image_before_allocating_state() {
         let root = private_test_root();
         let mut cfg = cfg_with_data_dir(root.path().join("data"));
@@ -3448,38 +4399,6 @@ mod tests {
         .to_string();
 
         assert!(error.contains("does not contain"), "{error}");
-        assert!(!cfg.instances_dir().join(name.as_str()).exists());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fresh_creation_cleans_up_when_provisioning_lock_cannot_open() {
-        let root = private_test_root();
-        let mut cfg = cfg_with_data_dir(root.path().join("data"));
-        let image = super::config::ImageName::new("legacy").unwrap();
-        let name = super::config::InstanceName::new("lock-failure").unwrap();
-        write_legacy_firecracker_image(&cfg, &image);
-
-        crate::fs_util::private_dir(&cfg.instances_dir()).unwrap();
-        let lock_path = cfg
-            .instances_dir()
-            .join(format!("..{name}.provisioning.operation.lock"));
-        std::os::unix::fs::symlink(cfg.instances_dir(), &lock_path).unwrap();
-
-        let config_path = root.path().join("config.toml");
-        let opts = start_opts(Vec::new(), &config_path);
-        let error = super::allocate_and_start(
-            &super::backend::FirecrackerBackend::new(),
-            &mut cfg,
-            Some(&name),
-            &image,
-            None,
-            &opts,
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("Failed to open operation lock"), "{error}");
         assert!(!cfg.instances_dir().join(name.as_str()).exists());
     }
 
@@ -3598,25 +4517,20 @@ mod tests {
             cfg.ssh.host_tools.clone(),
         );
         let error =
-            super::run_configured_post_start(&cfg, &inst, &target, None, cfg.post_start.as_deref())
+            super::run_configured_post_start(&cfg, &inst, &target, cfg.post_start.as_deref())
                 .unwrap_err();
         assert!(format!("{error:#}").contains("model.json"), "{error:#}");
         let _signals = super::signal::install_handlers();
-        assert!(
-            std::process::Command::new("kill")
-                .args(["-TERM", &std::process::id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
+        // SAFETY: the isolated child has installed a SIGTERM handler. Raising
+        // on this thread runs the handler before returning to the assertion.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
         assert!(super::signal::shutdown_requested());
         let error =
-            super::run_configured_post_start(&cfg, &inst, &target, None, cfg.post_start.as_deref())
+            super::run_configured_post_start(&cfg, &inst, &target, cfg.post_start.as_deref())
                 .unwrap_err();
         assert_eq!(error.to_string(), "Interrupted by signal — cleaning up");
         cfg.post_start = None;
-        super::run_configured_post_start(&cfg, &inst, &target, None, cfg.post_start.as_deref())
-            .unwrap();
+        super::run_configured_post_start(&cfg, &inst, &target, cfg.post_start.as_deref()).unwrap();
     }
 
     fn run_git(repo: &std::path::Path, args: &[&str]) {
@@ -3648,6 +4562,7 @@ mod tests {
             name: None,
             workspace_dir: None,
             git_repo: None,
+            pat_entry: None,
             no_agents: false,
             no_prompt: true,
             disk: None,
@@ -3668,6 +4583,7 @@ mod tests {
             transport: super::ProjectTransport::Copy,
             extra_mount: Vec::new(),
             git_repo: None,
+            pat_entry: None,
             vcpus: None,
             mem: None,
             disk: None,
@@ -3878,6 +4794,7 @@ mod tests {
                 .expect("DEFAULT_IMAGE is valid"),
             firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
         let mut state = super::guest_env_state::GuestEnvState::default();
         state.entries.insert(
             super::guest_env_state::EnvVarName::new("FROM_CLI").expect("valid env var"),
@@ -3905,8 +4822,7 @@ mod tests {
             cfg.ssh.host_tools.clone(),
         );
 
-        let session =
-            super::prepare_session_from_target(&cfg, Some(&inst), target, None).expect("session");
+        let session = super::prepare_session_from_target(&cfg, &inst, target).expect("session");
 
         let ssh = session
             .command(&[], "/usr/bin/printenv PATH")
@@ -3959,6 +4875,7 @@ mod tests {
                 .expect("DEFAULT_IMAGE is valid"),
             firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
         let mut state = super::guest_env_state::GuestEnvState::default();
         state.entries.insert(
             super::guest_env_state::EnvVarName::new("ANTHROPIC_API_KEY").expect("valid env var"),
@@ -3984,8 +4901,7 @@ mod tests {
             cfg.ssh.host_tools.clone(),
         );
 
-        let session =
-            super::prepare_session_from_target(&cfg, Some(&inst), target, None).expect("session");
+        let session = super::prepare_session_from_target(&cfg, &inst, target).expect("session");
 
         let envs = session.env.guest_values();
         assert!(
@@ -4012,6 +4928,7 @@ mod tests {
                 .expect("DEFAULT_IMAGE is valid"),
             firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
         let mut state = super::guest_env_state::GuestEnvState::default();
         state.entries.insert(
             super::guest_env_state::EnvVarName::new("OPENAI_API_KEY").expect("valid env var"),
@@ -4034,8 +4951,7 @@ mod tests {
             cfg.ssh.host_tools.clone(),
         );
 
-        let session =
-            super::prepare_session_from_target(&cfg, Some(&inst), target, None).expect("session");
+        let session = super::prepare_session_from_target(&cfg, &inst, target).expect("session");
 
         let envs = session.env.guest_values();
         assert!(
@@ -4047,6 +4963,51 @@ mod tests {
             Some("saved-value"),
             "non-suppressed --env entries must still flow through",
         );
+    }
+
+    #[test]
+    fn chatgpt_auth_keeps_existing_codex_token_source_distinction() {
+        use std::num::NonZeroU16;
+
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let inst = super::config::Instance {
+            name: super::config::InstanceName::new("test").unwrap(),
+            index: super::config::InstanceIndex::new(0).unwrap(),
+            dir: tmp.path().to_path_buf(),
+            image: super::config::ImageName::new(super::config::DEFAULT_IMAGE).unwrap(),
+            firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
+        };
+        inst.save().unwrap();
+        let token_name = super::guest_env_state::EnvVarName::new("CODEX_ACCESS_TOKEN").unwrap();
+        let mut cfg = super::config::CoopConfig::default();
+        cfg.codex.auth = super::config::CodexAuthMode::ChatGpt;
+        cfg.guest_env
+            .insert(token_name.clone(), "configured-token".into());
+        let mut state = super::guest_env_state::GuestEnvState::default();
+        state.entries.insert(token_name, "persisted-token".into());
+        state.save(&inst).unwrap();
+
+        let target = super::backend::SshTarget::tcp(
+            super::backend::Hostname::new("127.0.0.1").unwrap(),
+            NonZeroU16::new(22).unwrap(),
+            super::backend::SshUser::new("ubuntu").unwrap(),
+            tmp.path().join("id_test"),
+            cfg.ssh.host_tools.clone(),
+        );
+        let with_snapshot =
+            super::prepare_session_from_target(&cfg, &inst, target.clone()).unwrap();
+        assert_eq!(
+            with_snapshot
+                .env
+                .guest_values()
+                .get("CODEX_ACCESS_TOKEN")
+                .map(String::as_str),
+            Some("persisted-token"),
+        );
+
+        std::fs::remove_file(inst.guest_env_state_path()).unwrap();
+        let without_snapshot = super::prepare_session_from_target(&cfg, &inst, target).unwrap();
+        assert!(!without_snapshot.env.contains("CODEX_ACCESS_TOKEN"));
     }
 
     #[test]
@@ -4062,6 +5023,7 @@ mod tests {
                 .expect("DEFAULT_IMAGE is valid"),
             firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
 
         let mut cfg = super::config::CoopConfig::default();
         cfg.codex.auth = super::config::CodexAuthMode::ChatGpt;
@@ -4082,7 +5044,7 @@ mod tests {
         // session on the same instance must still come up. `coop codex` and
         // the agent bootstrap are what fail hard, via
         // `backend::ensure_codex_remote_auth_consistent`.
-        let session = super::prepare_session_from_target(&cfg, Some(&inst), target, None)
+        let session = super::prepare_session_from_target(&cfg, &inst, target)
             .expect("session must still be usable for non-Codex commands");
 
         assert!(
@@ -4108,6 +5070,7 @@ mod tests {
                     image: super::config::ImageName::new(super::config::DEFAULT_IMAGE).unwrap(),
                     firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
                 };
+                inst.save().unwrap();
                 let mut state = super::guest_env_state::GuestEnvState::default();
                 for (name, value) in [
                     ("CODEX_ACCESS_TOKEN", "at-private"),
@@ -4142,8 +5105,7 @@ mod tests {
                     cfg.ssh.host_tools.clone(),
                 );
                 let session =
-                    super::prepare_session_from_target(&cfg, Some(&inst), target.clone(), None)
-                        .unwrap();
+                    super::prepare_session_from_target(&cfg, &inst, target.clone()).unwrap();
                 assert!(!session.env.contains("CODEX_ACCESS_TOKEN"));
                 assert_eq!(
                     session
@@ -4158,8 +5120,7 @@ mod tests {
                     ..Default::default()
                 };
                 model.save(&inst).unwrap();
-                let local =
-                    super::prepare_session_from_target(&cfg, Some(&inst), target, None).unwrap();
+                let local = super::prepare_session_from_target(&cfg, &inst, target).unwrap();
                 assert_eq!(
                     local
                         .env
@@ -4184,6 +5145,7 @@ mod tests {
             image: super::config::ImageName::new(super::config::DEFAULT_IMAGE).unwrap(),
             firecracker_control: super::config::FirecrackerControlMode::VsockIsolated,
         };
+        inst.save().unwrap();
         let mut state = super::guest_env_state::GuestEnvState::default();
         for (name, value) in [
             ("ANTHROPIC_API_KEY", "anthropic-private"),
@@ -4252,7 +5214,7 @@ mod tests {
             tmp.path().join("id_test"),
             cfg.ssh.host_tools.clone(),
         );
-        let session = super::prepare_session_from_target(&cfg, Some(&inst), target, None).unwrap();
+        let session = super::prepare_session_from_target(&cfg, &inst, target).unwrap();
 
         for name in [
             "ANTHROPIC_API_KEY",
@@ -4290,6 +5252,7 @@ mod tests {
                 .expect("DEFAULT_IMAGE is valid"),
             firecracker_control: super::config::FirecrackerControlMode::LegacyTcp,
         };
+        inst.save().unwrap();
 
         // No `[proxy.openai]`, so ChatGPT account auth is the *only* reason
         // the key can be absent — unlike
@@ -4313,7 +5276,7 @@ mod tests {
             cfg.ssh.host_tools.clone(),
         );
 
-        let session = super::prepare_session_from_target(&cfg, Some(&inst), target, None)
+        let session = super::prepare_session_from_target(&cfg, &inst, target)
             .expect("ChatGPT account auth must not break session preparation");
 
         let envs = session.env.guest_values();
@@ -4327,29 +5290,6 @@ mod tests {
             envs.get("COOP_TEST_PASSTHROUGH").map(String::as_str),
             Some("kept"),
             "non-suppressed entries must still flow through",
-        );
-    }
-
-    #[test]
-    fn prepare_session_skips_overlay_without_instance() {
-        use std::num::NonZeroU16;
-
-        let tmp = crate::test_support::private_tempdir().expect("tempdir");
-        let cfg = super::config::CoopConfig::default();
-        let target = super::backend::SshTarget::tcp(
-            super::backend::Hostname::new("127.0.0.1").expect("valid host"),
-            NonZeroU16::new(22).expect("non-zero"),
-            super::backend::SshUser::new("ubuntu").expect("valid user"),
-            tmp.path().join("id_test"),
-            cfg.ssh.host_tools.clone(),
-        );
-
-        let session =
-            super::prepare_session_from_target(&cfg, None, target, None).expect("session");
-
-        assert!(
-            !session.env.contains("FROM_CLI"),
-            "without an instance, no persisted overlay should be applied",
         );
     }
 
@@ -4523,7 +5463,7 @@ mod tests {
     }
 
     /// A non-UTF-8 workspace path must be rejected *before* `restore_disk`.
-    /// `StartOpts::workspace_dir` is `Option<&str>`, so it would otherwise
+    /// `FirstBootSource::Workspace` holds `&str`, so it would otherwise
     /// reach `provision_first_boot` as `display()`'s U+FFFD substitution,
     /// naming a directory that does not exist — and fail there identically on
     /// every re-run, so the "re-run to finish" advice would never finish.
@@ -4594,6 +5534,62 @@ mod tests {
         assert!(
             nonaligned.contains("coop resize myvm --size 2"),
             "{nonaligned}"
+        );
+    }
+
+    #[test]
+    fn reprovision_error_keeps_recovery_advice_unless_marker_is_absent() {
+        let tmp = crate::test_support::private_tempdir().expect("tempdir");
+        let cfg = cfg_with_data_dir(tmp.path().to_path_buf());
+        let inst = cfg
+            .allocate_instance(None, &super::config::default_image_name(), None)
+            .expect("instance");
+
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(!message.contains("retry restore"), "{message}");
+
+        std::fs::write(inst.dir.join("restore-intent.json"), b"invalid json")
+            .expect("corrupt marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("Failed to parse"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
+
+        let template = serde_json::from_value(serde_json::json!({
+            "version": super::setup::TEMPLATE_VERSION,
+            "created": "2026-01-01T00:00:00Z",
+            "install_script_hash": crate::sha256_hash::Sha256Hash::of("fixture"),
+            "profiles": [],
+            "extra_packages": [],
+            "post_install_hash": null,
+        }))
+        .expect("template");
+        crate::restore_intent::RestoreIntent {
+            image: super::config::default_image_name(),
+            template,
+            phase: crate::restore_intent::RestorePhase::ProvisioningPending,
+        }
+        .save(&inst)
+        .expect("pending marker");
+        let err =
+            super::reprovision_error_with_recovery(&inst, anyhow::anyhow!("boot failed"), || {
+                "retry restore --reprovision".to_string()
+            });
+        let message = format!("{err:#}");
+        assert!(message.contains("boot failed"), "{message}");
+        assert!(message.contains("retry restore --reprovision"), "{message}");
+        assert!(
+            !message.contains("Failed to inspect restore intent"),
+            "{message}"
         );
     }
 
@@ -4805,11 +5801,8 @@ mod tests {
         std::fs::create_dir(&data).expect("data");
         let mounts = vec![super::config::Mount::parse(data.to_str().unwrap()).expect("mount")];
 
-        let err = crate::workspace::ValidatedMounts::assemble(
-            crate::workspace::WorkspaceMountRule::CopyProject,
-            mounts,
-        )
-        .expect_err("expected /workspace collision");
+        let err = crate::workspace::ValidatedMounts::copied_project(mounts)
+            .expect_err("expected /workspace collision");
         assert!(format!("{err}").contains("/workspace"));
     }
 

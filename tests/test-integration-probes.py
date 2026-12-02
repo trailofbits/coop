@@ -20,14 +20,245 @@ def functions(*names):
     )
 
 
-def shell(script, **env):
+def shell(script, *, bash="bash", **env):
     return subprocess.run(
-        ["bash", "-c", script], env={**os.environ, **env},
+        [bash, "-c", script], env={**os.environ, **env},
         capture_output=True, text=True, timeout=45,
     )
 
 
 class ProbeTests(unittest.TestCase):
+    def test_runner_uses_reported_binary_and_skips_stale_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "tests"
+            scripts.mkdir()
+            for name in ("run-integration.sh", "build-binary.sh"):
+                (scripts / name).write_bytes(Path(__file__).with_name(name).read_bytes())
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+name = sys.argv[sys.argv.index('--bin') + 1]
+if name == 'coop-proxy' and os.environ['FAIL_PROXY'] == '1':
+    sys.exit(1)
+print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': name},
+                  'executable': os.path.join(os.environ['OUTPUT'], name)}))
+""")
+            cargo.chmod(0o755)
+            harness = scripts / "integration.sh"
+            harness.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == --binary && "$(cat "$2")" == current ]]
+if [[ -e "$(dirname "$2")/coop-proxy" ]]; then echo with-proxy; else echo no-proxy; fi
+""")
+            harness.chmod(0o755)
+            output = root / "custom target"
+            output.mkdir()
+            (output / "coop").write_text("current")
+            (output / "coop-proxy").touch()
+            for failure, expected in (("0", "with-proxy"), ("1", "no-proxy")):
+                result = subprocess.run(
+                    ["bash", str(scripts / "run-integration.sh")], capture_output=True,
+                    text=True, timeout=10, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                                "OUTPUT": str(output), "FAIL_PROXY": failure,
+                                                "TEST_FULL": "0"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], expected)
+                self.assertTrue((output / "coop-proxy").exists())
+
+    def test_web_editor_reports_launch_when_kill_probe_fails(self):
+        source = (Path(__file__).parent.parent / "scripts/guest/web-editor.sh").read_text()
+        observe = re.search(r"^observe_launch\(\) \{\n.*?^\}", source, re.M | re.S)[0]
+        running = re.search(r"^launch_child_running\(\) \{\n.*?^\}", source, re.M | re.S)[0]
+        launch_loop = re.search(r'^while .*"\$child".*; do\n.*?^done$', source, re.M | re.S)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            script = "set -euo pipefail\n" + observe + "\n" + running + '''
+launch_marker=$LAUNCH_MARKER
+service_started=0
+stage=systemd_launch
+reason=launch_failed
+ready=1
+launch_started=$SECONDS
+lease() { builtin kill "$child" 2>/dev/null || true; }
+# Simulate the service marker appearing as the launcher is polled.
+jobs() { : > "$launch_marker"; builtin jobs "$@"; }
+kill() { return 1; }
+sleep 10 & child=$!
+trap 'builtin kill "$child" 2>/dev/null || true' EXIT
+! kill -0 "$child"
+''' + launch_loop + '''
+[[ $service_started == 1 && $stage == code_server ]]
+wait "$child" || true
+'''
+            result = shell(script, LAUNCH_MARKER=str(Path(directory) / "launched"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "launched\n")
+
+    def test_web_editor_lease_reads_single_byte_without_line_framing(self):
+        source = (Path(__file__).parent.parent / "scripts/guest/web-editor.sh").read_text()
+        lease = re.search(r"^lease\(\) \{\n.*?^\}", source, re.M | re.S)[0]
+        fixture = "set -euo pipefail\nlease_deadline=$((SECONDS + 15))\n" + lease
+        # A real pipe carrying a byte without a newline must renew the lease.
+        received = subprocess.run(["bash", "-c", fixture + "\nlease\nprintf 'continued\\n'\n"],
+                                  input="a", capture_output=True, text=True, timeout=3)
+        self.assertEqual(received.returncode, 0, received.stderr)
+        self.assertEqual(received.stdout, "continued\n")
+
+        # Inject the Linux timed-read status. macOS Bash reports timeout as 1.
+        timeout_then_byte = fixture + '''
+read() {
+    [[ $1 == -r && $2 == -n && $3 == 1 && $4 == -t && $5 == 1 && $6 == heartbeat ]] || exit 90
+    if [[ ${reads:-0} == 0 ]]; then reads=1; heartbeat=; return 142; fi
+    heartbeat=a; return 0
+}
+lease
+lease
+printf 'continued\n'
+'''
+        resumed = shell(timeout_then_byte)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(resumed.stdout, "continued\n")
+
+        for status in (0, 142):
+            with self.subTest(status=status):
+                valid = shell(fixture + f'''
+lease_deadline=0
+read() {{ heartbeat=a; return {status}; }}
+lease
+((lease_deadline > SECONDS))
+printf 'continued\n'
+''')
+                self.assertEqual(valid.returncode, 0, valid.stderr)
+                self.assertEqual(valid.stdout, "continued\n")
+
+        for heartbeat in ("x", "", "alive"):
+            with self.subTest(heartbeat=heartbeat):
+                rejected = shell(fixture + f'''
+read() {{ heartbeat={heartbeat}; return 0; }}
+lease
+''')
+                self.assertEqual(rejected.returncode, 0, rejected.stderr)
+                self.assertEqual(rejected.stdout, "cancelled lease_bad_heartbeat\n")
+
+        invalid_timeout = shell(fixture + '''
+read() { heartbeat=x; return 142; }
+lease
+''')
+        self.assertEqual(invalid_timeout.returncode, 0, invalid_timeout.stderr)
+        self.assertEqual(invalid_timeout.stdout, "cancelled lease_bad_heartbeat\n")
+
+        eof = subprocess.run(["bash", "-c", fixture + "\nlease\n"],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
+        self.assertEqual(eof.returncode, 0, eof.stderr)
+        self.assertEqual(eof.stdout, "cancelled lease_stdin_eof\n")
+
+        expired = fixture.replace("lease_deadline=$((SECONDS + 15))", "lease_deadline=0") + '''
+read() { return 142; }
+lease
+'''
+        stopped = subprocess.run(["bash", "-c", expired], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=3)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(stopped.stdout, "cancelled lease_expired\n")
+
+    def test_codex_code_mode_host_requires_a_completed_handshake(self):
+        with tempfile.TemporaryDirectory(prefix="codex probe ") as directory:
+            host = Path(directory) / "codex-code-mode-host"
+            host.write_text('''#!/usr/bin/env python3
+import json
+import os
+import struct
+import sys
+
+request = sys.stdin.buffer.read()
+mode = os.environ["HOST_MODE"]
+settings = bytes.fromhex("000000040000000000")
+ack = bytes.fromhex("000000040100000000")
+preface = bytes.fromhex("505249202a20485454502f322e300d0a0d0a534d0d0a0d0a")
+if mode.startswith("http2") and request.startswith(preface):
+    sys.stdout.buffer.write(settings)
+    if mode in ("http2-ready", "http2-truncated") and request.endswith(settings):
+        sys.stdout.buffer.write(ack)
+        if mode == "http2-truncated":
+            sys.stdout.buffer.write(bytes.fromhex("000001000000000000"))
+elif mode.startswith("legacy") and len(request) >= 4:
+    length = struct.unpack("<I", request[:4])[0]
+    if length == len(request) - 4 and b"connection/hello" in request[4:]:
+        kind = "connection/ready" if mode == "legacy-ready" else "connection/error"
+        response = json.dumps({"type": kind, "selectedVersion": 1}).encode()
+        sys.stdout.buffer.write(struct.pack("<I", len(response)) + response)
+elif mode == "exit-error":
+    print("fixture-host-error", file=sys.stderr)
+    sys.exit(1)
+''')
+            host.chmod(0o755)
+            timeout = Path(directory) / "timeout"
+            timeout.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+            timeout.chmod(0o755)
+            fragment = functions("check_codex_code_mode_host").replace(
+                "host=/usr/local/bin/codex-code-mode-host", 'host="$FIXTURE_HOST"')
+            fixture = fragment + '''
+                coop_exec() {
+                    [[ ${TRANSPORT_FAIL:-0} == 1 ]] && return 1
+                    "$@" 2>/dev/null
+                }
+                pass() { echo "PASS $*"; }
+                fail() { echo "FAIL $*"; }
+                check_codex_code_mode_host
+            '''
+            for mode in ("http2-ready", "legacy-ready", "http2-no-ack",
+                         "http2-truncated",
+                         "legacy-error", "exit-zero", "exit-error", "transport-error"):
+                with self.subTest(mode=mode):
+                    result = shell(fixture, HOST_MODE=mode, FIXTURE_HOST=str(host),
+                                   TRANSPORT_FAIL="1" if mode == "transport-error" else "0",
+                                   PATH=directory + os.pathsep + os.environ["PATH"])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = "PASS" if mode.endswith("ready") else "FAIL"
+                    self.assertTrue(result.stdout.startswith(expected), result.stdout)
+                    if expected == "FAIL":
+                        self.assertIn("Neither HTTP/2 nor legacy handshake probe succeeded",
+                                      result.stdout)
+                    if mode == "exit-error":
+                        self.assertNotIn("fixture-host-error", result.stdout + result.stderr)
+
+    def test_untrack_instance_handles_an_empty_array_with_nounset(self):
+        result = shell('set -eu\n' + functions("untrack_instance") + '''
+            STARTED_INSTANCES=()
+            untrack_instance absent
+            STARTED_INSTANCES=(first second)
+            untrack_instance first
+            [[ "${STARTED_INSTANCES[0]}" == second ]]
+            untrack_instance second
+            untrack_instance absent
+            printf 'untracked\\n'
+        ''', bash="/bin/bash")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "untracked\n")
+
+    def test_cleanup_requires_a_summary_and_preserves_exit_status(self):
+        fixture = 'set -eu\n' + functions("summary", "cleanup") + '''
+            STARTED_INSTANCES=()
+            SKIPPED=()
+            pass_count=0
+            fail_count=0
+            skip_count=0
+            suite_summary_complete=0
+            trap cleanup EXIT
+        '''
+        for command, expected_status, early_exit in [
+            ("exit 0", 1, True),
+            ("summary", 0, False),
+            ("fail_count=1; summary", 1, False),
+            ("exit 7", 7, False),
+        ]:
+            with self.subTest(command=command):
+                result = shell(fixture + command, bash="/bin/bash")
+                self.assertEqual(result.returncode, expected_status,
+                                 result.stdout + result.stderr)
+                self.assertEqual("exited before its summary" in result.stderr,
+                                 early_exit, result.stderr)
+
     def test_grok_binary_requirement_tracks_rebuilt_image(self):
         fixture = functions("test_grok_bin_path") + '''
             pass() { pass_count=$((pass_count + 1)); }

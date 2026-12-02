@@ -16,20 +16,21 @@ Install Lima before running `coop setup`:
 brew install lima
 ```
 
-Setup verifies that `limactl --version` is reachable. If it is not, setup fails with an install hint.
+Coop resolves `limactl` through the shared host-tool validator and uses a fixed helper `PATH`: `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Setup verifies that `limactl --version` is reachable there; otherwise it fails with an install hint. The macOS Nix package instead embeds its exact Lima and helper store paths at build time and trusts the immutable Nix runtime closure. Neither route selects Lima from the caller's `PATH`.
 
 ### Setup process
 
 `coop setup` builds a golden disk image that all instances clone from:
 
-1. Generates an ed25519 SSH key pair, stored in the coop data directory.
-2. Creates a temporary builder VM from an Ubuntu 26.04 LTS cloud image. The Lima YAML template includes a cloud-init provision script and Lima's netplan setting for the first-boot NIC rename.
-3. The provision script installs all packages (Docker, GitHub CLI, Claude Code, Codex, Grok Build, and any profile packages), creates the `ubuntu` user with SSH access, and enables services.
-4. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
-5. Stops the builder VM and extracts its disk as the golden image.
-6. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
+1. Generates a builder ID once per coop data directory, confirms the Lima name is unused, and saves it in `data_dir/lima-builder-id` before creating the VM. A saved ID in an older config is adopted instead.
+2. Generates an ed25519 SSH key pair, stored in the coop data directory.
+3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 26.04 LTS cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script and Lima's netplan setting for the first-boot NIC rename.
+4. The provision script installs Docker, GitHub CLI, the coding agents selected for the image, and any profile packages, creates the guest user with SSH access, and enables services.
+5. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
+6. Stops the builder VM and extracts its disk as the golden image.
+7. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
 
-The builder VM is deleted after extraction, whether the build succeeds or fails.
+Only one Lima image build runs at a time for a given Lima home. On first registration, coop checks both Lima's inventory and control directory for the generated name; it does not delete a VM under a newly registered name. Coop attempts to delete its builder after extraction or failure. A retry first deletes any VM with the saved builder name, then creates a new one; coop treats that recorded name as its own. If the recorded ID is lost (for example, after removing or changing `data_dir`), an interrupted builder under the old name needs manual cleanup. Older coop versions used `coop-builder`, which may also be a project VM, so this version leaves it alone. Inspect Lima's inventory and remove it manually only if it is a leftover builder.
 
 Running `coop setup` with a cached Ubuntu 24.04 golden image detects the changed source-image recipe and rebuilds it. New instances then clone the Ubuntu 26.04 image. Existing instance disks keep their current OS; stop/start does not upgrade them. Recreate an instance to use the new image, after saving any data you need from its disk.
 
@@ -112,8 +113,8 @@ The Firecracker backend runs [Firecracker microVMs](https://firecracker-microvm.
 
 - **KVM access**: `/dev/kvm` must exist and be readable/writable by the current user. Setup checks this and offers to fix permissions via `setfacl` or by adding the user to the `kvm` group.
 - **x86_64 or arm64 architecture**: The Firecracker backend supports both. x86_64 is the primary test target; arm64 builds are produced but less exercised.
-- **curl**: Required for downloading the Firecracker binary and kernel.
-- **System packages**: Setup checks for `setfacl`, `unsquashfs`, and `mkfs.ext4` on `PATH`, plus trusted resolved `ssh`, `scp`, and `rsync` clients. If tools are missing, it offers to install their Debian/Ubuntu packages (`acl`, `squashfs-tools`, `e2fsprogs`, `openssh-client`, and `rsync`) using `apt-get`. Non-FHS OpenSSH/rsync installations can be selected with `[ssh.host_tools]`; see [configuration](configuration.md#ssh-section). If `apt-get` is unavailable, setup lists the missing tools; install or configure the tools and rerun `coop setup`. The guest remains Ubuntu regardless of the host distribution.
+- **curl and host utilities**: Firecracker setup uses root-owned executables from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin`, `/usr/local/sbin`, and the NixOS system profile or sudo wrapper directories under `/run`. It checks the complete Coop-selected bootstrap family before setup changes storage, and checks the image-build family after any package installation but before downloading artifacts. A missing or rejected tool stops setup with its role and a repair hint. Setup does not search the invoking `PATH`. Starting a VM requires a running systemd system manager version 252 or newer plus trusted `systemd-run`, `systemctl`, `setfacl`, `mount`, and `umount` executables; there is no direct-launch fallback. Coop checks the manager version before creating or changing an instance. Older releases lack a qualified contract for coop's JSON unit listing and transient service behavior; upgrade the host before starting a Firecracker VM. The KVM integration matrix runs on Ubuntu 24.04 and 26.04; other hosts remain unverified.
+- **System packages**: Setup checks trusted `setfacl`, `unsquashfs`, and `mkfs.ext4` paths, plus resolved `ssh`, `scp`, and `rsync` clients. It also requires trusted `install` and `mv` tools to publish the managed binary pair. If tools are absent, it offers to install their Debian/Ubuntu packages (`acl`, `squashfs-tools`, `e2fsprogs`, `openssh-client`, and `rsync`) using a trusted system `apt-get`. It checks ownership and writability of `/etc/apt` and files reached through apt configuration includes before automatic installation. Non-FHS OpenSSH/rsync installations can be selected with `[ssh.host_tools]`; see [configuration](configuration.md#ssh-section). If trusted `apt-get` is unavailable, install the packages with your host's package manager, then rerun `coop setup`. The guest remains Ubuntu regardless of the host distribution.
 - **Network control-plane tools**: `sudo`, `ip`, `bridge`, `iptables`, and
   `sysctl` use validated absolute system paths. Non-FHS hosts can provide exact
   per-tool paths under `[network.host_tools]`; see
@@ -123,11 +124,11 @@ The Firecracker backend runs [Firecracker microVMs](https://firecracker-microvm.
 
 `coop setup` prepares three artifacts:
 
-1. **Firecracker binary**: Downloaded from the latest GitHub release and stored in the data directory. The jailer binary is extracted alongside it.
-2. **Guest kernel**: Fetched from Firecracker's CI S3 bucket. This is a minimal `vmlinux` image matching the Firecracker release version.
-3. **Template rootfs**: Built by downloading the Firecracker CI squashfs rootfs (Ubuntu-based), unpacking it, creating an ext4 image at the configured template size, and running an install script inside a chroot. The script installs Docker, GitHub CLI, Claude Code, Codex, Grok Build, and profile packages. It configures the `ubuntu` user with SSH keys and sets up systemd-networkd plus a socket-activated AF_VSOCK listener that forwards to loopback SSH. Newly created instances persist `[vm].firecracker_control`; `vsock` is opt-in, while existing and untagged instances retain `legacy_tcp`. Image metadata records whether the listener is present, so selecting or restoring an older image in vsock mode fails before disk or instance state is changed and tells the user to rebuild it. Because committed disks contain guest-authored state, Firecracker commit repairs and verifies a staging disk before publishing fresh capability metadata. Both setup and commit mark publication incomplete before replacing the live disk; the marker prevents consumers from using mismatched disk and metadata. Plain `coop setup --image X` refuses an image with this marker. Retry an interrupted commit from its source instance with `coop commit --image X --force`, or explicitly rebuild an interrupted base image with `coop setup --image X --rebuild`. A Firecracker image with metadata lacking the vsock listener capability needs explicit `--rebuild` even if its recipe hashes differ. Rebuilding a committed checkpoint discards its contents.
+1. **Firecracker and jailer**: Setup downloads the pinned production v1.18.0 release, checks the architecture-specific archive digest, extracts both binaries, and publishes them together under `/var/lib/coop/firecracker/v1.18.0/`. That directory and its ancestors must be root-owned and not writable by unprivileged users. Setup and launch verify both installed files against pinned digests. The system service runs the matching jailer in the foreground. The jailer drops the VMM to a distinct unprivileged UID/GID and confines it to a fresh chroot and mount namespace.
+2. **Guest kernel**: Fetched from Firecracker's CI S3 bucket. The search starts at the managed release's minor version and can fall back to an older CI bucket when assets lag.
+3. **Template rootfs**: Built by downloading the Firecracker CI squashfs rootfs (Ubuntu-based), unpacking it, creating an ext4 image at the configured template size, and running an install script inside a chroot. The script installs Docker, GitHub CLI, the selected coding agents, and profile packages. It configures the guest user with SSH keys and sets up systemd-networkd plus a socket-activated AF_VSOCK listener that forwards to loopback SSH. Newly created instances persist `[vm].firecracker_control`; `vsock` is opt-in, while existing and untagged instances retain `legacy_tcp`. Image metadata records whether the listener is present, so selecting or restoring an older image in vsock mode fails before disk or instance state is changed and tells the user to rebuild it. Because committed disks contain guest-authored state, Firecracker commit repairs and verifies a staging disk before publishing fresh capability metadata. Both setup and commit mark publication incomplete before replacing the live disk; the marker prevents consumers from using mismatched disk and metadata. Plain `coop setup --image X` refuses an image with this marker. Retry an interrupted commit from its source instance with `coop commit --image X --force`, or explicitly rebuild an interrupted base image with `coop setup --image X --rebuild`. A Firecracker image with metadata lacking the vsock listener capability needs explicit `--rebuild` even if its recipe hashes differ. Rebuilding a committed checkpoint discards its contents.
 
-All three steps are idempotent. If the artifact already exists and is up to date, setup skips it.
+All three steps are idempotent. Setup reuses a verified managed binary pair and does not overwrite an incomplete or modified root-owned release directory. If that directory fails verification, stop VMs using it, have an administrator remove that release directory, and rerun `coop setup`. An interrupted publication leaves a staging directory that a later setup removes after its timeout window; it does not replace a published pair. When coop pins a newer release, setup installs a separate versioned directory. Existing running VMs keep their executable, and stopped instance disks and image metadata are unchanged. Rolling back coop reuses the older installed pair if it still verifies. A custom or legacy `firecracker_bin` override must be removed before setup or launch. Older user-data-directory copies are no longer launched.
 
 ### How instances work
 
@@ -135,20 +136,57 @@ Creating an instance (`coop up`) follows this sequence:
 
 1. Copies the template rootfs to the instance directory using `cp --reflink=auto` for copy-on-write on supported filesystems.
 2. Mounts the copy and patches the guest network config with the instance's unique IP address, plus `/etc/hostname` and the matching `/etc/hosts` alias so the guest can resolve its own name.
-3. Optionally resizes the rootfs if a larger disk was requested (truncate + e2fsck + resize2fs).
+3. If a larger disk was requested, records durable pending growth and extends the rootfs image. After boot and authenticated SSH readiness, the guest runs `resize2fs` before provisioning.
 4. Writes a Firecracker JSON config specifying the kernel, rootfs drive, vCPU/memory allocation, vsock device, and either the open-mode network interface or an empty interface list.
 5. In `open` mode, creates and attaches a TAP device to the bridge (see TAP networking below). Isolated mode skips all per-instance host networking setup.
-6. Starts the Firecracker process with `sudo` and `--no-api`. Firecracker requires root for KVM and TAP access; coop does not expose its control API socket.
-7. Records the Firecracker PID and waits for SSH to become reachable.
+6. Verifies the installed root-owned Firecracker/jailer pair, reserves a
+   distinct UID/GID in a root-owned registry, and stages a fresh jail under
+   `/var/lib/coop/j/`. Coop copies the kernel and a jail-relative JSON config
+   into the jail, pins the checked instance disk before granting the VMM UID
+   access, and assigns the open-mode TAP to that UID. The system service binds
+   the pinned disk inode into the
+   jail and runs the matching jailer in the foreground. The jailer drops
+   privileges and executes Firecracker with `--no-api` and its production
+   seccomp filters. No new Firecracker process receives `CAP_NET_ADMIN`.
+   Systemd owns the service identity and process group; coop verifies the main
+   PID, cgroup, UID/GID, effective and bounding capabilities, seccomp mode, and jail root
+   before treating a new launch as running.
+   Firecracker logs and guest serial output go to journald through a rate-limited
+   systemd stream. Users with access to the host's system journal can read guest
+   serial output, which may contain secrets; the previous live log stayed in
+   the owner's private instance directory. `coop logs` reads the active unit's
+   journal; stopped cleanup saves at most 16 MiB of recent output in the
+   instance directory, available through `coop logs NAME` after a failed boot.
+   A stopped guest cannot block jail removal by changing its writable log placeholder;
+   cleanup reads the system journal and revokes disk access even if that
+   placeholder has been replaced.
+7. Records the systemd main PID for compatibility and waits for SSH to become reachable.
 8. If `--mount` was specified, rsyncs the host directory into the guest. This
    is a one-time copy, not a live mount. Use `coop push` to update the guest;
    use `coop pull --dir <new-directory>` to retrieve guest changes for review.
+A running legacy root VMM, whether directly launched or already supervised,
+remains manageable until it stops. Its next start atomically publishes
+`firecracker.runtime.json` version 1 before using the jailer. An interrupted
+publication leaves either the absent legacy marker or the complete jailed
+marker, and retry always uses the jailer. Stopped instances retain the same
+disk inode, image lineage, settings, and sidecars; the disk is bound into a
+new jail rather than copied. A failed start or guest boot timeout retains that
+disk. Unknown runtime versions stop startup before launch. In-place downgrade
+is unsupported: older coop releases may ignore this marker and launch
+Firecracker directly as root. Stop VMs and back up their complete instance
+directories before any manual export to an older release.
+If systemd cannot confirm a service's process state, coop
+leaves the jail, PID, sockets, TAP, and disk for inspection instead of treating
+the VM as stopped. Confirmed-dead jail generations are removed on stop, restart,
+or destroy. The service unit name appears in `coop status` while a managed VMM
+is running.
 
 The code uses a typestate pattern (`Configured` then `Running`) to enforce valid lifecycle transitions at compile time.
 
 Stopping a VM requests a guest reboot over SSH and waits up to ten seconds for
-Firecracker to exit. If the process does not exit, coop falls back to `SIGTERM`,
-then `SIGKILL`.
+Firecracker to exit. If a managed VMM remains active, coop asks systemd to stop
+its service and waits for the service cgroup to empty. A legacy direct-launch
+VMM instead falls back to `SIGTERM`, then `SIGKILL`.
 
 ### TAP networking (`open` mode)
 
@@ -185,20 +223,96 @@ These settings are ignored on macOS. Lima handles its own networking. coop's gen
 
 ### Resize (disk, memory, vCPUs)
 
-Resizing a stopped Firecracker instance's disk extends the rootfs image if needed, then runs `e2fsck -fy` and `resize2fs` to grow the filesystem in place. Retrying the same absolute size resumes an interrupted filesystem resize when the filesystem is repairable; it also checks a fully grown filesystem. Shrinking is not supported.
+Resizing a Firecracker instance's disk records a durable growth intent, then extends the pinned rootfs image if needed. Coop boots the guest to verify that `/` is writable ext4 on `/dev/vda`, checks the guest block-device size, and runs `resize2fs` with a five-minute deadline after SSH authentication. The resize returns success only after guest growth and a `sync`; it stops the guest afterward if the instance began stopped and `--start` was omitted. A running instance is restarted with its recorded agent boot choice and saved forwards, without reinstalling guest files or running post-start hooks; older instances without a boot record skip agent bootstrap. A failure or unknown completion leaves the intent for retry. A same-size resize records the intent again. Shrinking is not supported. This path no longer runs an automatic offline `e2fsck`; successful online growth does not establish that the filesystem has no latent errors. See [offline diagnosis and repair](#offline-filesystem-diagnosis-and-repair-on-linux).
 
-Memory and vCPU changes edit the `machine-config` block of the instance's per-instance JSON (`vm_config.json`), written atomically so a crash mid-write leaves the prior values intact. This JSON is authoritative: on every restart `configure()` regenerates the infra fields (kernel path, boot args, drive, network) from the global config so they roll forward, but preserves the on-disk `mem_size_mib`/`vcpu_count` rather than resetting them to the global `[vm]` defaults. Those defaults therefore only seed *new* instances. Firecracker does not boot the VM to apply the change; it takes effect on the next `coop start` (or immediately with `--start`).
+New Firecracker images record a verified guest resize capability after setup.
+Committed images gain it only if the stopped staged copy has a real executable
+`/usr/sbin/resize2fs`. Coop rejects creating a larger disk or reprovisioning
+to a smaller replacement image without that capability before it swaps the
+disk. The boot gate still checks the actual tool; image metadata does not prove
+the filesystem is clean or that a later guest modification kept the tool.
+
+#### Offline filesystem diagnosis and repair on Linux
+
+A failed boot or online grow does not establish filesystem corruption. Inspect
+`coop logs NAME` and the grow error first. A missing `resize2fs`, read-only root,
+or unexpected root device needs its own fix. Do not run a filesystem checker on
+an image attached to a running VM. The Firecracker rootfs is ext4 directly in
+`rootfs.ext4`, without a partition table or loop device.
+
+Host `e2fsck` parses guest-controlled ext4 metadata, sometimes as root. A
+crafted image could exploit a parser vulnerability and compromise the host;
+this procedure does not remove that exposure. An operator who wants the parser
+inside a separate isolation boundary can attach a **copy** of the stopped
+disk as an unmounted secondary drive in a clean, disposable Linux VM and run
+`e2fsck` there. Coop does not currently attach secondary disks through its CLI,
+so this is an operator-configured Firecracker or QEMU workflow, not a supported
+one-command Coop repair.
+
+For host-side diagnosis and repair, use a Linux host with `e2fsprogs` installed:
+
+1. Stop the instance and confirm `coop status NAME` says stopped. Choose a
+   backup location outside the instance directory with enough free space.
+2. Acquire the same operation lock that Coop uses, then confirm the instance
+   is still stopped. In a shell, replace `NAME` and `BACKUP` below. Keep this
+   shell and its file descriptor open through the remaining steps.
+
+   ```sh
+   name=NAME
+   disk="$HOME/.coop/instances/$name/rootfs.ext4"
+   backup=BACKUP
+   exec 9>"$HOME/.coop/instances/.$name.operation.lock"
+   flock -x 9
+   coop status "$name"
+   test -f "$disk" && test ! -e "$backup"
+   sudo cp --reflink=auto --sparse=always -p -- "$disk" "$backup"
+   ```
+
+   Verify the selected path is the intended instance disk and that the backup
+   completed before proceeding. If the status is running or uncertain, stop.
+3. Diagnose a private working copy, without modifying the original:
+
+   ```sh
+   working="$disk.repair"
+   test ! -e "$working"
+   sudo cp --reflink=auto --sparse=always -p -- "$disk" "$working"
+   sudo e2fsck -fn "$working"
+   echo "e2fsck status: $?"
+   ```
+
+   Exit status 0 found no errors. A nonzero status needs investigation; `-n`
+   is diagnostic only. If repair is appropriate, run `sudo e2fsck -fp
+   "$working"`, record its exit status, and stop on bit 4 (uncorrected errors)
+   or bit 8 and above (operational failure). Bits 1 and 2 mean corrections and
+   a requested reboot. Do not use `-y` for unattended repair.
+   `-f` forces a full check even when the superblock says the filesystem is
+   clean; a latent inode inconsistency can otherwise be skipped.
+4. Run `sudo e2fsck -fn "$working"` again and require exit status 0 before
+   promoting. With the lock still held and the VM still stopped, run
+   `sudo mv -f -- "$working" "$disk"`. This rename is atomic because the
+   working copy is in the instance directory. Release the lock with `exec
+   9>&-`, then run `coop start NAME`. Keep the backup until the guest boots and
+   its files are checked. If any step fails, retain both copies for inspection.
+
+Memory and vCPU changes edit the `machine-config` block of the instance's per-instance JSON (`vm_config.json`), written atomically so a crash mid-write leaves the prior values intact. This JSON is authoritative: on every restart `configure()` regenerates the infra fields (kernel path, boot args, drive, network) from the global config so they roll forward, but preserves the on-disk `mem_size_mib`/`vcpu_count` rather than resetting them to the global `[vm]` defaults. Those defaults therefore only seed *new* instances. For a stopped machine-only resize without `--start`, Firecracker records the values without booting; they take effect on the next start. A running instance is restarted to apply them.
 
 ### Resource ownership
 
-Firecracker requires `sudo` for several operations:
+The current Firecracker backend uses `sudo` for several operations:
 
-- Starting the VM (KVM device access, TAP device creation)
-- Stopping the VM (the Firecracker process runs as root)
+- Starting the root jailer in a systemd service; it drops the VMM to a distinct
+  unprivileged identity before Firecracker exec
+- Stopping the service and its process group after guest shutdown
 - Creating and manipulating TAP devices and bridge interfaces
 - Managing iptables rules
 - Rootfs operations during setup (chroot, mount, filesystem tools)
-- Destroying instance directories (files owned by the root-owned Firecracker process)
+- Staging and removing root-owned jail directories; destroying instance data
+
+The managed binary pair remains in `/var/lib/coop/firecracker/v1.18.0/` after
+`coop destroy --all` or `coop uninstall`, because it may be shared by other
+users or installations. An administrator can remove it after all users have
+stopped VMs that depend on it. Uninstall removes legacy copies from the user's
+data directory; it does not remove an arbitrary `firecracker_bin` override.
 
 ## Cross-compilation
 
@@ -223,12 +337,12 @@ the intentional setup and mount differences listed below:
 | Explicit `setup --extra-packages` / `--post-install` | Refused | Consumed by provisioning and image staleness checks |
 | `coop up` | Creates or reconnects/restarts a project VM; `--profile` builds/starts a derived image | Copies rootfs, configures the selected open-TAP or isolated-no-NIC mode, starts Firecracker; `--profile` builds/starts a derived image |
 | `coop start` | Restarts a stopped Lima VM | Restarts a stopped Firecracker VM |
-| `coop stop` | `limactl stop` | Guest reboot over persisted SSH transport, SIGTERM/SIGKILL fallback, remove any prior TAP |
+| `coop stop` | `limactl stop` | Guest reboot over persisted SSH transport, then stop the systemd service and its cgroup; legacy direct processes retain the SIGTERM/SIGKILL fallback |
 | `coop destroy` | `limactl delete --force` | Kill process, remove any prior TAP, delete instance dir |
-| `coop status` | Queries `limactl list --json` | Reads PID file, queries guest via SSH |
-| `coop logs` | Reads Lima's `serial.log` | Reads Firecracker log file |
+| `coop status` | Queries `limactl list --json` | Queries systemd service and main PID (or legacy PID), then the guest via SSH |
+| `coop logs` | Reads Lima's `serial.log` while running | Reads the active Firecracker unit's journal or a stopped VM's saved snapshot; legacy VMs use their log file |
 | `coop shell` | SSH to localhost on Lima-assigned port | SSH over the instance's persisted control mode: guest IP for `legacy_tcp`, Firecracker vsock ProxyCommand for `vsock` |
-| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image if needed, then runs fsck + resize2fs. Mem/vCPU: edits per-instance JSON |
+| `coop resize` | Disk: truncates Lima disk and updates `lima.yaml` `disk:`. Mem/vCPU: edits `lima.yaml`, validated via start | Disk: extends rootfs image and grows ext4 during a guest boot. Mem/vCPU: edits per-instance JSON. Preserves running state unless `--start` is given |
 | Resource monitoring | SSH query to guest | SSH query to guest |
 | Docker in guest | Works (full kernel) | Works (with iptables-legacy workaround) |
 | `--mount` host mounts | Live virtiofs (changes visible immediately) | One-time rsync sync (use `push`/`pull` to re-sync) |

@@ -3,7 +3,7 @@
 //! Every command that supports `--json` builds a single `Serialize` view
 //! model and hands it to [`render_json`]; the human formatter reads the
 //! same value, so the two representations cannot disagree about the data.
-//! See `docs/json-output-design.md` for the full design.
+//! See `docs/commands.md` for the supported commands and JSON shapes.
 
 use std::io::Write as _;
 
@@ -23,8 +23,7 @@ pub(crate) fn render_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Instance run state — the closed set the human path prints as
-/// `"running"` / `"stopped"`.
+/// Instance run state serialized as `"running"` or `"stopped"`.
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum InstanceState {
@@ -39,14 +38,6 @@ impl InstanceState {
             Self::Running
         } else {
             Self::Stopped
-        }
-    }
-
-    /// Human-readable label — the same tokens the text output prints.
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Stopped => "stopped",
         }
     }
 }
@@ -89,6 +80,10 @@ pub(crate) struct InstanceStatus<'a> {
     pub name: &'a config::InstanceName,
     pub state: InstanceState,
     pub image: &'a config::ImageName,
+    pub agents: crate::agents::AgentSet,
+    pub restore_pending: Option<crate::restore_intent::RestorePhase>,
+    pub disk_growth_pending: bool,
+    pub model_apply_pending: bool,
     pub backend: BackendKind,
     pub network: Option<config::FirecrackerNetworkMode>,
     pub usage: Option<backend::ResourceUsage>,
@@ -112,6 +107,7 @@ pub(crate) struct InstanceSummary<'a> {
 pub(crate) struct ImageInfo<'a> {
     pub name: &'a config::ImageName,
     pub profiles: &'a [String],
+    pub agents: Option<&'a crate::agents::AgentSet>,
     pub created: Option<&'a str>,
     pub size_bytes: u64,
 }
@@ -157,8 +153,6 @@ mod tests {
         assert_eq!(to_value(&InstanceState::Stopped), json!("stopped"));
         assert_eq!(InstanceState::from_running(true), InstanceState::Running);
         assert_eq!(InstanceState::from_running(false), InstanceState::Stopped);
-        assert_eq!(InstanceState::Running.label(), "running");
-        assert_eq!(InstanceState::Stopped.label(), "stopped");
     }
 
     /// The backend token for the host — the only variant that exists in
@@ -188,6 +182,10 @@ mod tests {
             name: &name,
             state: InstanceState::Running,
             image: &image,
+            agents: crate::agents::AgentSet::default(),
+            restore_pending: None,
+            disk_growth_pending: false,
+            model_apply_pending: false,
             backend: BackendKind::of(&backend::PlatformBackend::new()),
             network: Some(config::FirecrackerNetworkMode::Isolated),
             usage: Some(backend::ResourceUsage {
@@ -204,6 +202,10 @@ mod tests {
                 "name": "web",
                 "state": "running",
                 "image": "default",
+                "agents": ["claude", "codex", "grok"],
+                "restore_pending": null,
+                "disk_growth_pending": false,
+                "model_apply_pending": false,
                 "backend": platform_backend_token(),
                 "network": "isolated",
                 "usage": {
@@ -225,6 +227,10 @@ mod tests {
             name: &name,
             state: InstanceState::Stopped,
             image: &image,
+            agents: crate::agents::AgentSet::default(),
+            restore_pending: None,
+            disk_growth_pending: false,
+            model_apply_pending: false,
             backend: BackendKind::of(&backend::PlatformBackend::new()),
             network: None,
             usage: None,
@@ -253,12 +259,13 @@ mod tests {
         let view = ImageInfo {
             name: &name,
             profiles: &[],
+            agents: None,
             created: None,
             size_bytes: 0,
         };
         assert_eq!(
             to_value(&view),
-            json!({ "name": "default", "profiles": [], "created": Value::Null, "size_bytes": 0 })
+            json!({ "name": "default", "profiles": [], "agents": Value::Null, "created": Value::Null, "size_bytes": 0 })
         );
     }
 
@@ -269,6 +276,7 @@ mod tests {
         let view = ImageInfo {
             name: &name,
             profiles: &profiles,
+            agents: Some(&crate::agents::AgentSet::default()),
             created: Some("2026-06-01T12:00:00Z"),
             size_bytes: 8_589_934_592,
         };
@@ -277,6 +285,7 @@ mod tests {
             json!({
                 "name": "default",
                 "profiles": ["python", "node"],
+                "agents": ["claude", "codex", "grok"],
                 "created": "2026-06-01T12:00:00Z",
                 "size_bytes": 8_589_934_592u64
             })

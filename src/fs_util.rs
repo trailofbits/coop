@@ -123,6 +123,7 @@ impl PrivateDir {
         Ok(file)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn open_regular_with_mode(&self, name: &OsStr, maximum_mode: u32) -> Result<File> {
         let file = self.open_checked_regular(name, libc::O_RDONLY)?;
         let existing = file.metadata()?.mode() & 0o777;
@@ -131,6 +132,7 @@ impl PrivateDir {
         Ok(file)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn open_regular_for_update(&self, name: &OsStr) -> Result<File> {
         let checked = self.open_regular(name)?;
         let writable = self.open_checked_regular(name, libc::O_RDWR)?;
@@ -217,6 +219,7 @@ impl PrivateDir {
 
     /// Remove a regular child from the pinned directory. This assumes the
     /// private namespace remains under the caller's control between checks.
+    #[cfg(any(target_os = "macos", test))]
     pub fn remove_child(&self, name: &OsStr) -> Result<()> {
         self.open_regular(name)?;
         unlink_child_at(&self.file, &child_name(name)?)?;
@@ -234,6 +237,7 @@ impl PrivateDir {
     }
 
     /// Rename a regular child within the pinned private directory.
+    #[cfg(any(target_os = "macos", test))]
     pub fn rename_child(&self, source: &OsStr, target: &OsStr) -> Result<()> {
         self.open_regular(source)?;
         if let Err(error) = self.open_regular(target)
@@ -258,7 +262,41 @@ impl PrivateDir {
         })
     }
 
+    /// Persist a small recovery record before an associated disk mutation.
+    /// Both the file and the directory entry must survive a host crash.
+    pub fn write_atomic_durable(&self, name: &OsStr, content: &[u8]) -> Result<()> {
+        let mut source = content;
+        self.atomic_with_writer(name, 0o600, |temporary| {
+            std::io::copy(&mut source, temporary)?;
+            temporary.sync_all()?;
+            Ok(())
+        })?;
+        self.file
+            .sync_all()
+            .context("Failed to sync private state directory")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn remove_durable(&self, name: &OsStr) -> Result<()> {
+        match self.entry_type(name) {
+            Ok(PrivateEntryType::Regular) => self.unlink_non_directory(name)?,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(());
+            }
+            Ok(_) => bail!("Recovery record is not a regular file"),
+            Err(error) => return Err(error),
+        }
+        self.file
+            .sync_all()
+            .context("Failed to sync private state directory")
+    }
+
     /// Copy an opened disk while retaining large holes in sparse images.
+    #[cfg(any(target_os = "macos", test))]
     pub fn copy_atomic_sparse(&self, name: &OsStr, source: &File, mode: u32) -> Result<()> {
         self.atomic_with_writer(name, mode, |temporary| copy_sparse_file(source, temporary))
     }
@@ -360,6 +398,7 @@ impl PrivateDir {
         Ok(names)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn read_link(&self, name: &OsStr) -> Result<std::path::PathBuf> {
         let name = child_name(name)?;
         if self.entry_type(OsStr::from_bytes(name.as_bytes()))? != PrivateEntryType::Symlink {
@@ -958,6 +997,30 @@ pub fn lock_sibling_bounded(target: &Path, timeout: Duration) -> Result<FileLock
     }
 }
 
+/// Lock an existing directory without creating a writable lock file beneath
+/// a root-owned installation root. The caller validates the directory first.
+pub(crate) fn lock_existing_dir_bounded(path: &Path, timeout: Duration) -> Result<FileLock> {
+    let file = normalize_lock_file(
+        File::open(path)
+            .with_context(|| format!("Failed to open lock directory {}", path.display()))?,
+    )?;
+    let start = Instant::now();
+    loop {
+        // SAFETY: the File owns this valid descriptor throughout the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(FileLock { file });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(error).with_context(|| format!("Failed to lock {}", path.display()));
+        }
+        if start.elapsed() >= timeout {
+            bail!("Timed out waiting for directory lock {}", path.display());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Write `content` to `path` atomically with permissions `mode`.
 ///
 /// If the target file already exists with stricter permissions (any
@@ -1443,6 +1506,19 @@ mod tests {
         assert!(error.to_string().contains("Timed out"));
         drop(first);
         assert!(lock_sibling_bounded(&target, Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn existing_directory_lock_serializes_without_creating_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let first = lock_existing_dir_bounded(root.path(), Duration::from_millis(100)).unwrap();
+        let error = lock_existing_dir_bounded(root.path(), Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Timed out"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        drop(first);
+        assert!(lock_existing_dir_bounded(root.path(), Duration::from_millis(100)).is_ok());
     }
 
     #[test]

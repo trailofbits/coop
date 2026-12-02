@@ -23,6 +23,10 @@ coop/
 │   ├── vm.rs               # Firecracker process management (typestate machine)
 │   ├── lima.rs             # macOS/Lima backend implementation
 │   ├── setup.rs            # Firecracker host setup + golden-image builder
+│   ├── firecracker_install.rs # pinned, root-owned Firecracker/jailer pair
+│   ├── firecracker_jail.rs # per-instance VMM identity and jail resources
+│   ├── firecracker_service.rs # systemd VMM service identity and lifecycle
+│   ├── setup_tool.rs       # Firecracker setup-tool roles and launch policy
 │   ├── network.rs          # Firecracker TAP/bridge/NAT networking
 │   ├── config.rs           # config model + loading (the type-safe core)
 │   ├── workspace.rs        # workspace sync (rsync) + ~/.ssh/config injection
@@ -32,6 +36,7 @@ coop/
 │   ├── openssh.rs          # isolated coop-managed SSH/SCP/rsync boundary
 │   ├── vsock_proxy.rs      # bounded Firecracker CONNECT handshake + byte relay
 │   ├── proxy.rs            # host proxy processes and per-provider SSH reverse tunnels
+│   ├── web_editor.rs       # on-demand editor sessions, private IPC and SSH orchestration
 │   ├── proxy_state.rs      # persisted per-instance credential overrides
 │   ├── model_state.rs      # per-instance local/remote model routing
 │   ├── secret_store.rs     # pluggable secret backends (keychain/op/secret-tool/file)
@@ -43,6 +48,7 @@ coop/
 │   ├── ssh.rs              # interactive SSH launching
 │   ├── remote_command.rs   # injection-safe remote shell-command builder
 │   ├── cmd.rs              # host std::process::Command wrapper (redaction, sudo)
+│   ├── process_output.rs   # bounded concurrent capture + transient process groups
 │   ├── port_forward.rs     # ssh -L port forwards + state
 │   ├── signal.rs           # SIGINT/SIGTERM cooperative cancellation
 │   ├── paths.rs            # GuestPath / HostPath type split
@@ -56,8 +62,7 @@ coop/
 │   └── commands/           # one module per command domain (see below)
 ├── coop-proxy/             # separate binary crate: credential injection, policy, TLS, jail
 ├── scripts/guest/          # guest-image provisioning scripts (embedded at build)
-├── guest/init.sh           # guest first-boot init
-├── tests/                  # integration test scripts (see AGENTS.md "Before committing")
+├── tests/                  # integration test scripts (see docs/testing.md)
 ├── fuzz/                   # cargo-fuzz targets (own workspace)
 └── docs/                   # this tree
 ```
@@ -72,7 +77,7 @@ and `cargo test` select only the root `coop` package.
 
 The central abstraction is the `backend::VmBackend` trait — every VM operation
 (`setup`, `create_and_start`, `start_existing`, `stop`, `destroy_instance`,
-`resize_disk`, `commit_disk`, `status`, `stream_logs`, `ssh_target`, …) goes
+`resize_disk`, `commit_disk`, `status_named`, `stream_logs`, `ssh_target`, …) goes
 through it. Two implementations exist:
 
 - `FirecrackerBackend` — `#[cfg(not(target_os = "macos"))]`; delegates to
@@ -88,8 +93,8 @@ backends.)
 Everything above the trait is **backend-shared**: the entire "shared guest
 operations" surface in `backend.rs` (env/secret forwarding, agent bootstrap,
 Claude/Codex/Grok config injection, git-repo cloning), plus `workspace.rs`,
-`ssh.rs`, `config.rs`, and the `commands/` handlers. When you touch shared
-code, it must hold for **both** backends. Known intentional divergences:
+`ssh.rs`, `config.rs`, and the `commands/` handlers. Shared behavior applies
+to **both** backends. Known intentional divergences:
 
 | Aspect | Firecracker | Lima |
 |--------|-------------|------|
@@ -110,7 +115,10 @@ flags — this is a load-bearing design choice (see
   successful `stop` mint `StoppedInstance` only after confirming exit.
   `StoppedInstance` holds the per-instance operation lock through cleanup and
   stopped-only disk mutations. Lima only mints it for confirmed `Stopped`;
-  absent, broken, unknown, and failed probes stay distinct.
+  absent, broken, unknown, and failed probes stay distinct. A machine-resource
+  update consumes the stopped token because Lima validates it by booting the VM
+  and Firecracker may boot when `--start` is requested; the returned operation
+  guard keeps the lock without claiming the VM is still stopped.
 - **`FirecrackerVm<Configured>` / `FirecrackerVm<Running>`** (`vm.rs`) gate
   `start()`/`stop()` transitions at compile time.
 - **Setup preflight** rejects explicit inputs unsupported by the selected
@@ -141,8 +149,8 @@ shared SSH consumer continues through the same vsock target.
 An instance operation lock is held from the stopped-state probe through disk
 resize, commit, or restore. Start, stop, and destroy acquire the same bounded
 lock. Its file is a sibling of the instance directory, so directory removal
-does not replace the lock inode. Allocation releases its directory lock before
-any instance operation lock is acquired.
+does not replace the lock inode. Allocation reserves the new name’s provisioning lock without waiting before
+publishing the instance. It releases its directory lock before boot.
 
 ## Command dispatch
 
@@ -154,15 +162,17 @@ any instance operation lock is acquired.
    loading, or other setup side effects.
 4. Init tracing (→ **stderr**) and handle commands that must work **without** a
    loaded config — `Completions`, `Init`, `Update`, `Uninstall` — first.
-5. `config::CoopConfig::load`, then fire the update-notifier check.
+5. `config::CoopConfig::load`; on Linux, preflight Firecracker setup tools
+   before managed-storage repair. Non-setup commands prepare storage here.
+   Print the update notice; run its background check except during Linux setup.
 6. Construct `backend::PlatformBackend::new()`.
 7. `match` each `Commands` variant to a `commands::cmd_*` handler. Lifecycle
    handlers call `cfg.validate_and_warn()?` before VM work; query commands
    (`list`/`status`/`logs`) skip it.
 
 The `commands/` submodules own the domains: `lifecycle.rs` (up/start/shell/
-exec/stop/destroy/status/list/resize/commit/restore), `quickstart.rs`,
-`profiles.rs` (+ images), `agent.rs` (`coop agent update`),
+exec/stop/destroy/status/list/resize/commit/restore),
+`profiles.rs` (+ images), `agent.rs` (`coop agent update` / `status`),
 `model.rs` (`coop model`), `proxy.rs` (`coop proxy`), `github.rs`,
 `admin.rs` (init/validate/uninstall), and `json.rs` (machine-readable `--json` output types). `commands/mod.rs`
 re-exports the dispatch surface and holds cross-domain helpers
@@ -192,7 +202,7 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    allowlisted config files and a managed `settings.json`, and on first boot
    install the *delta* of marketplaces/plugins/MCP servers not already baked
    into the golden image.
-6. **Workspace** — `--workspace` copies via rsync; `--git-repo` clones inside
+6. **Workspace** — `coop up DIR` copies via rsync by default; `--git-repo` clones inside
    the guest; mounts are live on Lima and rsync'd on Firecracker. Persist
    `WorkspaceState`.
 7. **Creation hooks** — select a recipe before first boot and persist it in
@@ -200,12 +210,20 @@ The lifecycle is **setup → up/start → shell → stop → destroy**. A first 
    `post_create` in the guest home.
    Save successful completion atomically. Failures retain the VM and block agent
    launch; running `up` and stopped-instance restarts retry the pending hook under
-   the instance operation lock. Guest execution uses a private staged script,
+   the provisioning lock. The instance operation lock covers the initial state
+   read and the final liveness probe, recipe revalidation, and completion write;
+   it is released while the guest hook runs so stop and destroy can proceed.
+   A hook that succeeds but loses the VM or cannot save completion stays pending
+   and may run again on retry. Guest execution uses a private staged script,
    a PTY-bound supervisor, and a guest lock; cancellation terminates and reaps
    the supervised process group. Shell and exec remain available for recovery.
 8. **`post_start`** hook — runs after creation, workspace, and mount provisioning,
    with an SSH session prepared after bootstrap to include newly created proxy
    capability tokens. Hook command failures are warned, not fatal.
+
+A resize restart reuses the saved forwards and recorded agent boot choice. It
+skips guest-file installation and creation or post-start hooks; those remain
+part of ordinary `coop up` and `coop start` provisioning.
 
 Config, secrets, and workspace all cross the host→guest boundary here; the
 security-relevant details of each crossing are in
@@ -221,12 +239,14 @@ their character classes), so `validate()` only checks *environmental* facts
 (paths exist, binaries are present). Secrets are stored indirected as `cmd:`
 retrieval commands and resolved at VM-start by `resolve_cmd_value`.
 
-Per-instance runtime state is a set of JSON sidecar files under the instance
-dir: `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
+Per-instance runtime state lives in private sidecar files under the instance
+dir. JSON files include `instance.json`, `vm_config.json`, `workspace.json`, `forwards.json`,
 `guest_env.json`, `model.json`, `proxy.json`,
 `creation.json` (selected creation recipe, completion, and deferred
-startup hook; mode `0600`), plus
-the Firecracker `.pid`/`.socket`/`.log`/vsock files.
+startup hook). The durable `agent-boot-state` file (mode `0600`) records whether
+the current boot completed agent bootstrap; missing legacy state is treated as
+disabled for an automatic resize restart. Firecracker also keeps a durable
+`disk-growth-pending` intent and `.pid`/`.socket`/`.log`/vsock files.
 Allocation refuses an occupied instance path. If any instance directory has
 unreadable metadata, allocation stops because its network index cannot be
 trusted; existing healthy instances remain available through normal lookup.
@@ -237,8 +257,12 @@ trusted; existing healthy instances remain available through normal lookup.
 from the fixed `https://api.github.com/repos/trailofbits/coop/releases` source,
 validate the canonical release tag and exact GitHub identity of the platform
 tarball, `SHA256SUMS`, and optional `attestations.jsonl` before download, verify the checksum (mandatory), verify the Sigstore
-attestation via `gh` against that bundle, falling back to the attestations API
-when the release publishes no usable one (best-effort). Both paths pin the
+attestation via `gh` against that bundle, fetching a bundle anonymously from
+the attestations API by digest when the release publishes no usable one. The
+installer uses `jq` for API extraction and retains the authenticated API path
+when `jq` is absent. Both clients retain authenticated verification if the
+anonymous API transfer fails. Verification is skipped only when `gh` is absent or the
+explicit test policy disables it. Both verification paths pin the
 signer to `.github/workflows/release.yml` at the selected tag, require that
 source ref, and reject attestations generated on self-hosted runners. Then
 extract with path-escape-safe `tar` flags, and atomically `rename` the new
@@ -247,7 +271,7 @@ atomic; the pair is not a single transaction. Official builds cannot replace
 the metadata origin at runtime. A separately compiled test policy permits only
 a loopback fixture for the host-only updater integration test. A background notifier checks for
 new versions on a 24-hour interval (disabled in dev/CI/non-TTY). The full verification chain and
-its trust properties are documented in [`trust-model.md`](trust-model.md#coop-update-trust-chain).
+its trust properties are summarized in [`trust-model.md`](trust-model.md#coop-update-trust-chain).
 
 ## Guest image
 
@@ -263,22 +287,24 @@ netfilter modules; the resulting workarounds (iptables-legacy, static
 
 ## Architectural invariants
 
-Hold these when changing the code; the review agents check for their violation:
+These invariants describe the current architecture:
 
 1. **The VM is the isolation boundary.** The guest is untrusted from the host's
    view; guest-authored data must not escalate into host code execution or
    filesystem escape. See [`trust-model.md`](trust-model.md).
-2. **Backend selection is compile-time.** Don't add a runtime backend enum;
-   keep shared code correct for both Firecracker and Lima.
-3. **State-gated operations use probes and locks.** Route VM operations through
+2. **Backend selection is compile-time.** `PlatformBackend` resolves to
+   Firecracker or Lima at compile time; shared code supports both.
+3. **State-gated operations use probes and locks.** VM operations use
    `RunningInstance`/`StoppedInstance` and `boot_preflight`; the stopped token
    holds the operation lock until the disk mutation is complete.
-4. **Value invariants live in constructors.** Parse into a newtype at the
-   boundary; don't re-validate primitives downstream.
-5. **Secrets never touch argv or logs.** Env/`SendEnv`/stdin only; redact in
-   traces.
-6. **Remote commands are built with `RemoteCommand::arg`, host commands with
-   `Cmd::arg`** — no shell-string interpolation of tainted input.
+4. **Value invariants live in constructors.** Boundaries parse values into
+   newtypes, so downstream code receives values with established invariants.
+5. **Secrets use bounded transport and redacted diagnostics.** Env/`SendEnv`/stdin
+   carry most secrets; traces redact them. The macOS `security` and 1Password
+   `op` store commands are documented argv exceptions (see
+   [`trust-model.md`](trust-model.md#secrets-and-how-they-cross-into-the-guest)).
+6. **Remote commands use `RemoteCommand::arg`; host commands use `Cmd::arg`.**
+   Tainted input is not interpolated into shell command strings.
 7. **State is transparent JSON sidecars** written atomically
    (`fs_util::atomic_write_*`) without relaxing permissions.
 
@@ -290,6 +316,10 @@ The invocation-selected config may replace any identity with one exact absolute
 path for non-FHS layouts. An override never falls back; it retains the full
 root-owned, non-writable path-chain checks but intentionally does not claim
 package, hash, basename, or command-semantic identity.
-`setup_tap` resolves the complete set before its first probe or mutation. This
-policy is specific to `network.rs`; other host subprocess families retain their
-own launch contracts until migrated.
+`setup_tap` resolves the complete set before its first probe or mutation.
+Firecracker setup also uses the resolver for its fixed system-tool family:
+bootstrap tools are checked before storage changes or package installation,
+and the installed family is checked afterward, before artifact downloads and
+image construction. The privileged disk helper repeats filesystem-tool
+resolution at its elevated launch boundary. Other host subprocess families
+retain their own launch contracts.

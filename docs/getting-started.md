@@ -1,12 +1,19 @@
 # Getting Started
 
-coop runs Claude Code, Codex, and Grok Build inside isolated virtual machines. On Linux, it spins up Firecracker microVMs backed by KVM. On macOS, it uses Lima with Apple's Virtualization.framework. Each VM gets its own filesystem, network stack, and Docker daemon. Agent CLIs never touch your host.
+coop runs Claude Code, Codex, and Grok Build inside virtual machines. On
+Linux, it uses Firecracker microVMs backed by KVM; on macOS, it uses Lima with
+Apple's Virtualization.framework. Each VM has its own filesystem, network stack,
+and Docker daemon. Host resources remain accessible through features you choose,
+including [live mounts and file sync](workspaces.md),
+[direct credential forwarding](#agent-integration), and [host editors](editor.md).
+The optional [credential proxy](credential-proxy.md) keeps supported raw
+credentials on the host.
 
 ## Prerequisites
 
 **macOS (Lima backend)**
 
-- [Lima](https://github.com/lima-vm/lima) installed with `limactl` on your `PATH`
+- [Lima](https://github.com/lima-vm/lima) installed in a [supported system directory](backends.md#macos--lima)
   (`brew install lima`) — `coop setup` fails without it
 - Apple Silicon (arm64)
 - Rosetta 2 for x86_64 guests on Apple Silicon: `softwareupdate --install-rosetta`
@@ -15,9 +22,17 @@ coop runs Claude Code, Codex, and Grok Build inside isolated virtual machines. O
 
 - KVM access (`/dev/kvm` must exist and be writable by your user)
 - x86_64 or arm64 architecture (x86_64 is the primary test target; arm64 builds are available but untested)
-- `sudo` privileges (Firecracker uses jailer and TAP networking)
+- `sudo` privileges (coop uses privileged host operations for networking,
+  jail staging, and disk setup; the matching jailer drops the systemd-managed
+  Firecracker VMM to its own unprivileged UID/GID)
+- A running systemd system manager version 252 or newer and journal with trusted `systemd-run`,
+  `systemctl`, and `journalctl` executables for VM startup and logs
+- `setfacl` from the host ACL package and trusted `mount`/`umount` utilities
+  for jail staging and stopped-VM cleanup
+- A root-owned `/var/lib/coop` installation area for the verified Firecracker
+  and jailer pair; `coop setup` creates it with `sudo`
 - `curl`, `tar`, `e2fsprogs` (for `mkfs.ext4`, `resize2fs`)
-- Setup also checks for `setfacl` and `unsquashfs` on `PATH`, plus trusted resolved `ssh`, `scp`, and `rsync` clients. Automatic installation of missing tools requires `apt-get`; on non-FHS hosts, configure exact OpenSSH/rsync paths under `[ssh.host_tools]`. See [backend prerequisites](backends.md#prerequisites-1).
+- Setup also checks trusted system paths for `setfacl` and `unsquashfs`, plus resolved `ssh`, `scp`, and `rsync` clients. Automatic installation of missing tools requires a trusted system `apt-get`; on non-FHS hosts, configure exact OpenSSH/rsync paths under `[ssh.host_tools]`. See [backend prerequisites](backends.md#prerequisites-1).
 
 ## Install
 
@@ -46,9 +61,11 @@ gh attestation verify coop-<version>-<triple>.tar.gz --repo trailofbits/coop \
 ```
 
 Dropping `--bundle` makes `gh` fetch the attestation from the GitHub API
-instead, which it will only do when `gh` is logged in. `install.sh` and `coop
-update` use that API path themselves for releases published without a usable
-bundle.
+instead, which requires a GitHub login. For releases without a usable bundle,
+`coop update` fetches attestations anonymously by SHA-256 digest and verifies
+them locally with `--bundle`. `install.sh` does the same when `jq` is installed;
+without `jq` it retains the authenticated `gh` API path. Both clients also use
+that authenticated path if anonymous API access fails.
 Both paths require the release workflow at the selected tag (including its
 `v` prefix), with attestation generated on a GitHub-hosted runner. An older
 `gh` that does not support these flags fails verification; upgrade it before
@@ -141,6 +158,8 @@ upgrade/removal, or remove that entry and reinstall with `.#coop`.
 
 On macOS, the package includes Lima and the host command-line tools used by
 coop, so `nix run . -- setup` does not require a separate Homebrew install.
+The package embeds Lima's executable and helper paths at build time; changing
+runtime `PATH` cannot redirect Lima lookup.
 The Apple Silicon and Rosetta prerequisites above still apply. On Linux,
 install the [host prerequisites](#prerequisites) separately and keep them on
 `PATH`. VM images are created by `coop setup`.
@@ -199,7 +218,7 @@ steps.
 
 To share hook scripts or dotfiles with every VM, add
 [`[[guest_files]]`](configuration.md#guest-files) mappings. coop copies those
-files into writable guest locations on each boot, so tools can create their own
+files into writable guest locations on `coop up` and `coop start`, so tools can create their own
 configuration alongside them.
 
 For tools you want in every new VM, set a top-level
@@ -207,7 +226,7 @@ For tools you want in every new VM, set a top-level
 workspace is ready. Failed setup keeps the
 VM available for debugging and resumes when you repeat `coop up`.
 
-coop reads `~/.coop/config.toml` by default. Override the path with `--config`. If the file doesn't exist, coop falls back to built-in defaults. Run `coop init` to generate a starter config file.
+coop reads `~/.coop/config.toml` by default. Override the path with `--config`. If the file doesn't exist, coop falls back to built-in defaults, except that `coop uninstall` refuses to purge data when a custom `--config` path is missing. Pass `--keep-data` to remove only the binary. Run `coop init` to generate a starter config file.
 
 A minimal config (an empty file is valid; all fields have defaults):
 
@@ -223,13 +242,15 @@ mem_size_mib = 8192
 template_size_gib = 20
 ```
 
-All VM artifacts (kernel, rootfs images, instance disks) live under `~/.coop/`.
+VM artifacts (kernel, rootfs images, instance disks) live under `~/.coop/` by
+default. On Linux, the managed Firecracker and jailer binaries live under
+`/var/lib/coop/firecracker/`.
 
 The guest runs as an unprivileged user (`ubuntu`, uid 1000, by default) with `~/.local/bin` on `PATH` for every session. Override the username at setup with `coop setup --guest-user <name>`; see [Guest user](configuration.md#guest-user) for details.
 
 ### Agent integration
 
-Forward your API keys and GitHub credentials into the guest:
+For direct agent authentication and host config imports, use this example:
 
 ```toml
 github = "auto"
@@ -254,14 +275,18 @@ The `github` field controls how coop resolves a GitHub token for the guest:
 - `"off"` (default): disables GitHub auth forwarding
 - `"auto"`: checks `$GITHUB_TOKEN` env var first, falls back to `gh auth token` if unset
 - `"env"`: requires `GITHUB_TOKEN` in your environment
-- `"pat"`: forwards a per-repo fine-grained PAT recorded under `[github.pat."owner/repo"]`. GitHub enforces the token's scope server-side — see [GitHub auth](configuration.md#fine-grained-pat-github--pat) for the full reference.
+- `"pat"`: forwards only the PAT entry explicitly bound to this VM. The entry key is a label, not a guarantee of the token's GitHub scope. See [GitHub auth](configuration.md#fine-grained-pat-github--pat).
 
-GitHub auth is off by default. Set `github = "auto"` (or run `coop github setup-pat --repo owner/name` for a scoped PAT) to enable it. `coop up` offers to run the PAT wizard inline the first time you bring up a project backed by a GitHub repo without auth configured.
+GitHub auth is off by default. Set `github = "auto"` for global host-token forwarding, or run `coop github setup-pat --repo owner/name` and `coop github assign-pat --vm NAME --repo owner/name` for an explicit VM binding. On an interactive new VM, `coop up` offers to bind a suggested entry before boot; a Git origin is an unverified suggestion. Use `coop up --git-repo URL --pat-entry owner/name` for a headless private first-boot clone. Without a binding, PAT mode forwards no configured PAT.
 
 coop picks up `ANTHROPIC_API_KEY`, `XAI_API_KEY`, and, in the default Codex
 API-key mode, `OPENAI_API_KEY` from your environment automatically. Setting
 them explicitly under `claude.api_key`, `codex.api_key`, or `grok.api_key`
-also works, but environment variables are preferred.
+also works, but environment variables are preferred. To keep Anthropic or
+OpenAI credentials on the host, use the opt-in
+[credential proxy](credential-proxy.md). [Isolated Firecracker
+mode](firecracker-network-modes.md) requires the proxy for cloud access and
+suppresses direct credential forwarding.
 
 For Codex account or workspace access without OpenAI API billing, set
 `[codex] auth = "chatgpt"` and rebuild any old image with `coop setup
@@ -273,20 +298,36 @@ run `coop codex -- login --device-auth` once.
 
 ## First run
 
-In a hurry? From your project directory, `coop quickstart` runs setup, brings up
-an instance, and launches Claude Code in one command — building the default
-image only if it is missing and reconnecting to an existing instance when one is
-already running. The steps below walk through the same flow one command at a
-time and give you per-instance control. See the [`quickstart`
-reference](commands.md#quickstart) for details.
+Run `coop setup` once to build the default image. Then, from your project
+directory, run `coop up` and launch your agent with `coop codex`, `coop claude`,
+or `coop grok`. Later `coop up` calls reuse a running instance or restart a
+stopped one for that directory. The steps below explain each command and its
+options. When multiple VMs are running, use `coop list` to find the name and
+pass it to the agent command (for example, `coop codex <name>`); agent commands
+do not select a VM by the current directory.
 
 ### 1. Setup
 
-`coop setup` downloads the Firecracker binary and kernel (Linux) or configures Lima (macOS), then builds a template rootfs image. The template ships with base packages (git, curl, build-essential, Docker, and others), the GitHub CLI, Claude Code, and Codex.
+`coop setup` installs the verified Firecracker/jailer pair under `/var/lib/coop`
+and downloads the kernel (Linux), or configures Lima (macOS), then builds a
+template rootfs image. The template ships with base packages (git, curl,
+build-essential, Docker, and others), the GitHub CLI, Claude Code, Codex, and Grok Build.
 
 ```
 coop setup
 ```
+
+To install only Codex in a named image, then create a VM from it:
+
+```
+coop setup --image codex-dev --agent codex
+coop up . --image codex-dev
+coop codex
+```
+
+Repeat `--agent` to include more tools. Omit it to keep an existing image's
+agent set; use `--rebuild` when changing that set. See
+[images and profiles](images-and-profiles.md#choose-coding-agents).
 
 Install language toolchains into the template with `--profile`:
 
@@ -310,6 +351,9 @@ Skip confirmation prompts with `-y`:
 ```
 coop setup -y --profile python
 ```
+
+Setup otherwise defaults to no: empty input, end-of-file, and non-terminal
+stdin decline prompted actions. Use `--yes` explicitly in automation.
 
 Setup is idempotent. Rerunning with the same profiles skips completed work. Pass `--rebuild` to force a fresh template build.
 
@@ -352,7 +396,7 @@ Tune a project environment at startup (each flag is repeatable where it makes se
 ```
 coop up --forward-port 3000        # tunnel a guest port to the host
 coop up --env RUST_LOG=debug       # set a guest env var
-coop up --post-start "npm install" # run a command after every boot
+coop up --post-start "npm install" # run after up/start; resize skips hooks
 ```
 
 See the [command reference](commands.md) and [configuration reference](configuration.md) for the full behavior of `--forward-port`, `--env`, and `--post-start`.
@@ -415,10 +459,10 @@ During VM startup, coop writes `~/.claude/settings.json` in the guest with `defa
 coop claude --ask
 ```
 
-Pass extra arguments through to `claude`:
+Pass extra arguments through to `claude` by naming the instance:
 
 ```
-coop claude -- --model opus
+coop claude my-project -- --model opus
 ```
 
 **Launch Codex inside the VM:**
@@ -527,11 +571,16 @@ Destroy an instance (deletes its disk and resources):
 coop destroy my-project
 ```
 
-Remove everything, including all instances, images, kernel, and Firecracker binary:
+Remove all user data, including instances, images, kernel, and legacy
+Firecracker copies:
 
 ```
 coop destroy --all
 ```
+
+On Linux, the root-owned managed Firecracker/jailer pair remains because other
+users may share it. An administrator may remove its versioned directory after
+all dependent VMs are stopped.
 
 ## Named images
 
@@ -565,12 +614,12 @@ coop images --delete python-dev
 | Command | Description |
 |---------|-------------|
 | `coop validate` | Check config and prerequisites without changing anything |
-| `coop logs` | Stream VM serial console logs (`-f` to follow) |
-| `coop editor` | Open VS Code or Zed connected to the guest via SSH |
+| `coop logs` | Show VM console logs, including saved logs from a stopped Firecracker VM (`-f` follows a running VM) |
+| `coop editor` | Open VS Code/Zed over SSH, or a browser editor with `--web` |
 | `coop ssh-config` | Install a `coop-<name>` SSH alias for ad-hoc `ssh`/`scp`/`rsync` |
-| `coop resize --size +20` | Grow a stopped instance's disk by 20 GiB |
-| `coop resize --size 100` | Set a stopped instance's disk to 100 GiB |
-| `coop resize --mem 8192 --vcpus 4` | Change a stopped instance's memory and vCPUs |
+| `coop resize --size +20` | Grow an instance's disk by 20 GiB |
+| `coop resize --size 100` | Set an instance's disk to 100 GiB |
+| `coop resize --mem 8192 --vcpus 4` | Change an instance's memory and vCPUs |
 
 ## Further reading
 

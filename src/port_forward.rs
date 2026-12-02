@@ -19,6 +19,7 @@ use std::num::NonZeroU16;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -38,14 +39,8 @@ impl ForwardsState {
     pub fn save(&self, inst: &Instance) -> Result<()> {
         let path = inst.forwards_state_path();
         if self.forwards.is_empty() {
-            // Don't litter the instance dir with empty state.
-            if let Err(e) = crate::fs_util::remove_private_if_exists(&path) {
-                tracing::debug!(
-                    "Failed to remove empty forwards state {} (non-fatal): {e}",
-                    path.display()
-                );
-            }
-            return Ok(());
+            return crate::fs_util::remove_private_if_exists(&path)
+                .context("Failed to remove forwards.json");
         }
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize forwards state")?;
@@ -166,6 +161,7 @@ fn local_forward_args(
         args.push(spec.clone());
         specs.push(spec);
     }
+    args.push("--".into());
     args.push(target.addr());
     Ok((args, specs))
 }
@@ -219,13 +215,17 @@ pub fn spawn_ssh_forwards(
 
     tracing::info!("Establishing SSH port forwards: {}", spec_log.join(", "));
 
-    let output = target
-        .ssh_forward_command()?
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("Failed to launch ssh -L for port forwards")?;
+    let mut command = target.ssh_forward_command()?;
+    command.args(&args);
+    let output = crate::process_output::run_bounded(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 1024,
+            stderr_max: 16_384,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(30)),
+        },
+    )
+    .context("Failed to launch bounded ssh -L setup for port forwards")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -262,7 +262,7 @@ pub fn teardown_ssh_forwards(inst: &Instance, target: &SshTarget) {
             "ControlPath={}",
             crate::openssh::config_path(&control_path, "SSH forward control socket path")?
         );
-        ssh.args(["-O", "exit", "-o", &control_arg, &target.addr()])
+        ssh.args(["-O", "exit", "-o", &control_arg, "--", &target.addr()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -341,6 +341,16 @@ mod tests {
     }
 
     #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = fixture_instance(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.forwards_state_path()).unwrap();
+
+        let error = ForwardsState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("forwards.json"));
+    }
+
+    #[test]
     fn collision_check_passes_when_ports_free() {
         let forwards = vec![pf(3000, 10001), pf(4000, 10002)];
         let mut probed = Vec::new();
@@ -398,8 +408,13 @@ mod tests {
         assert!(command.contains(&"ClearAllForwardings=no".to_string()));
         assert_eq!(specs, ["127.0.0.1:10001:127.0.0.1:3000"]);
         assert_eq!(
-            &command[command.len() - 3..],
-            ["-L", "127.0.0.1:10001:127.0.0.1:3000", "ubuntu@127.0.0.1",]
+            &command[command.len() - 4..],
+            [
+                "-L",
+                "127.0.0.1:10001:127.0.0.1:3000",
+                "--",
+                "ubuntu@127.0.0.1",
+            ]
         );
     }
 

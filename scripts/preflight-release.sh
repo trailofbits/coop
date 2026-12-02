@@ -3,17 +3,14 @@ set -euo pipefail
 
 # Release preflight for coop.
 #
-# Runs every check that gates a release from one machine, mirroring the CI
-# jobs (fmt, clippy, test, deny, the lightweight integration scripts) so a
-# doomed tag is never pushed, and adds the checks CI does not perform:
-#   - Cargo.toml / Cargo.lock / CHANGELOG / git-tag version agreement
+# Run the release checks before tagging:
+#   - committed Cargo.lock resolution and Cargo.toml / Cargo.lock /
+#     CHANGELOG / git-tag version agreement
 #   - release builds of all three target binaries (CI builds only the native
 #     target; a cross-compile break otherwise first surfaces on the tag, which
 #     burns the version under immutable releases)
 #   - formal verification (kani), and opt-in mutation testing and fuzzing
-#   - the cross-platform VM integration suite, driven over SSH the same way
-#     tests/run-integration.sh does (these need Firecracker/Lima hardware and
-#     cannot run in GitHub-hosted CI)
+#   - the cross-platform VM integration suite on Firecracker and Lima
 #
 # The full integration suite runs on THIS machine (one platform) plus one
 # remote host you specify for the other platform.
@@ -29,7 +26,8 @@ set -euo pipefail
 #   --fuzz               Build and briefly run every fuzz target (needs nightly).
 #   --install-targets    rustup target add any missing release targets (the
 #                        cross-linker tools must already be installed).
-#   --quick              Skip the slow gates: full integration, mutants, fuzz.
+#   --quick              Skip full VM integration. --mutants and --fuzz still run
+#                        when explicitly requested.
 #   -h, --help           Show this help.
 #
 # Environment:
@@ -101,6 +99,10 @@ check_worktree() {
     warn "Untracked files present — confirm they are not meant for the release"
   fi
   return "$dirty"
+}
+
+check_lockfile() {
+  cargo metadata --locked --format-version 1 >/dev/null
 }
 
 check_versions() {
@@ -194,7 +196,12 @@ run_mutants() {
   lasttag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
   if [[ -n "$lasttag" ]]; then
     printf 'Mutating src/*.rs lines changed since %s\n' "$lasttag"
-    cargo mutants --in-diff <(git diff "$lasttag" -- 'src/*.rs') -- --lib
+    (
+      diff_file="$(mktemp)" || exit 1
+      trap 'rm -f -- "$diff_file"' EXIT
+      git diff "refs/tags/$lasttag" -- 'src/*.rs' >"$diff_file" || exit 1
+      cargo mutants --in-diff "$diff_file" -- --lib
+    )
   else
     printf 'No prior tag found; mutating the logic-dense modules\n'
     cargo mutants \
@@ -214,10 +221,10 @@ run_fuzz() {
     warn "cargo-fuzz not installed — fuzzing skipped (cargo install cargo-fuzz --locked)"
     return 0
   fi
-  cargo +nightly fuzz build
+  cargo +nightly fuzz build || return 1
   local target
   for target in parse_repo_slug config_load; do
-    cargo +nightly fuzz run "$target" -- -max_total_time="${FUZZ_SECONDS:-30}"
+    cargo +nightly fuzz run "$target" -- -max_total_time="${FUZZ_SECONDS:-30}" || return 1
   done
 }
 
@@ -387,6 +394,13 @@ prompt_for_remote() {
 # ── Run ──────────────────────────────────────────────────────────
 
 step "Working tree clean" check_worktree
+section "Cargo.lock consistency"
+if check_lockfile; then
+  printf 'PASS: Cargo.lock consistency\n'
+else
+  printf 'FAIL: Cargo.lock consistency — refresh and commit Cargo.lock before preflight.\n'
+  exit 1
+fi
 step "Version consistency" check_versions
 step "Format (cargo fmt --check)" cargo fmt -- --check
 step "Clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -400,8 +414,7 @@ step "Release preflight regression tests" python3 tests/test-preflight-release.p
 step "Integration — bridge isolation" run_bridge_isolation
 step "Integration — proxy reverse forwarding" run_proxy_forward
 step "Integration — installer provenance" ./tests/integration-install.sh
-step "Integration — coop update" ./tests/integration-update.sh
-step "Integration — coop uninstall" ./tests/integration-uninstall.sh
+step "Integration — update/uninstall policies and release smoke" ./tests/run-policy-integration.sh
 step "Formal verification (kani)" run_kani
 
 if [[ "$RUN_MUTANTS" == 1 ]]; then

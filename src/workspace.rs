@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::DirBuilderExt as _;
@@ -180,59 +181,59 @@ pub(crate) fn default_workspace_path() -> GuestPath {
     GuestPath::absolute(GUEST_WORKSPACE).expect("GUEST_WORKSPACE constant is absolute")
 }
 
-/// Which project-mount policy applies when assembling a start-time mount
-/// set. Only the workspace-collision message differs between rules; every
-/// rule also enforces guest-path uniqueness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkspaceMountRule {
-    /// `coop up --copy`: the project occupies `/workspace` via copy, so an
-    /// extra mount targeting `/workspace` collides.
-    CopyProject,
-    /// `coop up --git-repo`: the clone occupies `/workspace`.
-    GitRepoClone,
-    /// The project is itself mounted at `/workspace` (`coop up --mount`), or
-    /// there is no project mount (`coop quickstart`). `/workspace` is either
-    /// legitimately in use or absent, so only uniqueness applies (a second
-    /// `/workspace` mount is still caught, as a duplicate guest path).
-    ProjectMountedOrNone,
-}
-
 /// A start-time mount set that has passed collection-level validation: no
-/// two mounts target the same guest path, and — per [`WorkspaceMountRule`]
-/// — no extra mount collides with the project's `/workspace`.
-///
-/// [`Self::assemble`] is the single place these invariants are enforced, so
-/// no lifecycle path (`up --copy`, `up --mount`, `up --git-repo`,
-/// `quickstart`) can build a mount set and forget to check it.
+/// two mounts target the same guest path, and no extra mount collides with a
+/// copied or cloned project's `/workspace`.
 #[derive(Debug)]
 pub(crate) struct ValidatedMounts(Vec<Mount>);
 
 impl ValidatedMounts {
-    /// Validate an assembled mount set under `rule`. `mounts` is the final
-    /// set (project mount already inserted for `--mount`, extra mounts
-    /// appended), so the checks see exactly what boot will use.
-    pub(crate) fn assemble(rule: WorkspaceMountRule, mounts: Vec<Mount>) -> Result<Self> {
-        let collision_message = match rule {
-            WorkspaceMountRule::CopyProject => Some(
-                "`coop up --copy` already uses /workspace for the project. \
-                 Give --extra-mount an explicit non-/workspace guest path, or use \
-                 `coop up --mount` to mount the project itself.",
-            ),
-            WorkspaceMountRule::GitRepoClone => Some(
-                "`coop up --git-repo` clones into /workspace. \
-                 Give --extra-mount an explicit non-/workspace guest path.",
-            ),
-            WorkspaceMountRule::ProjectMountedOrNone => None,
-        };
-        if let Some(message) = collision_message {
-            let workspace_path = default_workspace_path().to_string();
-            if mounts
-                .iter()
-                .any(|mount| mount.guest_path.to_string() == workspace_path)
-            {
-                bail!("{message}");
-            }
+    /// Extra mounts for a project copied into `/workspace`.
+    pub(crate) fn copied_project(extra_mounts: Vec<Mount>) -> Result<Self> {
+        Self::with_reserved_workspace(
+            extra_mounts,
+            "`coop up --copy` already uses /workspace for the project. \
+             Give --extra-mount an explicit non-/workspace guest path, or use \
+             `coop up --mount` to mount the project itself.",
+        )
+    }
+
+    /// Extra mounts for a repository cloned into `/workspace`.
+    pub(crate) fn git_repo_clone(extra_mounts: Vec<Mount>) -> Result<Self> {
+        Self::with_reserved_workspace(
+            extra_mounts,
+            "`coop up --git-repo` clones into /workspace. \
+             Give --extra-mount an explicit non-/workspace guest path.",
+        )
+    }
+
+    /// Include the project mount at `/workspace` before validating extras.
+    pub(crate) fn mounted_project(
+        project_dir: &Path,
+        mut extra_mounts: Vec<Mount>,
+    ) -> Result<Self> {
+        extra_mounts.insert(
+            0,
+            Mount {
+                host_path: project_dir.to_path_buf(),
+                guest_path: default_workspace_path(),
+            },
+        );
+        Self::unique(extra_mounts)
+    }
+
+    fn with_reserved_workspace(extra_mounts: Vec<Mount>, message: &str) -> Result<Self> {
+        let workspace_path = default_workspace_path();
+        if extra_mounts
+            .iter()
+            .any(|mount| mount.guest_path == workspace_path)
+        {
+            bail!("{message}");
         }
+        Self::unique(extra_mounts)
+    }
+
+    fn unique(mounts: Vec<Mount>) -> Result<Self> {
         crate::config::validate_unique_guest_paths(&mounts)?;
         Ok(Self(mounts))
     }
@@ -361,7 +362,9 @@ pub fn sync_mount_contents(
             RemoteCommand::new()
                 .literal("sudo mkdir -p ")
                 .arg(guest)
-                .literal(" && sudo chown ubuntu:ubuntu ")
+                .literal(" && sudo chown -- ")
+                .arg(format!("{}:", target.user()))
+                .literal(" ")
                 .arg(guest),
         )?;
 
@@ -375,7 +378,7 @@ pub fn sync_mount_contents(
 /// Persist mount metadata to `workspace.json`.
 ///
 /// Records the first mount's host path as the canonical workspace so
-/// that `push`/`pull` and PAT slug detection (`detect_instance_repo`)
+/// that `push`/`pull` and an unverified Git-origin suggestion
 /// work on follow-up commands. Used by `sync_mounts` after a Firecracker
 /// rsync, and directly on Lima where mounts are live (no sync step).
 pub fn record_mount_state(inst: &Instance, mounts: &[crate::config::Mount]) -> Result<()> {
@@ -438,7 +441,7 @@ pub fn write_ssh_config(running: &RunningInstance) -> Result<()> {
     let inst = running.instance();
     let target = running.target();
 
-    update_ssh_config(target, inst)?;
+    update_ssh_config(target, inst, MissingAlias::Install)?;
 
     let host = ssh_config_host(inst);
     let block = ssh_config_block(target, inst)?;
@@ -465,22 +468,12 @@ pub fn write_ssh_config(running: &RunningInstance) -> Result<()> {
 /// the forwarded port changes (Firecracker ports are stable, so this is a
 /// no-op rewrite there).
 pub fn refresh_ssh_config_if_present(target: &SshTarget, inst: &Instance) -> Result<()> {
-    let ssh_config = ssh_config_path()?;
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(&ssh_config).context("Failed to read ~/.ssh/config")?;
-    if !marker_block_present(&content, &ssh_config_host(inst)) {
-        return Ok(());
-    }
-
-    update_ssh_config(target, inst)
+    update_ssh_config(target, inst, MissingAlias::Ignore)
 }
 
 /// Whether `~/.ssh/config` content already holds a coop block for `host`.
 fn marker_block_present(content: &str, host: &str) -> bool {
-    let marker = format!("{MARKER_PREFIX} {host}");
+    let marker = format!("{MARKER_PREFIX}{host}");
     content.lines().any(|line| line.trim() == marker)
 }
 
@@ -489,24 +482,8 @@ pub fn remove_all_ssh_config() -> Result<()> {
     remove_all_ssh_config_at(&ssh_config_path()?)
 }
 
-/// Strip every coop marker block from `ssh_config`, rewriting it only when
-/// something was removed. A missing file is a no-op. Split from the public
-/// entry point so the read/clean/gated-write logic is testable against a
-/// temp path without mutating the process's `$HOME`.
-fn remove_all_ssh_config_at(ssh_config: &Path) -> Result<()> {
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(ssh_config).context("Failed to read ~/.ssh/config")?;
-
-    let cleaned = remove_marker_blocks(&content);
-    if cleaned.len() != content.len() {
-        atomic_write(ssh_config, &cleaned).context("Failed to write ~/.ssh/config")?;
-        tracing::info!("Removed coop SSH config blocks");
-    }
-
-    Ok(())
+fn remove_all_ssh_config_at(path: &Path) -> Result<()> {
+    edit_ssh_config(path, |existing| Ok(remove_ssh_blocks(existing, None)))
 }
 
 /// Remove SSH config block for a specific instance.
@@ -514,25 +491,11 @@ pub fn remove_ssh_config(inst: &Instance) -> Result<()> {
     remove_ssh_config_at(&ssh_config_path()?, inst)
 }
 
-/// Strip the coop marker block for `inst` from `ssh_config`, rewriting it
-/// only when that block was present. A missing file is a no-op. Split from
-/// the public entry point for the same reason as
-/// [`remove_all_ssh_config_at`].
-fn remove_ssh_config_at(ssh_config: &Path, inst: &Instance) -> Result<()> {
-    if !ssh_config.exists() {
-        return Ok(());
-    }
-
-    let content = fs::read_to_string(ssh_config).context("Failed to read ~/.ssh/config")?;
-    let host_name = ssh_config_host(inst);
-
-    let cleaned = remove_named_marker_block(&content, &host_name);
-    if cleaned.len() != content.len() {
-        atomic_write(ssh_config, &cleaned).context("Failed to write ~/.ssh/config")?;
-        tracing::info!("Removed SSH config block for instance '{}'", inst.name);
-    }
-
-    Ok(())
+fn remove_ssh_config_at(path: &Path, inst: &Instance) -> Result<()> {
+    let host = ssh_config_host(inst);
+    edit_ssh_config(path, |existing| {
+        Ok(remove_ssh_blocks(existing, Some(&host)))
+    })
 }
 
 // ── Transport: rsync ──────────────────────────────────────────
@@ -554,6 +517,15 @@ fn rsync_base_args(target: &SshTarget, exclude_git: bool) -> Result<Vec<String>>
         args.push(format!("--exclude={exc}"));
     }
     Ok(args)
+}
+
+fn rsync_local_operand(path: &Path) -> Result<OsString> {
+    // A colon before the first slash selects a remote rsync endpoint.
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Failed to resolve local rsync path {}", path.display()))?;
+    let mut operand = absolute.into_os_string();
+    operand.push("/");
+    Ok(operand)
 }
 
 pub(crate) fn rsync_push(
@@ -593,11 +565,11 @@ fn rsync_to_guest(
     if matches!(mode, SyncMode::Mirror) {
         args.push("--delete".to_string());
     }
-    args.push(format!("{}/", source.display()));
-    args.push(format!("{}:{guest_path}/", target.addr()));
-
     let status = command
-        .args(&args)
+        .args(args)
+        .arg("--")
+        .arg(rsync_local_operand(source)?)
+        .arg(format!("{}:{guest_path}/", target.addr()))
         .status()
         .context("Failed to run rsync")?;
 
@@ -614,17 +586,20 @@ fn rsync_pull(
     operation: &PullOperation,
 ) -> Result<()> {
     require_guest_rsync(target)?;
-    let mut args = rsync_pull_args(target)?;
-    args.push(format!("{}:{guest_path}/", target.addr()));
+    let args = rsync_pull_args(target)?;
     // A compromised guest controls the remote rsync sender. Stage its file
     // list away from the destination, then apply the Git-metadata exclusion
     // again with the trusted host rsync during installation.
     let mut staging = operation.staging()?;
-    args.push(format!("{}/", staging.path()?.display()));
 
     let result = (|| {
         let mut command = locked_rsync_command(target, &args, operation)?;
-        let status = command.status().context("Failed to run rsync")?;
+        let status = command
+            .arg("--")
+            .arg(format!("{}:{guest_path}/", target.addr()))
+            .arg(rsync_local_operand(staging.path()?)?)
+            .status()
+            .context("Failed to run rsync")?;
 
         if !status.success() {
             bail!("rsync pull failed");
@@ -642,7 +617,7 @@ fn rsync_pull_args(target: &SshTarget) -> Result<Vec<String>> {
 
 fn locked_rsync_command(
     target: &SshTarget,
-    args: &[String],
+    args: &[impl AsRef<OsStr>],
     operation: &PullOperation,
 ) -> Result<Command> {
     let mut command = target.rsync_command()?;
@@ -657,7 +632,7 @@ fn install_staged_pull(
     dest: &Path,
     operation: &PullOperation,
 ) -> Result<()> {
-    let args = install_staged_pull_args(source, dest);
+    let args = install_staged_pull_args(source, dest)?;
     let mut command = locked_rsync_command(target, &args, operation)?;
     let status = command.status().context("Failed to install staged pull")?;
 
@@ -667,13 +642,14 @@ fn install_staged_pull(
     Ok(())
 }
 
-fn install_staged_pull_args(source: &Path, dest: &Path) -> Vec<String> {
-    vec![
-        "-a".to_string(),
-        format!("--exclude={GIT_EXCLUDE}"),
-        format!("{}/", source.display()),
-        format!("{}/", dest.display()),
-    ]
+fn install_staged_pull_args(source: &Path, dest: &Path) -> Result<Vec<OsString>> {
+    Ok(vec![
+        "-a".into(),
+        format!("--exclude={GIT_EXCLUDE}").into(),
+        "--".into(),
+        rsync_local_operand(source)?,
+        rsync_local_operand(dest)?,
+    ])
 }
 
 // ── Helpers ───────────────────────────────────────────────────
@@ -920,6 +896,7 @@ fn check_guest_dirty(target: &SshTarget, guest_path: &GuestPath) -> Result<()> {
 
     let output = target
         .ssh_command()?
+        .arg("--")
         .arg(target.addr())
         .arg(check_cmd.into_string())
         .output()
@@ -970,15 +947,7 @@ fn pull_destination_is_nonempty(dest: &Path) -> Result<bool> {
 
 // ── SSH config / VS Code ──────────────────────────────────────
 
-/// Write content to a file atomically via temp file + rename.
-///
-/// Delegates to `fs_util::atomic_write_ssh` which preserves
-/// permissions from the original file (defaults to 0o600).
-fn atomic_write(path: &Path, content: &str) -> Result<()> {
-    crate::fs_util::atomic_write_ssh(path, content)
-}
-
-const MARKER_PREFIX: &str = "# coop START";
+const MARKER_PREFIX: &str = "# coop START ";
 const MARKER_END: &str = "# coop END";
 
 fn ssh_config_host(inst: &Instance) -> String {
@@ -995,7 +964,7 @@ fn ssh_config_block(target: &SshTarget, inst: &Instance) -> Result<String> {
     let host = ssh_config_host(inst);
     let transport = target.ssh_config_transport()?;
     Ok(format!(
-        "{MARKER_PREFIX} {host}\n\
+        "{MARKER_PREFIX}{host}\n\
          Host {host}\n\
          {transport}\
          \x20   User {}\n\
@@ -1008,94 +977,88 @@ fn ssh_config_block(target: &SshTarget, inst: &Instance) -> Result<String> {
          \x20   LogLevel ERROR\n\
          {MARKER_END}",
         target.user(),
-        target.key_path().display(),
+        crate::openssh::config_path(target.key_path(), "SSH alias identity path")?,
     ))
 }
 
-fn update_ssh_config(target: &SshTarget, inst: &Instance) -> Result<()> {
-    let ssh_config = ssh_config_path()?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingAlias {
+    Install,
+    Ignore,
+}
 
-    if let Some(parent) = ssh_config.parent() {
+fn update_ssh_config(target: &SshTarget, inst: &Instance, missing: MissingAlias) -> Result<()> {
+    let path = ssh_config_path()?;
+    if missing == MissingAlias::Install
+        && let Some(parent) = path.parent()
+    {
         fs::create_dir_all(parent).context("Failed to create ~/.ssh directory")?;
     }
-
-    let block = ssh_config_block(target, inst)?;
     let host = ssh_config_host(inst);
+    edit_ssh_config(&path, |existing| {
+        if missing == MissingAlias::Ignore && !marker_block_present(existing, &host) {
+            return Ok(existing.to_string());
+        }
+        let mut updated = remove_ssh_blocks(existing, Some(&host));
+        if marker_block_present(&updated, &host) {
+            bail!("Incomplete SSH config block for {host}; repair its markers in ~/.ssh/config");
+        }
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&ssh_config_block(target, inst)?);
+        updated.push('\n');
+        Ok(updated)
+    })
+}
 
-    let existing = if ssh_config.exists() {
-        fs::read_to_string(&ssh_config).context("Failed to read ~/.ssh/config")?
-    } else {
-        String::new()
+fn edit_ssh_config(path: &Path, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+    let directory = path
+        .parent()
+        .context("SSH config has no parent directory")?;
+    if !directory.try_exists()? {
+        return Ok(());
+    }
+    // Renaming the config replaces its inode. The directory lock serializes
+    // coop writers for every instance, including refresh and uninstall.
+    let _lock =
+        crate::fs_util::lock_existing_dir_bounded(directory, std::time::Duration::from_secs(30))?;
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("Failed to read ~/.ssh/config"),
     };
-
-    let cleaned = remove_named_marker_block(&existing, &host);
-    let new_content = if cleaned.is_empty() {
-        format!("{block}\n")
-    } else {
-        format!("{cleaned}\n{block}\n")
-    };
-
-    atomic_write(&ssh_config, &new_content).context("Failed to write ~/.ssh/config")?;
-
-    tracing::info!("Updated SSH config at {}", ssh_config.display());
+    let updated = edit(&existing)?;
+    if updated != existing {
+        crate::fs_util::atomic_write_ssh(path, &updated)
+            .context("Failed to write ~/.ssh/config")?;
+    }
     Ok(())
 }
 
-/// Remove all coop marker blocks from SSH config.
-fn remove_marker_blocks(content: &str) -> String {
-    let mut result = String::new();
-    let mut in_block = false;
-
-    for line in content.lines() {
-        if line.trim().starts_with(MARKER_PREFIX) {
-            in_block = true;
+/// Remove complete coop blocks and preserve all other bytes of the user's SSH config.
+fn remove_ssh_blocks(content: &str, host: Option<&str>) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut block_start = None;
+    for line in content.split_inclusive('\n') {
+        let marker = line.trim();
+        if let Some(block_host) = marker.strip_prefix(MARKER_PREFIX)
+            && let Some(name) = block_host.strip_prefix("coop-")
+            && crate::config::InstanceName::new(name).is_ok()
+        {
+            // A new opener leaves an earlier unterminated block untouched.
+            block_start = host
+                .is_none_or(|target| target == block_host)
+                .then_some(result.len());
+        } else if marker == MARKER_END
+            && let Some(start) = block_start.take()
+        {
+            result.truncate(start);
             continue;
         }
-        if line.trim() == MARKER_END {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            result.push_str(line);
-            result.push('\n');
-        }
+        result.push_str(line);
     }
-
-    let trimmed = result.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
-    }
-}
-
-/// Remove the marker block for a specific instance host name.
-fn remove_named_marker_block(content: &str, host: &str) -> String {
-    let target_marker = format!("{MARKER_PREFIX} {host}");
-    let mut result = String::new();
-    let mut in_block = false;
-
-    for line in content.lines() {
-        if line.trim() == target_marker {
-            in_block = true;
-            continue;
-        }
-        if in_block && line.trim() == MARKER_END {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            result.push_str(line);
-            result.push('\n');
-        }
-    }
-
-    let trimmed = result.trim_end_matches('\n');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\n")
-    }
+    result
 }
 
 const CODE_INSTALL_HINT: &str =
@@ -1241,7 +1204,11 @@ fn launch_editor(
             strategy.cmd,
             strategy.args.join(" ")
         );
-        match Command::new(&strategy.cmd).args(&strategy.args).status() {
+        match Command::new(&strategy.cmd)
+            .args(&strategy.args)
+            .stdin(std::process::Stdio::inherit())
+            .status()
+        {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => {
                 tracing::debug!("{} exited with {status}", strategy.name);
@@ -1459,9 +1426,10 @@ mod tests {
             let copied = read_args();
             assert!(!copied.iter().any(|arg| arg == "--delete"));
             assert_eq!(
-                &copied[..copied.len() - 2],
+                &copied[..copied.len() - 3],
                 rsync_base_args(&target, exclude_git).unwrap()
             );
+            assert_eq!(copied[copied.len() - 3], "--");
             rsync_push(&target, &source, &default_workspace_path(), exclude_git).unwrap();
             let mirrored = read_args();
             assert!(mirrored.iter().any(|arg| arg == "--delete"));
@@ -1809,53 +1777,112 @@ mod tests {
     }
 
     #[test]
+    fn rsync_local_operands_keep_special_relative_names_local() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::env::current_dir().unwrap();
+        for name in [
+            OsStr::new("-workspace"),
+            OsStr::new("host:workspace"),
+            OsStr::new("workspace with spaces"),
+            OsStr::from_bytes(b"workspace-\xff"),
+        ] {
+            let operand = rsync_local_operand(Path::new(name)).unwrap();
+            assert_eq!(operand, cwd.join(name).join("").into_os_string());
+        }
+        assert_eq!(
+            rsync_local_operand(Path::new("/already/absolute")).unwrap(),
+            "/already/absolute/"
+        );
+        assert_eq!(
+            rsync_local_operand(Path::new("/already/link/../workspace")).unwrap(),
+            "/already/link/../workspace/"
+        );
+        assert!(rsync_local_operand(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn staged_pull_operands_follow_rsync_option_terminator() {
+        let args = install_staged_pull_args(Path::new("-source"), Path::new("host:dest")).unwrap();
+        let boundary = args.iter().position(|arg| arg == "--").unwrap();
+        assert_eq!(args.len() - boundary, 3);
+        assert!(args[..boundary].iter().any(|arg| arg == "-a"));
+        assert!(
+            args[..boundary]
+                .iter()
+                .any(|arg| arg == "--exclude=.[gG][iI][tT]")
+        );
+        assert_eq!(
+            args[boundary + 1],
+            rsync_local_operand(Path::new("-source")).unwrap()
+        );
+        assert_eq!(
+            args[boundary + 2],
+            rsync_local_operand(Path::new("host:dest")).unwrap()
+        );
+        assert!(install_staged_pull_args(Path::new(""), Path::new("dest")).is_err());
+        assert!(install_staged_pull_args(Path::new("source"), Path::new("")).is_err());
+    }
+
+    #[test]
     fn git_repo_rejects_extra_mount_at_workspace() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let data = tmp.path().join("data");
         std::fs::create_dir(&data).expect("data");
         let mounts = vec![Mount::parse(data.to_str().unwrap()).expect("mount")];
 
-        let err = ValidatedMounts::assemble(WorkspaceMountRule::GitRepoClone, mounts)
-            .expect_err("expected /workspace collision");
+        let err =
+            ValidatedMounts::git_repo_clone(mounts).expect_err("expected /workspace collision");
         assert!(format!("{err}").contains("/workspace"));
     }
 
     #[test]
-    fn project_mounted_rule_allows_workspace_mount() {
+    fn mounted_project_includes_workspace_mount() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let data = tmp.path().join("proj");
         std::fs::create_dir(&data).expect("data");
-        // A project legitimately mounted at /workspace (coop up --mount) is
-        // fine; the ProjectMountedOrNone rule skips the collision check.
-        let mounts = vec![Mount::parse(data.to_str().unwrap()).expect("mount")];
-        let validated =
-            ValidatedMounts::assemble(WorkspaceMountRule::ProjectMountedOrNone, mounts.clone())
-                .expect("workspace mount allowed under ProjectMountedOrNone");
-        assert_eq!(validated.into_vec().len(), 1);
+        let mounts = ValidatedMounts::mounted_project(&data, Vec::new())
+            .expect("project mount is valid")
+            .into_vec();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].host_path, data);
+        assert_eq!(mounts[0].guest_path, default_workspace_path());
     }
 
     #[test]
-    fn assemble_rejects_duplicate_guest_paths_under_every_rule() {
+    fn mounted_project_rejects_extra_workspace_mount() {
+        let tmp = crate::test_support::private_tempdir().expect("tempdir");
+        let project = tmp.path().join("proj");
+        let extra = tmp.path().join("extra");
+        std::fs::create_dir(&project).expect("project");
+        std::fs::create_dir(&extra).expect("extra");
+        let mounts = vec![Mount::parse(extra.to_str().unwrap()).expect("extra mount")];
+        let err = ValidatedMounts::mounted_project(&project, mounts)
+            .expect_err("duplicate workspace mount");
+        assert!(format!("{err}").contains("Duplicate mount guest path"));
+    }
+
+    #[test]
+    fn constructors_reject_duplicate_guest_paths() {
         let tmp = crate::test_support::private_tempdir().expect("tempdir");
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
         std::fs::create_dir(&a).expect("a");
         std::fs::create_dir(&b).expect("b");
         // Two distinct hosts, same guest path — a duplicate the uniqueness
-        // check must catch regardless of the workspace rule (this is the
-        // invariant quickstart previously skipped).
+        // check must catch regardless of the workspace rule.
         let dup = || {
             vec![
                 Mount::parse(&format!("{}:/data", a.to_str().unwrap())).expect("a"),
                 Mount::parse(&format!("{}:/data", b.to_str().unwrap())).expect("b"),
             ]
         };
-        for rule in [
-            WorkspaceMountRule::CopyProject,
-            WorkspaceMountRule::GitRepoClone,
-            WorkspaceMountRule::ProjectMountedOrNone,
+        for result in [
+            ValidatedMounts::copied_project(dup()),
+            ValidatedMounts::git_repo_clone(dup()),
+            ValidatedMounts::mounted_project(&a, dup()),
         ] {
-            let err = ValidatedMounts::assemble(rule, dup()).expect_err("duplicate guest path");
+            let err = result.expect_err("duplicate guest path");
             assert!(format!("{err}").contains("Duplicate mount guest path"));
         }
     }
@@ -2104,7 +2131,7 @@ Host coop-1\n\
     HostName 172.16.0.3\n\
 # coop END\n";
 
-        let result = remove_marker_blocks(input);
+        let result = remove_ssh_blocks(input, None);
         assert!(!result.contains("coop-0"));
         assert!(!result.contains("coop-1"));
         assert!(result.contains("Host other"));
@@ -2123,7 +2150,7 @@ Host coop-b\n\
     HostName 172.16.0.3\n\
 # coop END\n";
 
-        let result = remove_named_marker_block(input, "coop-a");
+        let result = remove_ssh_blocks(input, Some("coop-a"));
         assert!(!result.contains("coop-a"));
         assert!(result.contains("coop-b"));
         assert!(result.contains("172.16.0.3"));
@@ -2132,7 +2159,7 @@ Host coop-b\n\
     #[test]
     fn remove_named_block_noop_when_missing() {
         let input = "Host something\n    HostName 1.2.3.4\n";
-        let result = remove_named_marker_block(input, "coop-x");
+        let result = remove_ssh_blocks(input, Some("coop-x"));
         assert_eq!(result, input);
     }
 
@@ -2230,17 +2257,12 @@ Host coop-0\n\
     HostName 172.16.0.2\n\
 # coop END\n";
 
-        let result = remove_marker_blocks(input);
+        let result = remove_ssh_blocks(input, None);
         assert!(result.is_empty());
     }
 
     #[test]
     fn remove_named_marker_block_removes_only_the_named_block() {
-        // `before`, `after`, and a second coop block bracket the target so the
-        // END-detection guard (`in_block && line == MARKER_END`) is exercised
-        // both inside and outside a block. A `&&`→`||` mutant would drop the
-        // surviving block's END line; a `==`→`!=` mutant would leave the
-        // target block's body behind. Asserting the exact result kills both.
         let input = "\
 Host before\n\
     HostName 1.1.1.1\n\
@@ -2255,7 +2277,7 @@ Host coop-other\n\
     HostName 4.4.4.4\n\
 # coop END\n";
 
-        let result = remove_named_marker_block(input, "coop-target");
+        let result = remove_ssh_blocks(input, Some("coop-target"));
 
         let expected = "\
 Host before\n\
@@ -2267,6 +2289,49 @@ Host coop-other\n\
     HostName 4.4.4.4\n\
 # coop END\n";
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn concurrent_ssh_config_edits_preserve_both_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for host in ["first", "second"] {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    edit_ssh_config(path, |existing| {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(format!("{existing}Host {host}\n"))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        let config = fs::read_to_string(path).unwrap();
+        let mut hosts: Vec<_> = config.lines().collect();
+        hosts.sort_unstable();
+        assert_eq!(hosts, ["Host first", "Host second"]);
+    }
+
+    #[test]
+    fn ssh_cleanup_preserves_incomplete_markers_and_unrelated_bytes() {
+        let keep = "# coop START coop-test\r\nHost keep\r\n\r\n";
+        let block = "# coop START coop-other\nHost coop-other\n# coop END\n";
+        let tail = "# coop STARTED\n# coop END\nHost last";
+        let input = format!("{keep}{block}{tail}");
+        assert_eq!(remove_ssh_blocks(&input, None), format!("{keep}{tail}"));
+        assert_eq!(remove_ssh_blocks(&input, Some("coop-test")), input);
+    }
+
+    #[test]
+    fn ssh_alias_quotes_identity_path() {
+        let dir = crate::test_support::private_tempdir().unwrap();
+        let target = fake_ssh_target().with_key_path(PathBuf::from("/tmp/coop user's data/%h"));
+        let block = ssh_config_block(&target, &temp_instance(dir.path())).unwrap();
+        assert!(block.contains("    IdentityFile \"/tmp/coop user's data/%%h\"\n"));
     }
 
     #[test]
@@ -2448,7 +2513,8 @@ Host coop-other\n\
         assert!(!rsync_args.iter().any(|arg| arg == "--filter=+ /.git/***"));
 
         let staged_args =
-            install_staged_pull_args(Path::new("/pull-staging"), Path::new("/host/workspace"));
+            install_staged_pull_args(Path::new("/pull-staging"), Path::new("/host/workspace"))
+                .unwrap();
         assert!(
             staged_args
                 .iter()

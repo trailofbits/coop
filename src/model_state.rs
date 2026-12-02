@@ -109,12 +109,8 @@ impl ModelState {
         if self.is_default() {
             // A missing file already encodes the default; don't leave a
             // stale snapshot behind.
-            if let Err(e) = crate::fs_util::remove_private_if_exists(&path) {
-                tracing::debug!(
-                    "Failed to remove default model state {} (non-fatal): {e}",
-                    path.display()
-                );
-            }
+            crate::fs_util::remove_private_if_exists(&path)
+                .context("Failed to clear default model state")?;
             return Ok(());
         }
         let json = serde_json::to_string_pretty(self).context("Failed to serialize model state")?;
@@ -352,6 +348,16 @@ mod tests {
     }
 
     // ── ModelState persistence ───────────────────────────────
+
+    #[test]
+    fn saving_default_reports_removal_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst = fake_instance(tmp.path().to_path_buf());
+        std::fs::create_dir(inst.model_state_path()).unwrap();
+
+        let error = ModelState::default().save(&inst).unwrap_err();
+        assert!(error.to_string().contains("default model state"));
+    }
 
     #[test]
     fn save_and_load_round_trip() {

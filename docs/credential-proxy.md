@@ -1,8 +1,8 @@
 # Credential-injecting proxy (`[proxy]`)
 
-Status: **v1 — Anthropic (Claude Code) and OpenAI (Codex); Firecracker and
-Lima.** Opt-in; off by default. Design:
-[`design/issue-411-injecting-proxy.md`](design/issue-411-injecting-proxy.md).
+The proxy keeps Anthropic and OpenAI API keys, Claude setup tokens, and Codex
+workspace tokens on the host. It is opt-in, off by default, and supports
+Firecracker and Lima.
 
 ## What it does
 
@@ -30,6 +30,9 @@ for the lifetime of the VM:
   credential (`x-api-key`, or `Authorization: Bearer`), and streams the request
   to the pinned upstream (`api.anthropic.com`, `api.openai.com`, or the
   Codex backend on `chatgpt.com`) over TLS.
+- The guest-facing listener accepts HTTP/1.1. HTTP/2 prior-knowledge requests
+  are rejected before HTTP/2 parsing; the proxy still forwards supported
+  operations to the upstream over HTTP/1.1.
 - The raw `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` is no longer forwarded, and in
   proxy mode Codex's `~/.codex/auth.json` is **not** staged onto the guest disk
   (it holds a refreshable subscription token — the exact at-rest exposure #411
@@ -167,6 +170,12 @@ capability token are unchanged, so there is no new attack surface.
 status --vm <name>` shows one VM's effective resolution. Credentials are shown
 as their `cmd:` reference (a command, not the secret); a hand-written literal is
 redacted.
+
+A per-VM proxy requires the matching agent in that VM's image: Anthropic for
+Claude Code and OpenAI for Codex. `coop proxy setup --vm <name>` rejects a
+provider absent from the image before storing a credential. A global default
+can still serve other VMs. For an absent provider, per-VM status labels its
+default or override as inactive; it does not resolve that credential on boot.
 
 Proxy mode applies only in **remote** model mode. `coop model <vm> local` takes
 precedence (the VM routes at your local model server and the proxy is torn
