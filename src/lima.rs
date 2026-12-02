@@ -1227,7 +1227,7 @@ fn check_template_lima_version() -> Result<()> {
     );
 
     let version = require_template_lima_version(&output.stdout)?;
-    eprintln!("  limactl version {version}");
+    eprintln!("  limactl: limactl version {version}");
     Ok(())
 }
 
