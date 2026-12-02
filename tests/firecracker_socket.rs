@@ -8,35 +8,16 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
 
-#[test]
-fn stop_retains_proxy_for_full_vsock_queue_and_cleans_after_close() {
-    let root = tempfile::tempdir().unwrap();
-    // The runner's umask may let tempfile create a group-writable directory.
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let data = root.path().join("data");
-    let instance = data.join("instances/test");
-    fs::create_dir_all(&instance).unwrap();
-    fs::write(
-        instance.join("instance.json"),
-        r#"{"name":"test","index":0}"#,
-    )
-    .unwrap();
-    let token = instance.join("proxy-openai.token");
-    fs::write(&token, "proxy sentinel").unwrap();
-    let config = root.path().join("config.toml");
-    // This test exercises socket-state and proxy cleanup, not TAP mutation.
-    // Use a root-owned exact probe that always reports network objects absent
-    // instead of relying on PATH interception, which production forbids.
-    fs::write(
-        &config,
-        format!("data_dir = {data:?}\n[network.host_tools]\nip = '/bin/false'\n"),
-    )
-    .unwrap();
-    let sudo_log = root.path().join("sudo-probe.log");
-    let docker_fixture =
-        std::env::var_os("COOP_LINUX_UNIT_TEST_CONTAINER").as_deref() == Some(OsStr::new("1"));
+fn in_unit_container() -> bool {
+    std::env::var_os("COOP_LINUX_UNIT_TEST_CONTAINER").as_deref() == Some(OsStr::new("1"))
+}
+
+fn socket_fixture(root: &std::path::Path) -> impl Fn(&[&str]) -> std::process::Output + '_ {
+    let config = root.join("config.toml");
+    let sudo_log = root.join("sudo-probe.log");
+    let docker_fixture = in_unit_container();
     let sudo_override = if docker_fixture {
-        let tools = root.path().join("bin");
+        let tools = root.join("bin");
         fs::create_dir(&tools).unwrap();
         let sudo = tools.join("sudo");
         // Docker cannot sudo-exec another user's /proc/<pid>/exe with its
@@ -68,20 +49,13 @@ fn stop_retains_proxy_for_full_vsock_queue_and_cleans_after_close() {
     } else {
         None
     };
-    let socket = instance.join("vsock.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    // Linux permits backlog + 1 pending connections. With backlog zero,
-    // one connected client fills the queue without relying on system defaults.
-    // SAFETY: listener owns a valid listening socket descriptor.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-    let client = UnixStream::connect(&socket).unwrap();
-    let stop = || {
+    move |args| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_coop"));
         command
             .args(["--config"])
             .arg(&config)
-            .args(["stop", "test"])
-            .env("HOME", root.path());
+            .args(args)
+            .env("HOME", root);
         if let Some((search_path, real_sudo)) = &sudo_override {
             command
                 .env("PATH", search_path)
@@ -89,7 +63,44 @@ fn stop_retains_proxy_for_full_vsock_queue_and_cleans_after_close() {
                 .env("COOP_TEST_REAL_SUDO", real_sudo);
         }
         command.output().unwrap()
-    };
+    }
+}
+
+#[test]
+fn stop_retains_proxy_for_full_vsock_queue_and_cleans_after_close() {
+    let root = tempfile::tempdir().unwrap();
+    // The runner's umask may let tempfile create a group-writable directory.
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let data = root.path().join("data");
+    let instance = data.join("instances/test");
+    fs::create_dir_all(&instance).unwrap();
+    fs::write(
+        instance.join("instance.json"),
+        r#"{"name":"test","index":0}"#,
+    )
+    .unwrap();
+    let token = instance.join("proxy-openai.token");
+    fs::write(&token, "proxy sentinel").unwrap();
+    let config = root.path().join("config.toml");
+    // This test exercises socket-state and proxy cleanup, not TAP mutation.
+    // Use a root-owned exact probe that always reports network objects absent
+    // instead of relying on PATH interception, which production forbids.
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n[network.host_tools]\nip = '/bin/false'\n"),
+    )
+    .unwrap();
+    let coop = socket_fixture(root.path());
+    let sudo_log = root.path().join("sudo-probe.log");
+    let docker_fixture = in_unit_container();
+    let socket = instance.join("vsock.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    // Linux permits backlog + 1 pending connections. With backlog zero,
+    // one connected client fills the queue without relying on system defaults.
+    // SAFETY: listener owns a valid listening socket descriptor.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let client = UnixStream::connect(&socket).unwrap();
+    let stop = || coop(&["stop", "test"]);
     let probe_count = || fs::read_to_string(&sudo_log).map_or(0, |probes| probes.lines().count());
 
     // Both a missing PID and a PID belonging to an exited process must
@@ -187,15 +198,7 @@ fn old_stopped_vm_sockets_allow_status_and_cleanup_but_live_api_refuses() {
         let listener = UnixListener::bind(path).unwrap();
         drop(listener);
     }
-    let coop = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_coop"))
-            .args(["--config"])
-            .arg(&config)
-            .args(args)
-            .env("HOME", root.path())
-            .output()
-            .unwrap()
-    };
+    let coop = socket_fixture(root.path());
 
     let status = coop(&["status"]);
     assert!(

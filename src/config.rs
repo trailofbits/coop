@@ -2323,16 +2323,28 @@ impl CoopConfig {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let mut cfg: Self = if path.exists() {
-            let content = std::fs::read_to_string(path).context("Failed to read config file")?;
-            if path.extension().is_some_and(|ext| ext == "json") {
+        Self::load_file(path, true)
+    }
+
+    /// Load an explicitly selected configuration before destructive cleanup.
+    pub(crate) fn load_required(path: &Path) -> Result<Self> {
+        Self::load_file(path, false)
+    }
+
+    fn load_file(path: &Path, allow_missing: bool) -> Result<Self> {
+        let mut cfg: Self = match std::fs::read_to_string(path) {
+            Ok(content) if path.extension().is_some_and(|ext| ext == "json") => {
                 serde_json::from_str(&content).context("Failed to parse JSON config file")?
-            } else {
-                toml::from_str(&content).context("Failed to parse TOML config file")?
             }
-        } else {
-            tracing::debug!("No config file found at {}, using defaults", path.display());
-            Self::default()
+            Ok(content) => toml::from_str(&content).context("Failed to parse TOML config file")?,
+            Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("No config file found at {}, using defaults", path.display());
+                Self::default()
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to read config file {}", path.display()));
+            }
         };
         cfg.expand_user_paths();
         cfg.loaded_from = Some(path.to_path_buf());
