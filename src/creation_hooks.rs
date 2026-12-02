@@ -1,6 +1,7 @@
 //! Persisted, resumable creation commands executed only inside the guest.
 
 use std::fmt;
+use std::io::{self, Write as _};
 use std::process::{Child, Stdio};
 use std::time::Duration;
 
@@ -388,17 +389,34 @@ fn execute_staged(session: &SshSession, remote: &str) -> Result<()> {
         .literal("/hook.sh");
     let mut child = session
         .command(&["-tt".into()], &command.into_string())?
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .spawn()
         .context("Cannot launch creation-hook SSH session")?;
     let result = wait_for_hook(&mut child);
     if result.is_err() {
-        let _ = child.kill();
-        child
-            .wait()
-            .context("Cannot reap creation-hook SSH process")?;
+        stop_hook_ssh(&mut child).context("Cannot reap creation-hook SSH process")?;
     }
     result
+}
+
+fn stop_hook_ssh(child: &mut Child) -> io::Result<()> {
+    // Interrupt the guest wrapper through its PTY so it can reap the detached
+    // hook before the host closes SSH. A transport disconnect can leave the
+    // guest wrapper running and holding the retry lock.
+    if let Some(stdin) = child.stdin.as_mut()
+        && stdin.write_all(b"\x03").is_ok()
+    {
+        for _ in 0..60 {
+            match child.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+    }
+
+    let _ = child.kill();
+    child.wait().map(|_| ())
 }
 
 fn wait_for_hook(child: &mut Child) -> Result<()> {

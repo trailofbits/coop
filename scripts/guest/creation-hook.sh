@@ -25,7 +25,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 # A noninteractive shell keeps its background child in the shell's process
 # group, so setsid does not fork and child is also the new process-group ID.
-setsid bash "$0" --command 9>&- &
+# Keep PTY input for cancellation rather than passing it to the hook.
+setsid bash "$0" --command 9>&- </dev/null &
 child=$!
 status=0
 wait "$child" || status=$?
