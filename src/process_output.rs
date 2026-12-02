@@ -156,7 +156,7 @@ pub(crate) enum CaptureError {
     Spawn(#[source] std::io::Error),
     #[error("failed while capturing process output")]
     Io(#[source] std::io::Error),
-    #[error("failed to stop foreground sudo process")]
+    #[error("foreground sudo cleanup is uncertain")]
     Termination(#[source] std::io::Error),
     #[error("process identifier cannot be represented as a process group")]
     InvalidPid,
@@ -342,7 +342,11 @@ fn terminate_child(
     let kill_started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
+            Ok(Some(_)) => {
+                return Err(CaptureError::Termination(io::Error::other(
+                    "sudo required SIGKILL; privileged work may still be running",
+                )));
+            }
             Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(CaptureError::Termination(error)),
@@ -797,7 +801,7 @@ mod tests {
                     LaunchMode::ForegroundSudo,
                 )
                 .unwrap_err();
-                assert!(matches!(error, CaptureError::Interrupted));
+                assert!(matches!(error, CaptureError::Termination(_)));
                 assert!(started.elapsed() < Duration::from_secs(7));
                 let pid: i32 = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
                 assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
@@ -891,6 +895,30 @@ mod tests {
             0
         );
         assert_eq!(after.c_lflag, before.c_lflag);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a disposable password-required sudo user and controlling PTY"]
+    fn foreground_sudo_cancellation_after_root_command_starts() {
+        let marker = std::env::var_os("COOP_SUDO_ROOT_MARKER").unwrap();
+        let command = crate::setup_tool::SetupTool::sudo_command(Duration::from_secs(30))
+            .unwrap()
+            .args([
+                "/bin/sh",
+                "-c",
+                "trap '' TERM HUP INT; printf '%s' \"$$\" > \"$1\"; exec /bin/sleep 60",
+                "sh",
+            ])
+            .arg(marker);
+        let error = command.run_bounded(Duration::from_secs(30)).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<CaptureError>(),
+                Some(CaptureError::Interrupted | CaptureError::Termination(_))
+            ),
+            "{error:#}"
+        );
     }
 
     #[test]

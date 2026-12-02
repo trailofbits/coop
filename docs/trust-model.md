@@ -62,7 +62,9 @@ password may be needed. In a background terminal job or without a controlling
 terminal, it uses noninteractive `sudo`. Cancellation
 signals the direct sudo process. Its relay behavior depends on sudo policy;
 the root-side timeout remains a second bound on the privileged command. If
-sudo resists termination, coop reports a cleanup error after a bounded wait.
+sudo resists termination, coop reports uncertain privileged cleanup after a
+bounded wait, even if sudo itself is killed. Root-side timeout is still the
+last bound on work that may survive sudo.
 Terminal settings are restored when coop still owns the terminal. Other
 bounded setup tools use isolated process groups.
 

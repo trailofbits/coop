@@ -43,7 +43,8 @@ jobs:
       - name: Password-required sudo regression
         run: |
           cargo build --bin coop
-          sudo python3 tests/integration-sudo-prompt.py target/debug/coop
+          cargo test -p coop --lib --no-run --message-format=json > target/sudo-test-artifacts.json
+          sudo python3 tests/integration-sudo-prompt.py target/debug/coop target/sudo-test-artifacts.json
 
       - name: Unit tests
         run: cargo test --workspace

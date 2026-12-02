@@ -474,7 +474,9 @@ whose sudo policy requires a password. It checks cancellation during the sudo
 prompt, terminal echo restoration, and that a headless `coop list` denies
 authentication promptly without changing the root-owned disk. A subsequent
 interactive `coop list` repairs the disk after password entry without echoing
-the password. The test removes the user and fixture afterward.
+the password. It also cancels coop after a root command starts and checks the
+actual root process exits and terminal echo is restored. The test removes the
+user and fixture afterward.
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.

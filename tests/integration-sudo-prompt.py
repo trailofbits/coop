@@ -2,6 +2,7 @@
 """Exercise coop's root-owned disk repair with password-required sudo."""
 
 import errno
+import json
 import os
 import pathlib
 import pty
@@ -189,7 +190,111 @@ def invoke_coop_headless(user, binary, config):
         raise AssertionError("headless sudo exposed the fixture password")
 
 
-def main(binary):
+def compiled_test_executable(artifacts):
+    for line in artifacts.read_text().splitlines():
+        record = json.loads(line)
+        if (
+            record.get("reason") == "compiler-artifact"
+            and record.get("target", {}).get("name") == "coop"
+            and "lib" in record.get("target", {}).get("kind", [])
+            and record.get("profile", {}).get("test")
+            and record.get("executable")
+        ):
+            return pathlib.Path(record["executable"])
+    raise AssertionError("Cargo did not report the coop library test executable")
+
+
+def invoke_root_work_cancellation(user, executable, scratch):
+    marker = scratch / "root-command-pid"
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir("/")
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+        environment = dict(
+            HOME=user.pw_dir,
+            USER=user.pw_name,
+            LOGNAME=user.pw_name,
+            LANG="C",
+            LC_ALL="C",
+            PATH="/usr/sbin:/usr/bin:/sbin:/bin",
+            COOP_SUDO_ROOT_MARKER=str(marker),
+        )
+        os.execve(
+            str(executable),
+            [
+                str(executable),
+                "--exact",
+                "process_output::tests::foreground_sudo_cancellation_after_root_command_starts",
+                "--ignored",
+                "--nocapture",
+            ],
+            environment,
+        )
+
+    output = bytearray()
+    prompted = False
+    root_pidfd = None
+    status = None
+    deadline = time.monotonic() + 45
+    try:
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                try:
+                    output.extend(os.read(master, 8192))
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+            if not prompted and SUDO_PROMPT.search(output):
+                os.write(master, PASSWORD + b"\n")
+                prompted = True
+            if prompted and root_pidfd is None and marker.exists():
+                root_pidfd = os.pidfd_open(int(marker.read_text()))
+                if select.select([root_pidfd], [], [], 0)[0]:
+                    raise AssertionError("root command exited before cancellation")
+                # Signal coop alone, after the root command is demonstrably live.
+                os.kill(pid, signal.SIGTERM)
+            observed = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if observed is not None:
+                status = observed
+                break
+        if status is None:
+            raise AssertionError("coop test did not finish after cancelling root work")
+        while select.select([master], [], [], 0.1)[0]:
+            try:
+                output.extend(os.read(master, 8192))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+        if not prompted or root_pidfd is None:
+            raise AssertionError("sudo prompt or root command was not reached")
+        if not select.select([root_pidfd], [], [], 0)[0]:
+            raise AssertionError("root command survived coop cancellation")
+        if PASSWORD in output:
+            raise AssertionError("sudo input was echoed during root work")
+        if not termios.tcgetattr(master)[3] & termios.ECHO:
+            raise AssertionError("terminal echo was not restored after root work")
+        if status.si_code != os.CLD_EXITED or status.si_status != 0:
+            raise AssertionError("coop did not report an interrupted root command")
+    finally:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if root_pidfd is not None:
+            if not select.select([root_pidfd], [], [], 0)[0]:
+                try:
+                    signal.pidfd_send_signal(root_pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.close(root_pidfd)
+        os.waitpid(pid, 0)
+        os.close(master)
+
+
+def main(binary, artifacts):
     if os.geteuid() != 0:
         raise RuntimeError("integration-sudo-prompt.py requires root")
 
@@ -207,6 +312,9 @@ def main(binary):
         staged_binary = scratch / "coop"
         shutil.copyfile(binary, staged_binary)
         staged_binary.chmod(0o755)
+        staged_test = scratch / "coop-test"
+        shutil.copyfile(compiled_test_executable(artifacts), staged_test)
+        staged_test.chmod(0o755)
         data = scratch / "data"
         image = data / "images" / "default"
         image.mkdir(parents=True)
@@ -229,7 +337,8 @@ def main(binary):
         invoke_coop(user, staged_binary, config)
         if disk.stat().st_mode & 0o777 != 0o600:
             raise AssertionError("root-owned disk was not sealed")
-        print("headless and password-required sudo repair: passed")
+        invoke_root_work_cancellation(user, staged_test, scratch)
+        print("headless, password-required repair, and root-work cancellation: passed")
     finally:
         try:
             if created_user:
@@ -239,6 +348,6 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: integration-sudo-prompt.py <coop-binary>")
-    main(pathlib.Path(sys.argv[1]).resolve())
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: integration-sudo-prompt.py <coop-binary> <cargo-test-artifacts>")
+    main(pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]).resolve())
