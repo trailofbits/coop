@@ -28,6 +28,44 @@ def shell(script, *, bash="bash", **env):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_runner_uses_reported_binary_and_skips_stale_proxy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "tests"
+            scripts.mkdir()
+            for name in ("run-integration.sh", "build-binary.sh"):
+                (scripts / name).write_bytes(Path(__file__).with_name(name).read_bytes())
+            cargo = root / "cargo"
+            cargo.write_text("""#!/usr/bin/env python3
+import json, os, sys
+name = sys.argv[sys.argv.index('--bin') + 1]
+if name == 'coop-proxy' and os.environ['FAIL_PROXY'] == '1':
+    sys.exit(1)
+print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': name},
+                  'executable': os.path.join(os.environ['OUTPUT'], name)}))
+""")
+            cargo.chmod(0o755)
+            harness = scripts / "integration.sh"
+            harness.write_text("""#!/bin/bash
+set -eu
+[[ "$1" == --binary && "$(cat "$2")" == current ]]
+if [[ -e "$(dirname "$2")/coop-proxy" ]]; then echo with-proxy; else echo no-proxy; fi
+""")
+            harness.chmod(0o755)
+            output = root / "custom target"
+            output.mkdir()
+            (output / "coop").write_text("current")
+            (output / "coop-proxy").touch()
+            for failure, expected in (("0", "with-proxy"), ("1", "no-proxy")):
+                result = subprocess.run(
+                    ["bash", str(scripts / "run-integration.sh")], capture_output=True,
+                    text=True, timeout=10, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                                "OUTPUT": str(output), "FAIL_PROXY": failure,
+                                                "TEST_FULL": "0"})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], expected)
+                self.assertTrue((output / "coop-proxy").exists())
+
     def test_web_editor_reports_launch_when_kill_probe_fails(self):
         source = (Path(__file__).parent.parent / "scripts/guest/web-editor.sh").read_text()
         observe = re.search(r"^observe_launch\(\) \{\n.*?^\}", source, re.M | re.S)[0]
