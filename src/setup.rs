@@ -802,7 +802,7 @@ fn patch_guest_network(inst: &Instance) -> Result<()> {
         .arg(crate::privileged_disk::running_executable_path())
         .arg("__patch-guest-network")
         .arg(&mount_str)
-        .arg(&hostname)
+        .arg(hostname.as_str())
         .arg(inst.guest_ip().to_string())
         .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Failed to patch guest network and identity")?;
@@ -820,15 +820,10 @@ const GUEST_HOSTS_ALIAS_IP: &str = "127.0.1.1";
 /// few hundred bytes.
 const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
-/// One byte under Linux's `HOST_NAME_MAX` of 64. `InstanceName` is limited to
-/// 58 ASCII bytes, so the `coop-` prefix always fits without truncation.
-const MAX_GUEST_HOSTNAME_LEN: usize = 63;
-
-/// The guest hostname for an instance: `coop-<name>`. The validated name
-/// guarantees this is a portable static hostname that fits `HOST_NAME_MAX`.
-fn guest_hostname(name: &InstanceName) -> String {
-    let hostname = format!("coop-{name}");
-    debug_assert!(hostname.len() <= MAX_GUEST_HOSTNAME_LEN);
+/// The validated name guarantees a 63-byte static hostname without truncation.
+fn guest_hostname(name: &InstanceName) -> crate::instance_name::GuestHostname {
+    let hostname = crate::instance_name::GuestHostname::from_instance(name);
+    debug_assert!(hostname.as_str().len() <= crate::instance_name::MAX_GUEST_HOSTNAME_LEN);
     hostname
 }
 
@@ -843,7 +838,7 @@ fn guest_hostname(name: &InstanceName) -> String {
 #[cfg(target_os = "linux")]
 pub(crate) fn patch_guest_network_files(
     mount: &Path,
-    hostname: &str,
+    hostname: &crate::instance_name::GuestHostname,
     ip: std::net::Ipv4Addr,
 ) -> Result<()> {
     let network_config = format!(
@@ -863,7 +858,7 @@ pub(crate) fn patch_guest_network_files(
         format!("{hostname}\n").as_bytes(),
     )
     .context("Failed to write guest hostname")?;
-    patch_guest_hosts(mount, hostname).context("Failed to patch guest hosts file")
+    patch_guest_hosts(mount, hostname.as_str()).context("Failed to patch guest hosts file")
 }
 
 /// Install the canonical Firecracker vsock SSH units and enable the socket.
@@ -4513,7 +4508,12 @@ mod tests {
         symlink(&sentinel, etc.join("hostname")).unwrap();
         symlink(&sentinel, etc.join("systemd/network/10-eth0.network")).unwrap();
 
-        patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap()).unwrap();
+        patch_guest_network_files(
+            root.path(),
+            &crate::instance_name::GuestHostname::parse("coop-a").unwrap(),
+            "172.16.0.2".parse().unwrap(),
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
         assert_eq!(
             fs::read_to_string(etc.join("hostname")).unwrap(),
@@ -4678,8 +4678,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap())
-                .is_err()
+            patch_guest_network_files(
+                root.path(),
+                &crate::instance_name::GuestHostname::parse("coop-a").unwrap(),
+                "172.16.0.2".parse().unwrap()
+            )
+            .is_err()
         );
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
     }
@@ -4749,31 +4753,17 @@ mod tests {
     #[test]
     fn guest_hostname_prefixes_the_instance_name() {
         assert_eq!(
-            guest_hostname(&instance_name("auditor-1")),
+            guest_hostname(&instance_name("auditor-1")).as_str(),
             "coop-auditor-1"
-        );
-        assert_eq!(
-            guest_hostname(&instance_name("Dev-Box-01")),
-            "coop-Dev-Box-01"
         );
     }
 
     #[test]
     fn guest_hostname_preserves_the_longest_instance_name() {
-        let longest = instance_name(&"n".repeat(58));
-        assert_eq!(guest_hostname(&longest), format!("coop-{}", "n".repeat(58)));
-    }
-
-    /// The exact-fit boundary pins the guest hostname length independently of
-    /// the constant used by production code.
-    #[test]
-    fn guest_hostname_leaves_an_exactly_fitting_name_intact() {
         let name = "n".repeat(58);
-        assert_eq!(
-            guest_hostname(&instance_name(&name)),
-            format!("coop-{name}")
-        );
-        assert_eq!(guest_hostname(&instance_name(&name)).len(), 63);
+        let hostname = guest_hostname(&instance_name(&name));
+        assert_eq!(hostname.as_str(), format!("coop-{name}"));
+        assert_eq!(hostname.as_str().len(), 63);
     }
 
     #[test]

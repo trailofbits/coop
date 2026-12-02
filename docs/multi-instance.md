@@ -33,16 +33,20 @@ Once a directory has more than one instance, `coop up ./my-project` can no longe
 
 Instance names must satisfy all of the following:
 
-- 1 to 58 characters long
-- ASCII letters (`a-z`, `A-Z`) and digits (`0-9`), with single `-` separators between alphanumeric runs
+- 1 to 58 ASCII bytes long
+- Starts and ends with a letter or digit
+- Contains only `a-z`, `A-Z`, `0-9`, and single internal `-` separators
 
-Names that violate these rules are rejected when provided or loaded.
-Workspace and repository basenames are normalized to this form when coop
-generates a name. If a generated name is already in use, coop appends a
-collision suffix such as `-2`. This is a breaking change: saved instances with
-underscores, adjacent hyphens, trailing hyphens, or names longer than 58
-characters no longer load. Destroy those instances with the previous coop
-version before upgrading.
+The `coop-` Lima VM and guest hostname prefixes preserve the separator rule.
+Both derived names are at most 63 bytes long.
+Workspace and repository basenames are normalized to the public-name form.
+A colliding derived name is shortened only when a suffix such as
+`-2` needs room.
+
+Names that violate these rules are rejected when provided or loaded. Saved
+instances with older names containing underscores, adjacent or terminal
+hyphens, or more than 58 bytes are not migrated automatically. Use the previous
+coop version to recover or destroy those instances before upgrading.
 
 ## Addressing instances
 

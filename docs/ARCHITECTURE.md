@@ -29,6 +29,7 @@ coop/
 │   ├── setup_tool.rs       # Firecracker setup-tool roles and launch policy
 │   ├── network.rs          # Firecracker TAP/bridge/NAT networking
 │   ├── config.rs           # config model + loading (the type-safe core)
+│   ├── instance_name.rs    # portable instance-name grammar, derived identities, proofs
 │   ├── workspace.rs        # workspace sync (rsync) + ~/.ssh/config injection
 │   ├── guest.rs            # guest profiles, required binaries, baked package lists
 │   ├── guest_env_state.rs  # persisted guest env vars

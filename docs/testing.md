@@ -729,7 +729,7 @@ The `kani` CI job runs every workspace proof on PRs and pushes to `main`. It
 needs its own toolchain.
 
 Proofs live in a `#[cfg(kani)]` module so the normal build never compiles them.
-They live beside their kernels in `src/config.rs`, `src/proxy.rs`,
+They live beside their kernels in `src/config.rs`, `src/instance_name.rs`, `src/proxy.rs`,
 `src/privileged_disk.rs`, `src/setup_tool.rs`, `src/vsock_proxy.rs`,
 `src/commands/lifecycle.rs`, and `coop-proxy/src/proxy.rs`.
 
@@ -743,6 +743,19 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 ```
 
 **Current proofs:**
+
+- `portable_name_is_exact_and_preserved` — parsing accepts exactly the portable
+  public-name grammar through 58 bytes and returns the original bytes unchanged.
+  Prefixing any accepted name with `coop-` preserves the separator grammar and
+  fits both derived-name limits.
+- `normalization_step_and_finish_preserve_grammar` — one normalization step
+  preserves a provisional name with at most one trailing separator; finishing
+  removes that separator. This step invariant applies to arbitrarily long input.
+- `normalization_preserves_every_valid_bounded_name` — a valid public name is
+  unchanged when used as a derived basename.
+- `every_bounded_collision_suffix_is_portable` — suffixes `-2` through `-99`
+  remain valid after truncation, preserve the retained base prefix, and spell
+  the requested number exactly.
 
 - `disk_relative_add_never_wraps` — the arithmetic kernel of `DiskSize::resolve`'s
   relative branch (`current.checked_add(delta)`): for any two non-zero `u32`
@@ -791,6 +804,10 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 - `apt_directive_separator_handles_comments` — a block comment separates a
   directive when it contains a newline or is followed by whitespace; a line
   comment separates one only when it ends with a newline.
+
+The name proofs operate on the production byte parser and builder. They do not
+model `String` formatting; unit tests check the exact Lima VM name and guest
+hostname constructed from a validated `InstanceName`.
 
 The APT proofs cover byte-index decisions shared by the configuration scanner
 and directive parser. They do not establish equivalence with APT's full grammar

@@ -1,0 +1,447 @@
+//! Portable public instance names and the backend identities derived from them.
+//!
+//! The byte predicate is the single acceptance gate. A UTF-8 string accepted
+//! by it consists entirely of ASCII bytes, so its byte length is its character
+//! length. The two backend identities are constructed only from `InstanceName`.
+
+use std::borrow::Borrow;
+use std::ffi::OsStr;
+use std::fmt;
+use std::ops::Deref;
+use std::path::Path;
+
+use crate::config::InstanceName;
+
+pub const MAX_INSTANCE_NAME_LEN: usize = 58;
+pub const MAX_LIMA_VM_NAME_LEN: usize = 76;
+pub const MAX_GUEST_HOSTNAME_LEN: usize = 63;
+pub const LIMA_PREFIX: &str = "coop-";
+pub const GUEST_HOSTNAME_PREFIX: &str = "coop-";
+
+const _: () = {
+    assert!(MAX_INSTANCE_NAME_LEN + LIMA_PREFIX.len() <= MAX_LIMA_VM_NAME_LEN);
+    assert!(MAX_INSTANCE_NAME_LEN + GUEST_HOSTNAME_PREFIX.len() <= MAX_GUEST_HOSTNAME_LEN);
+};
+
+/// Borrowed proof-carrying view of a portable name. Parsing never edits bytes.
+/// The exact language is `[A-Za-z0-9]+(-[A-Za-z0-9]+)*`, at most 58 bytes.
+/// Invalid UTF-8 cannot be accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedNameBytes<'a>(&'a [u8]);
+
+impl<'a> ValidatedNameBytes<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        if is_portable_bytes(bytes) {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+
+fn is_portable_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_INSTANCE_NAME_LEN {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let mut previous_hyphen = false;
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() {
+            previous_hyphen = false;
+        } else if byte == b'-' && !previous_hyphen {
+            previous_hyphen = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validated Lima VM identity, including coop's prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LimaVmName(String);
+
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(dead_code, reason = "Lima-only")
+)]
+impl LimaVmName {
+    pub fn from_instance(name: &InstanceName) -> Self {
+        Self(format!("{LIMA_PREFIX}{name}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for LimaVmName {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<OsStr> for LimaVmName {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(self.as_str())
+    }
+}
+
+impl AsRef<Path> for LimaVmName {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+impl Borrow<str> for LimaVmName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for LimaVmName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated Linux static hostname, including coop's prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestHostname(String);
+
+impl GuestHostname {
+    pub fn from_instance(name: &InstanceName) -> Self {
+        Self(format!("{GUEST_HOSTNAME_PREFIX}{name}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn parse(hostname: &str) -> anyhow::Result<Self> {
+        let name = hostname
+            .strip_prefix(GUEST_HOSTNAME_PREFIX)
+            .ok_or_else(|| anyhow::anyhow!("Guest hostname must start with 'coop-'"))?;
+        let name = InstanceName::new(name)?;
+        Ok(Self::from_instance(&name))
+    }
+}
+
+impl fmt::Display for GuestHostname {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Normalize a workspace or repository basename into a validated public name.
+/// Already-valid names are preserved exactly; a colliding name is shortened
+/// only when its suffix is appended.
+pub fn from_basename(basename: &str) -> Option<InstanceName> {
+    NameBuilder::normalized(basename.as_bytes())?.into_instance_name()
+}
+
+/// Append a bounded collision suffix while keeping the result portable.
+pub fn with_collision_suffix(base: &InstanceName, number: u8) -> Option<InstanceName> {
+    let valid_base = ValidatedNameBytes::parse(base.as_str().as_bytes())?;
+    NameBuilder::suffixed(valid_base, number)?.into_instance_name()
+}
+
+/// Fixed-capacity byte representation used before allocating an owned name.
+/// This keeps the transformations directly checkable by Kani. Non-ASCII UTF-8
+/// bytes all act as separators, just as their source chars did. While building,
+/// the bytes may end in one hyphen; `finish` removes it.
+struct NameBuilder {
+    bytes: [u8; MAX_INSTANCE_NAME_LEN],
+    len: usize,
+}
+
+impl NameBuilder {
+    fn empty() -> Self {
+        Self {
+            bytes: [0; MAX_INSTANCE_NAME_LEN],
+            len: 0,
+        }
+    }
+
+    fn normalized(input: &[u8]) -> Option<Self> {
+        let mut out = Self::empty();
+        for &byte in input {
+            out.push_normalized(byte);
+            // Stop at the cap, even if `finish` later removes a separator.
+            if out.len == MAX_INSTANCE_NAME_LEN {
+                break;
+            }
+        }
+        out.finish()
+    }
+
+    fn push_normalized(&mut self, byte: u8) {
+        if self.len == MAX_INSTANCE_NAME_LEN {
+            return;
+        }
+        if byte.is_ascii_alphanumeric() {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        } else if self.len != 0 && self.bytes[self.len - 1] != b'-' {
+            self.bytes[self.len] = b'-';
+            self.len += 1;
+        }
+    }
+
+    fn finish(mut self) -> Option<Self> {
+        if self.len != 0 && self.bytes[self.len - 1] == b'-' {
+            self.len -= 1;
+        }
+        (self.len != 0).then_some(self)
+    }
+
+    fn suffixed(base: ValidatedNameBytes<'_>, number: u8) -> Option<Self> {
+        if !(2..=99).contains(&number) {
+            return None;
+        }
+        let suffix_len = if number < 10 { 2 } else { 3 };
+        let mut keep = base
+            .as_bytes()
+            .len()
+            .min(MAX_INSTANCE_NAME_LEN - suffix_len);
+        // Truncation can land on a separator. Drop it before appending `-N`.
+        if base.as_bytes()[keep - 1] == b'-' {
+            keep -= 1;
+        }
+        let mut out = Self::empty();
+        out.bytes[..keep].copy_from_slice(&base.as_bytes()[..keep]);
+        out.len = keep;
+        out.bytes[out.len] = b'-';
+        out.len += 1;
+        if number >= 10 {
+            out.bytes[out.len] = b'0' + number / 10;
+            out.len += 1;
+        }
+        out.bytes[out.len] = b'0' + number % 10;
+        out.len += 1;
+        Some(out)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn into_instance_name(self) -> Option<InstanceName> {
+        let name = std::str::from_utf8(self.as_bytes()).ok()?;
+        InstanceName::new(name).ok()
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // The byte checks exercise the production builder without asking Kani to
+    // model String allocation. The step invariant below covers any number of
+    // input bytes by induction from the empty builder.
+
+    /// Independent spelling of the public-name language.
+    fn exact_public_contract(bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > MAX_INSTANCE_NAME_LEN {
+            return false;
+        }
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == b'-' {
+                if i == 0 || i + 1 == bytes.len() || bytes[i - 1] == b'-' {
+                    return false;
+                }
+            } else if !byte.is_ascii_alphanumeric() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn portable_name_is_exact_and_preserved() {
+        let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let input = &bytes[..len];
+        let parsed = ValidatedNameBytes::parse(input);
+
+        assert_eq!(parsed.is_some(), exact_public_contract(input));
+        if let Some(name) = parsed {
+            assert_eq!(name.as_bytes(), input);
+            assert_eq!(GUEST_HOSTNAME_PREFIX.as_bytes(), b"coop-");
+            assert_eq!(LIMA_PREFIX.as_bytes(), b"coop-");
+            assert!(GUEST_HOSTNAME_PREFIX.len() + name.as_bytes().len() <= MAX_GUEST_HOSTNAME_LEN);
+            assert!(LIMA_PREFIX.len() + name.as_bytes().len() <= MAX_LIMA_VM_NAME_LEN);
+
+            // The only new separator boundary is after `coop-`. The accepted
+            // name begins with an alphanumeric byte, so this boundary is safe.
+            assert_eq!(GUEST_HOSTNAME_PREFIX.as_bytes().last(), Some(&b'-'));
+            assert!(name.as_bytes()[0].is_ascii_alphanumeric());
+        }
+        let too_long: [u8; MAX_INSTANCE_NAME_LEN + 1] = kani::any();
+        assert!(ValidatedNameBytes::parse(&too_long).is_none());
+    }
+
+    // A provisional name may have one trailing hyphen; a finished name may not.
+    fn provisional(bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_INSTANCE_NAME_LEN {
+            return false;
+        }
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == b'-' {
+                if i == 0 || bytes[i - 1] == b'-' {
+                    return false;
+                }
+            } else if !byte.is_ascii_alphanumeric() {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn normalization_step_and_finish_preserve_grammar() {
+        assert!(provisional(NameBuilder::empty().as_bytes()));
+        let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INSTANCE_NAME_LEN);
+        kani::assume(provisional(&bytes[..len]));
+        let mut state = NameBuilder { bytes, len };
+        state.push_normalized(kani::any());
+        assert!(provisional(state.as_bytes()));
+        if let Some(finished) = state.finish() {
+            assert!(ValidatedNameBytes::parse(finished.as_bytes()).is_some());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn normalization_preserves_every_valid_bounded_name() {
+        let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INSTANCE_NAME_LEN);
+        let input = &bytes[..len];
+        if ValidatedNameBytes::parse(input).is_some() {
+            let generated = NameBuilder::normalized(input).unwrap();
+            assert_eq!(generated.as_bytes(), input);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(60)]
+    fn every_bounded_collision_suffix_is_portable() {
+        let bytes: [u8; MAX_INSTANCE_NAME_LEN] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INSTANCE_NAME_LEN);
+        let number: u8 = kani::any();
+        kani::assume((2..=99).contains(&number));
+        if let Some(base) = ValidatedNameBytes::parse(&bytes[..len]) {
+            let generated = NameBuilder::suffixed(base, number).unwrap();
+            let output = generated.as_bytes();
+            assert!(ValidatedNameBytes::parse(output).is_some());
+            // Check spelling separately from validity: keep as much base as
+            // possible, then decode the suffix back to the requested number.
+            let digits = if number <= 9 { 1 } else { 2 };
+            let cap = base
+                .as_bytes()
+                .len()
+                .min(MAX_INSTANCE_NAME_LEN - 1 - digits);
+            let preserved = if base.as_bytes()[cap - 1] == b'-' {
+                cap - 1
+            } else {
+                cap
+            };
+            assert_eq!(output.len(), preserved + 1 + digits);
+            assert_eq!(&output[..preserved], &base.as_bytes()[..preserved]);
+            assert_eq!(output[preserved], b'-');
+            let mut parsed_number = 0u16;
+            for &digit in &output[preserved + 1..] {
+                assert!(digit.is_ascii_digit());
+                parsed_number = parsed_number * 10 + u16::from(digit - b'0');
+            }
+            assert_eq!(parsed_number, u16::from(number));
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_name_is_preserved_through_owned_and_derived_types() {
+        let original = "Dev-Box-01";
+        let borrowed = ValidatedNameBytes::parse(original.as_bytes()).unwrap();
+        assert_eq!(borrowed.as_bytes(), original.as_bytes());
+        let owned = InstanceName::new(original).unwrap();
+        assert_eq!(owned.as_str(), original);
+        assert_eq!(from_basename(original).unwrap(), owned);
+        let longest = "a".repeat(58);
+        assert_eq!(from_basename(&longest).unwrap().as_str(), longest);
+        assert_eq!(
+            LimaVmName::from_instance(&owned).as_str(),
+            "coop-Dev-Box-01"
+        );
+        assert_eq!(
+            LimaVmName::from_instance(&owned).to_string(),
+            "coop-Dev-Box-01"
+        );
+        assert_eq!(
+            GuestHostname::from_instance(&owned).as_str(),
+            "coop-Dev-Box-01"
+        );
+    }
+
+    #[test]
+    fn normalization_and_suffix_preserve_portability() {
+        let normalized = from_basename("--_a..b__c-").unwrap();
+        assert_eq!(normalized.as_str(), "a-b-c");
+        assert_eq!(from_basename("🦀a🦀b").unwrap().as_str(), "a-b");
+        assert!(from_basename("🦀🦀").is_none());
+        let longest = from_basename(&"a".repeat(100)).unwrap();
+        assert_eq!(longest.as_str().len(), 58);
+        assert_eq!(GuestHostname::from_instance(&longest).as_str().len(), 63);
+        let suffix = with_collision_suffix(&longest, 99).unwrap();
+        assert_eq!(suffix.as_str().len(), 58);
+        assert_eq!(suffix.as_str(), format!("{}-99", "a".repeat(55)));
+        for (number, preserved) in [(2, 56), (9, 56), (10, 55), (23, 55)] {
+            let suffix = with_collision_suffix(&longest, number).unwrap();
+            assert_eq!(
+                suffix.as_str(),
+                format!("{}-{number}", "a".repeat(preserved))
+            );
+        }
+        assert!(with_collision_suffix(&longest, 1).is_none());
+        assert!(with_collision_suffix(&longest, 100).is_none());
+        let split_at_hyphen = InstanceName::new(&format!("{}-xyz", "a".repeat(54))).unwrap();
+        assert_eq!(
+            with_collision_suffix(&split_at_hyphen, 99)
+                .unwrap()
+                .as_str(),
+            format!("{}-99", "a".repeat(54))
+        );
+    }
+
+    #[test]
+    fn internal_guest_hostname_rejects_nonportable_values() {
+        for invalid in ["coop-", "coop-_vm", "coop-vm--one", "other-vm"] {
+            assert!(GuestHostname::parse(invalid).is_err(), "accepted {invalid}");
+        }
+        assert_eq!(
+            GuestHostname::parse("coop-Dev-Box-01").unwrap().as_str(),
+            "coop-Dev-Box-01"
+        );
+    }
+}

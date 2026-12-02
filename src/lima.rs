@@ -23,7 +23,7 @@ use crate::remote_command::RemoteCommand;
 use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp};
 use crate::sha256_hash::Sha256Hash;
 
-const LIMA_PREFIX: &str = "coop-";
+use crate::instance_name::LIMA_PREFIX;
 // Keep the image builder outside the namespace reserved for project VMs.
 const BUILDER_PREFIX: &str = "cb-";
 const BUILDER_ID_FILE: &str = "lima-builder-id";
@@ -877,7 +877,7 @@ pub(crate) fn list_running(instances: &[Instance]) -> Vec<bool> {
                 }
                 states
             });
-            states.get(&name).copied().unwrap_or(false)
+            states.get(name.as_str()).copied().unwrap_or(false)
         })
         .collect()
 }
@@ -914,7 +914,7 @@ pub(crate) fn probe_running_states(instances: &[Instance]) -> Result<Vec<bool>> 
         .iter()
         .map(|inst| {
             let name = lima_name(inst);
-            match states.get(&name) {
+            match states.get(name.as_str()) {
                 Some(LimaState::Running) => Ok(true),
                 Some(LimaState::Stopped) => Ok(false),
                 Some(state) => anyhow::bail!(
@@ -1153,7 +1153,7 @@ pub(crate) fn visit_running_ssh_targets(
         if index != 0 {
             seal_instance_storage(&home.join(lima_name(inst)))?;
         }
-        let Some(info) = entries.get(&lima_name(inst)) else {
+        let Some(info) = entries.get(lima_name(inst).as_str()) else {
             if let Some(error) = parse_error {
                 return Err(error);
             }
@@ -2621,12 +2621,12 @@ fn extract_logfmt_msg(line: &str) -> Option<String> {
     Some(msg)
 }
 
-fn lima_name(inst: &Instance) -> String {
+fn lima_name(inst: &Instance) -> crate::instance_name::LimaVmName {
     lima_name_for(&inst.name)
 }
 
-fn lima_name_for(name: &InstanceName) -> String {
-    format!("{LIMA_PREFIX}{name}")
+fn lima_name_for(name: &InstanceName) -> crate::instance_name::LimaVmName {
+    crate::instance_name::LimaVmName::from_instance(name)
 }
 
 fn is_coop_lima_name(name: &OsStr, builder_name: Option<&str>) -> bool {
@@ -3179,7 +3179,7 @@ mod tests {
     #[test]
     fn image_builder_name_is_outside_project_namespace() {
         let project_vm = lima_name_for(&InstanceName::new("builder").unwrap());
-        assert_eq!(project_vm, "coop-builder");
+        assert_eq!(project_vm.as_str(), "coop-builder");
         let builder =
             builder_name(&LimaBuilderId::new("0123456789abcdef0123456789abcdef").unwrap());
         assert!(!builder.starts_with(LIMA_PREFIX));

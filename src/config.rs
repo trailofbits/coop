@@ -21,6 +21,7 @@ use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::firecracker_install::require_managed_path;
 use crate::guest_env_state::EnvVarName;
+use crate::instance_name::{MAX_INSTANCE_NAME_LEN, ValidatedNameBytes};
 use crate::naming::validate_safe_chars;
 use crate::paths::GuestPath;
 
@@ -2028,18 +2029,16 @@ impl<'de> Deserialize<'de> for LocalModel {
 /// Permissive local servers (Ollama, LM Studio, vLLM) ignore the value.
 pub const LOCAL_MODEL_AUTH_FALLBACK: &str = "coop-local";
 
-// Firecracker prefixes `coop-` to the guest hostname and keeps it within
-// 63 bytes. Lima uses the same prefix and allows up to 76 bytes.
-const MAX_INSTANCE_NAME_LEN: usize = 58;
-const MAX_DERIVED_INSTANCE_NAME_LEN: usize = MAX_INSTANCE_NAME_LEN - 3;
-
 fn validate_instance_name(name: &str) -> Result<()> {
+    if ValidatedNameBytes::parse(name.as_bytes()).is_some() {
+        return Ok(());
+    }
     if name.is_empty() {
         bail!("Instance name must not be empty");
     }
     if name.len() > MAX_INSTANCE_NAME_LEN {
         bail!(
-            "Instance name too long ({} chars, max {MAX_INSTANCE_NAME_LEN})",
+            "Instance name too long ({} bytes, max {MAX_INSTANCE_NAME_LEN})",
             name.len()
         );
     }
@@ -2065,10 +2064,7 @@ fn validate_instance_name(name: &str) -> Result<()> {
     if name.ends_with('-') {
         bail!("Instance name must not end with '-'");
     }
-    if name.contains("--") {
-        bail!("Instance name must not contain adjacent '-' characters");
-    }
-    Ok(())
+    bail!("Instance name must not contain adjacent '-' characters")
 }
 
 /// Whether a rejected instance name looks like the user typed a filesystem
@@ -2079,15 +2075,16 @@ fn looks_like_path(name: &str) -> bool {
 }
 
 /// Validated instance name. Construction guarantees the name matches
-/// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream code
-/// (path construction, shell commands, SSH config blocks) need not re-check it.
+/// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream
+/// code (path construction, shell commands, SSH config blocks) can use it
+/// without re-checking.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InstanceName(String);
 
 impl InstanceName {
     pub fn new(name: &str) -> Result<Self> {
         validate_instance_name(name)?;
-        Ok(Self(name.to_string()))
+        Ok(Self(name.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -2224,39 +2221,25 @@ fn lock_dir(dir: &Path) -> Result<File> {
 
 /// Sanitize a directory basename for use as an instance name.
 ///
-/// Replaces non-alphanumeric runs with one `-` and removes leading and trailing
-/// separators. Returns `"workspace"` if the result would be empty.
-/// Truncates to 55 characters to leave room for collision suffixes.
-fn sanitize_basename(name: &str) -> String {
-    sanitize_instance_basename(name).unwrap_or_else(|| "workspace".to_string())
-}
-
-/// Derive a portable name from a workspace or repository basename.
-/// `None` lets callers choose their own fallback when no alphanumeric remains.
-pub(crate) fn sanitize_instance_basename(name: &str) -> Option<String> {
-    let mut sanitized = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            sanitized.push(c);
-        } else if !sanitized.is_empty() && !sanitized.ends_with('-') {
-            sanitized.push('-');
-        }
+/// Returns `workspace` if no ASCII alphanumeric remains. The result is
+/// already a validated name; a colliding name is shortened before suffixing.
+fn sanitize_basename(name: &str) -> Result<InstanceName> {
+    match crate::instance_name::from_basename(name) {
+        Some(name) => Ok(name),
+        None => InstanceName::new("workspace"),
     }
-    let sanitized = sanitized.trim_end_matches('-');
-    let max = MAX_DERIVED_INSTANCE_NAME_LEN.min(sanitized.len());
-    let sanitized = sanitized[..max].trim_end_matches('-');
-    (!sanitized.is_empty()).then(|| sanitized.to_string())
 }
 
 /// Find a unique instance name by appending `-2`, `-3`, etc. on collision.
-fn unique_instance_name(base: &str, instances: &[Instance]) -> Result<InstanceName> {
-    if !instances.iter().any(|i| i.name.as_str() == base) {
-        return InstanceName::new(base);
+fn unique_instance_name(base: &InstanceName, instances: &[Instance]) -> Result<InstanceName> {
+    if !instances.iter().any(|i| i.name == *base) {
+        return Ok(base.clone());
     }
     for n in 2..=99 {
-        let candidate = format!("{base}-{n}");
-        if !instances.iter().any(|i| i.name.as_str() == candidate) {
-            return InstanceName::new(&candidate);
+        let candidate = crate::instance_name::with_collision_suffix(base, n)
+            .context("BUG: bounded collision suffix produced invalid name")?;
+        if !instances.iter().any(|i| i.name == candidate) {
+            return Ok(candidate);
         }
     }
     bail!("Could not find unique instance name for '{base}'")
@@ -2843,9 +2826,9 @@ impl CoopConfig {
                     .file_name()
                     .unwrap_or(OsStr::new("workspace"))
                     .to_string_lossy();
-                unique_instance_name(&sanitize_basename(&basename), &instances)?
+                unique_instance_name(&sanitize_basename(&basename)?, &instances)?
             }
-            AllocationName::Generated(base) => unique_instance_name(base.as_str(), &instances)?,
+            AllocationName::Generated(base) => unique_instance_name(base, &instances)?,
             AllocationName::Index => {
                 let s = index.to_string();
                 InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
@@ -4852,6 +4835,13 @@ mod tests {
     fn validate_name_accepts_max_length() {
         let max = "a".repeat(58);
         validate_instance_name(&max).unwrap();
+    }
+
+    #[test]
+    fn validate_name_reports_invalid_character_at_max_length() {
+        let invalid = format!("{}_", "a".repeat(57));
+        let err = validate_instance_name(&invalid).unwrap_err().to_string();
+        assert!(err.contains("invalid character '_'"), "{err}");
     }
 
     // ── List instances ───────────────────────────────────────
@@ -7677,55 +7667,63 @@ rsync = "/run/current-system/sw/bin/rsync"
 
     #[test]
     fn sanitize_basename_simple() {
-        assert_eq!(sanitize_basename("myproject"), "myproject");
+        assert_eq!(
+            sanitize_basename("myproject").unwrap().as_str(),
+            "myproject"
+        );
     }
 
     #[test]
     fn sanitize_basename_replaces_dots_and_spaces() {
-        assert_eq!(sanitize_basename("my.project"), "my-project");
-        assert_eq!(sanitize_basename("my project"), "my-project");
+        assert_eq!(
+            sanitize_basename("my.project").unwrap().as_str(),
+            "my-project"
+        );
+        assert_eq!(
+            sanitize_basename("my project").unwrap().as_str(),
+            "my-project"
+        );
     }
 
     #[test]
     fn sanitize_basename_empty_returns_workspace() {
-        assert_eq!(sanitize_basename(""), "workspace");
+        assert_eq!(sanitize_basename("").unwrap().as_str(), "workspace");
     }
 
     #[test]
     fn sanitize_basename_all_invalid_returns_workspace() {
-        assert_eq!(sanitize_basename("..."), "workspace");
+        assert_eq!(sanitize_basename("...").unwrap().as_str(), "workspace");
     }
 
     #[test]
     fn sanitize_basename_removes_leading_hyphens() {
-        assert_eq!(sanitize_basename(".hidden-project"), "hidden-project");
-        assert_eq!(sanitize_basename("--_project"), "project");
-        assert_eq!(sanitize_basename("_project"), "project");
+        assert_eq!(
+            sanitize_basename(".hidden-project").unwrap().as_str(),
+            "hidden-project"
+        );
+        assert_eq!(sanitize_basename("--_project").unwrap().as_str(), "project");
+        assert_eq!(sanitize_basename("_project").unwrap().as_str(), "project");
     }
 
     #[test]
     fn sanitize_basename_truncates_long_names() {
         let long = "a".repeat(100);
-        let result = sanitize_basename(&long);
-        assert_eq!(result.len(), 55);
+        let result = sanitize_basename(&long).unwrap();
+        assert_eq!(result.as_str().len(), 58);
     }
 
     #[test]
-    fn sanitize_basename_collapses_and_trims_separators() {
-        assert_eq!(sanitize_basename("my--project_v2-"), "my-project-v2");
-        assert_eq!(sanitize_basename("my-_project"), "my-project");
-        assert_eq!(sanitize_basename("my_-project"), "my-project");
-        assert_eq!(sanitize_basename("a".repeat(54).as_str()), "a".repeat(54));
+    fn sanitize_basename_collapses_separators() {
         assert_eq!(
-            sanitize_basename(&format!("{}-end", "a".repeat(54))),
-            "a".repeat(54)
+            sanitize_basename("my--project_v2-").unwrap().as_str(),
+            "my-project-v2"
         );
     }
 
     #[test]
     fn unique_name_no_collision() {
         let instances = vec![];
-        let name = unique_instance_name("foo", &instances).unwrap();
+        let name = unique_instance_name(&iname("foo"), &instances).unwrap();
         assert_eq!(name, *"foo");
     }
 
@@ -7733,7 +7731,7 @@ rsync = "/run/current-system/sw/bin/rsync"
     fn unique_name_with_collision() {
         let tmp = crate::test_support::private_tempdir().unwrap();
         let inst = make_instance(tmp.path(), "foo", idx(0));
-        let name = unique_instance_name("foo", &[inst]).unwrap();
+        let name = unique_instance_name(&iname("foo"), &[inst]).unwrap();
         assert_eq!(name, *"foo-2");
     }
 
@@ -7742,7 +7740,7 @@ rsync = "/run/current-system/sw/bin/rsync"
         let tmp = crate::test_support::private_tempdir().unwrap();
         let i1 = make_instance(tmp.path(), "foo", idx(0));
         let i2 = make_instance(tmp.path(), "foo-2", idx(1));
-        let name = unique_instance_name("foo", &[i1, i2]).unwrap();
+        let name = unique_instance_name(&iname("foo"), &[i1, i2]).unwrap();
         assert_eq!(name, *"foo-3");
     }
 
@@ -7779,6 +7777,25 @@ rsync = "/run/current-system/sw/bin/rsync"
             .allocate_instance(None, &default_img(), Some(&ws))
             .unwrap();
         assert_eq!(inst2.name, *"dupe-2");
+    }
+
+    #[test]
+    fn allocate_preserves_full_length_basename_and_trims_separator_for_suffix() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let basename = format!("{}-xy", "a".repeat(55));
+        let ws = tmp.path().join(&basename);
+        fs::create_dir(&ws).unwrap();
+
+        let first = cfg
+            .allocate_instance(None, &default_img(), Some(&ws))
+            .unwrap();
+        assert_eq!(first.name.as_str(), basename);
+
+        let second = cfg
+            .allocate_instance(None, &default_img(), Some(&ws))
+            .unwrap();
+        assert_eq!(second.name.as_str(), format!("{}-2", "a".repeat(55)));
     }
 
     #[test]
