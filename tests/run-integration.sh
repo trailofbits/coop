@@ -29,7 +29,14 @@ FORWARD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --remote)  REMOTE_HOST="$2";  shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--remote user@host] [--require-proxy] [test flags...]"
+            echo "The runner builds coop. --require-proxy requires --full."
+            exec "$TEST_SCRIPT" --help
+            ;;
+        --remote)
+            [[ -n "${2:-}" && "$2" != -* ]] || { echo "--remote requires an SSH host" >&2; exit 2; }
+            REMOTE_HOST="$2"; shift 2 ;;
         --full)    FULL=1; FORWARD_ARGS+=("$1"); shift ;;
         --require-proxy) REQUIRE_PROXY=1; shift ;;
         *)         FORWARD_ARGS+=("$1"); shift ;;
