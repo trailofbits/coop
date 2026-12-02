@@ -218,7 +218,7 @@ steps.
 
 To share hook scripts or dotfiles with every VM, add
 [`[[guest_files]]`](configuration.md#guest-files) mappings. coop copies those
-files into writable guest locations on each boot, so tools can create their own
+files into writable guest locations on `coop up` and `coop start`, so tools can create their own
 configuration alongside them.
 
 For tools you want in every new VM, set a top-level
@@ -396,7 +396,7 @@ Tune a project environment at startup (each flag is repeatable where it makes se
 ```
 coop up --forward-port 3000        # tunnel a guest port to the host
 coop up --env RUST_LOG=debug       # set a guest env var
-coop up --post-start "npm install" # run a command after every boot
+coop up --post-start "npm install" # run after up/start; resize skips hooks
 ```
 
 See the [command reference](commands.md) and [configuration reference](configuration.md) for the full behavior of `--forward-port`, `--env`, and `--post-start`.
@@ -617,9 +617,9 @@ coop images --delete python-dev
 | `coop logs` | Show VM console logs, including saved logs from a stopped Firecracker VM (`-f` follows a running VM) |
 | `coop editor` | Open VS Code/Zed over SSH, or a browser editor with `--web` |
 | `coop ssh-config` | Install a `coop-<name>` SSH alias for ad-hoc `ssh`/`scp`/`rsync` |
-| `coop resize --size +20` | Grow a stopped instance's disk by 20 GiB |
-| `coop resize --size 100` | Set a stopped instance's disk to 100 GiB |
-| `coop resize --mem 8192 --vcpus 4` | Change a stopped instance's memory and vCPUs |
+| `coop resize --size +20` | Grow an instance's disk by 20 GiB |
+| `coop resize --size 100` | Set an instance's disk to 100 GiB |
+| `coop resize --mem 8192 --vcpus 4` | Change an instance's memory and vCPUs |
 
 ## Further reading
 

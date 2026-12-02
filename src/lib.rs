@@ -5,6 +5,7 @@
 //! way lets fuzz targets and integration tests depend on `coop` directly
 //! (e.g. `coop::config::CoopConfig`) instead of `#[path]`-including modules.
 
+mod agent_boot_state;
 mod agents;
 mod backend;
 mod cmd;
@@ -58,6 +59,7 @@ mod network;
 mod prompt;
 mod signal;
 // Setup is an interactive CLI workflow — stderr output is intentional user communication.
+mod disk_growth;
 #[cfg_attr(
     target_os = "macos",
     expect(dead_code, reason = "Firecracker setup functions unused on macOS")
@@ -560,7 +562,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Resize a stopped instance's disk, memory, or vCPU count
+    /// Resize an instance's disk, memory, or vCPU count, preserving its running state
     #[command(group(clap::ArgGroup::new("resize_targets")
         .required(true)
         .multiple(true)
@@ -581,7 +583,7 @@ enum Commands {
         /// New vCPU count
         #[arg(long)]
         vcpus: Option<std::num::NonZeroU8>,
-        /// Start the instance after applying the change instead of leaving it stopped
+        /// Leave the instance running after applying the change
         #[arg(long)]
         start: bool,
     },
@@ -1416,13 +1418,14 @@ pub fn run() -> Result<()> {
             start,
         } => cmd_resize(
             &be,
-            &cfg,
+            &mut cfg,
             &ResizeOpts {
                 name: name.as_ref(),
                 disk: size,
                 mem,
                 vcpus,
                 start,
+                config_path: &cli.config,
             },
         ),
         Commands::Commit { name, image, force } => {

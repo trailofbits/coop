@@ -122,6 +122,7 @@ pub(crate) fn cmd_up(
         ensure_up_existing_inputs_are_compatible(&inst, transport, opts)?;
         if be.is_running(&inst) {
             reject_running_up_restart_inputs(&inst, opts)?;
+            ensure_running_disk_growth_complete(&inst)?;
             resume_running_creation(be, cfg, &inst)?;
             tracing::info!(
                 "Instance '{}' is already running for {}",
@@ -140,6 +141,17 @@ pub(crate) fn cmd_up(
     ensure_profile_image(be, cfg, opts.profile_target.as_ref())?;
 
     create_up_instance(be, cfg, config_path, opts, &project_dir)
+}
+
+fn ensure_running_disk_growth_complete(inst: &config::Instance) -> Result<()> {
+    anyhow::ensure!(
+        !crate::disk_growth::is_pending(inst)?,
+        "Disk growth is pending for running instance '{}'. Stop it with `coop stop {}`, then retry `coop start {}` before resuming setup",
+        inst.name,
+        inst.name,
+        inst.name,
+    );
+    Ok(())
 }
 
 fn cmd_up_git_repo(
@@ -163,6 +175,7 @@ fn cmd_up_git_repo(
         ensure_up_existing_inputs_are_compatible_for_git_repo(&inst, opts)?;
         if be.is_running(&inst) {
             reject_running_up_restart_inputs(&inst, opts)?;
+            ensure_running_disk_growth_complete(&inst)?;
             resume_running_creation(be, cfg, &inst)?;
             tracing::info!(
                 "Instance '{}' is already running for {}",
@@ -745,6 +758,42 @@ fn allocate_and_start(
     {
         return result.map(|()| inst);
     }
+    if let Err(error) = &result {
+        match crate::disk_growth::is_pending(&inst) {
+            #[cfg(not(target_os = "macos"))]
+            Ok(false) if error.is::<crate::disk_growth::GrowthGateError>() => {
+                crate::proxy::stop_checked(&inst)?;
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Guest growth or its completion record is uncertain; the instance and disk were retained. Check `coop status {}` and `coop logs {}` before continuing",
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                ));
+            }
+            Ok(true) => {
+                crate::proxy::stop_checked(&inst).with_context(|| {
+                    format!(
+                        "Guest growth failed for '{}'; instance data was retained, but credential proxy cleanup is incomplete",
+                        inst.name
+                    )
+                })?;
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Disk growth is still pending; the instance and its disk were retained. Check `coop status {}` and `coop logs {}`. If the VM is running, use `coop shell {}` for diagnosis; stop it before retrying growth",
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                    inst.name,
+                ));
+            }
+            Err(marker_error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to start instance '{}': {error:#}. Could not inspect its disk growth intent ({marker_error:#}); instance data was retained for inspection",
+                    inst.name
+                ));
+            }
+            Ok(false) => {}
+        }
+    }
     if let Err(e) = &result {
         tracing::error!("Failed to start instance '{}': {e}", inst.name);
         if let Ok(target) = be.ssh_target(cfg, &inst) {
@@ -906,15 +955,32 @@ fn restart_instance(
     cfg.validate_and_warn_for_agents(&inst.agents()?)?;
     let _provisioning = crate::creation_hooks::lock_provisioning(inst)?;
     let stopped = be.as_stopped(inst.clone())?;
-    drop(restart_confirmed_instance(be, cfg, stopped, opts)?);
+    drop(restart_confirmed_instance(
+        be,
+        cfg,
+        stopped,
+        opts,
+        RestartPurpose::Normal,
+    )?);
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestartPurpose {
+    Normal,
+    Resize,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "normal and maintenance restarts share one lock-sensitive boot and forward sequence"
+)]
 fn restart_confirmed_instance(
     be: &backend::PlatformBackend,
     cfg: &mut config::CoopConfig,
     stopped: backend::StoppedInstance,
     opts: &StartOpts<'_>,
+    purpose: RestartPurpose,
 ) -> Result<backend::InstanceOperationGuard> {
     let mut inst = stopped.instance().clone();
     tracing::info!("Restarting stopped instance '{}'", inst.name);
@@ -922,28 +988,32 @@ fn restart_confirmed_instance(
 
     let _guard = signal::install_handlers();
 
-    // Binding a VM takes the operation lock. Release the stopped proof while
-    // asking, then re-read the selected name under the new stopped proof
-    // before booting. The provisioning lock still serializes coop starts.
-    drop(stopped);
-
-    // The recorded workspace supplies a suggestion, never credential authority.
-    let hint = if pat_prompt::RepoHint::needed(cfg, &inst) {
-        pat_prompt::RepoHint::for_instance(&inst)
-            .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+    // Interactive PAT binding cannot hold the operation lock. A resize
+    // restarts without a prompt, so it retains the lock across disk mutation
+    // and boot. The provisioning lock serializes ordinary coop starts while
+    // an interactive restart re-acquires its stopped proof.
+    let mut stopped = if purpose == RestartPurpose::Resize {
+        stopped
     } else {
-        pat_prompt::RepoHint::unrecorded()
+        drop(stopped);
+        // The recorded workspace supplies a suggestion, never credential authority.
+        let hint = if pat_prompt::RepoHint::needed(cfg, &inst) {
+            pat_prompt::RepoHint::for_instance(&inst)
+                .unwrap_or_else(|_| pat_prompt::RepoHint::unrecorded())
+        } else {
+            pat_prompt::RepoHint::unrecorded()
+        };
+        if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
+            pat_prompt::maybe_prompt_existing_vm(
+                cfg,
+                opts.config_path,
+                &inst,
+                &hint,
+                &pat_prompt::SystemPromptIo::new(opts.no_prompt),
+            )?;
+        }
+        be.as_stopped(inst.clone())?
     };
-    if inst.firecracker_network() != config::FirecrackerNetworkMode::Isolated {
-        pat_prompt::maybe_prompt_existing_vm(
-            cfg,
-            opts.config_path,
-            &inst,
-            &hint,
-            &pat_prompt::SystemPromptIo::new(opts.no_prompt),
-        )?;
-    }
-    let mut stopped = be.as_stopped(inst.clone())?;
     let current = cfg.resolve_instance(Some(&inst.name))?;
     *stopped.instance_mut() = current.clone();
     inst = current;
@@ -974,13 +1044,19 @@ fn restart_confirmed_instance(
         cfg.guest_env.insert(key.clone(), value.clone());
     }
 
-    let files = crate::guest_files::StagedFiles::prepare(
-        &cfg.guest_files,
-        &backend::persisted_instance_guest_user(cfg, &inst)?,
-        &[],
-    )?;
+    let files = if purpose == RestartPurpose::Normal {
+        Some(crate::guest_files::StagedFiles::prepare(
+            &cfg.guest_files,
+            &backend::persisted_instance_guest_user(cfg, &inst)?,
+            &[],
+        )?)
+    } else {
+        None
+    };
     crate::github_assignment::select(cfg, &inst)?;
-    crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
+    if purpose == RestartPurpose::Normal {
+        crate::creation_hooks::set_preparation(&inst, crate::creation_hooks::Preparation::Waiting)?;
+    }
     let operation = be.start_confirmed_stopped(cfg, stopped)?;
 
     signal::check_shutdown()?;
@@ -1010,7 +1086,9 @@ fn restart_confirmed_instance(
     }
     .save(&inst)?;
 
-    files.install(&target)?;
+    if let Some(files) = files {
+        files.install(&target)?;
+    }
     bootstrap_on_boot(
         be,
         cfg,
@@ -1020,6 +1098,15 @@ fn restart_confirmed_instance(
         backend::BootMode::Restart,
         true,
     )?;
+    if purpose == RestartPurpose::Resize {
+        anyhow::ensure!(
+            be.as_running(cfg, inst.clone())?.is_some(),
+            "Instance '{}' stopped during resize restart; the disk change remains recorded",
+            inst.name
+        );
+        tracing::info!("Instance '{}' restarted after resize", inst.name);
+        return Ok(operation);
+    }
     // User-supplied creation and post-start hooks are intentionally outside
     // the lifecycle lock: they are unbounded guest commands, and holding the
     // lock would prevent a concurrent stop/destroy from recovering a hung
@@ -1470,12 +1557,51 @@ pub(crate) fn cmd_shell(
     name: Option<&config::InstanceName>,
     command: &[String],
 ) -> Result<()> {
-    let session = open_ssh_session(be, cfg, name)?;
+    let session = match recovery_shell_session(be, cfg, name)? {
+        Some(session) => session,
+        None => open_ssh_session(be, cfg, name)?,
+    };
     if command.is_empty() {
         ssh::run_interactive(&session, &[])
     } else {
         ssh::run_command(&session, command, std::process::Stdio::inherit())
     }
+}
+
+/// A failed reprovision grow leaves the replacement guest running with an
+/// incomplete restore contract. Permit a named recovery shell without loading
+/// or forwarding any host credentials or guest environment state.
+fn recovery_shell_session(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    name: Option<&config::InstanceName>,
+) -> Result<Option<backend::SshSession>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let Some(inst) = cfg
+        .list_instances()?
+        .into_iter()
+        .find(|inst| &inst.name == name)
+    else {
+        return Ok(None);
+    };
+    let provisioning = matches!(
+        crate::restore_intent::RestoreIntent::load(&inst)?.map(|intent| intent.phase),
+        Some(crate::restore_intent::RestorePhase::ProvisioningPending)
+    );
+    if !provisioning || !crate::disk_growth::is_pending(&inst)? {
+        return Ok(None);
+    }
+    let session = be
+        .as_running(cfg, inst)?
+        .map(backend::RunningInstance::into_parts)
+        .map(|(_, target)| backend::SshSession {
+            target,
+            env: backend::EnvForward::default(),
+        })
+        .context("The reprovisioned VM is stopped; inspect its logs or retry restore")?;
+    Ok(Some(session))
 }
 
 /// Build a remote command by prepending `binary` to `args`.
@@ -1915,6 +2041,7 @@ fn bootstrap_on_boot(
         inst.name
     );
     crate::model_apply::finish(inst, generation)?;
+    crate::agent_boot_state::AgentBootState::Enabled.save(inst)?;
     Ok(())
 }
 
@@ -2209,7 +2336,7 @@ pub(crate) fn cmd_network(
 
     let operation = if restart_after_change {
         let opts = network_restart_options(&changed.name, config_path, no_agents);
-        match restart_confirmed_instance(be, cfg, stopped, &opts) {
+        match restart_confirmed_instance(be, cfg, stopped, &opts, RestartPurpose::Normal) {
             Ok(operation) => Some(operation),
             Err(start_error) => {
                 let cleanup = cmd_stop(be, cfg, &changed);
@@ -2417,6 +2544,7 @@ fn instance_status_from_running<'a>(
         agents: inst.agents()?,
         restore_pending: crate::restore_intent::RestoreIntent::load(inst)?
             .map(|intent| intent.phase),
+        disk_growth_pending: crate::disk_growth::is_pending(inst)?,
         model_apply_pending: crate::model_apply::is_pending(inst)?,
         backend: json::BackendKind::of(be),
         network: be
@@ -2471,6 +2599,16 @@ pub(crate) fn cmd_status(
         } else {
             report
         };
+        let report = if crate::disk_growth::is_pending(&inst)? {
+            let next = if is_running {
+                "stop, then start to retry ext4 growth"
+            } else {
+                "start to finish ext4 growth"
+            };
+            format!("{report}\n  Disk growth: pending ({next})")
+        } else {
+            report
+        };
         writeln!(std::io::stdout(), "{report}")
             .map_err(|e| anyhow::anyhow!("Failed to write status: {e}"))?;
     } else {
@@ -2515,6 +2653,7 @@ fn write_instance_status(
     let show_restore = statuses
         .iter()
         .any(|status| status.restore_pending.is_some());
+    let show_growth = statuses.iter().any(|status| status.disk_growth_pending);
     let running_count = statuses
         .iter()
         .filter(|status| status.state == json::InstanceState::Running)
@@ -2537,6 +2676,9 @@ fn write_instance_status(
         if show_restore {
             headers.push("RESTORE");
         }
+        if show_growth {
+            headers.push("DISK GROWTH");
+        }
         if show_network {
             headers.push("NETWORK");
         }
@@ -2553,11 +2695,10 @@ fn write_instance_status(
         for status in statuses.iter().filter(|status| status.state == state) {
             let mut row = vec![status.name.to_string(), status.image.to_string()];
             if show_restore {
-                row.push(if status.restore_pending.is_some() {
-                    "pending".to_owned()
-                } else {
-                    "-".to_owned()
-                });
+                row.push(pending_cell(status.restore_pending.is_some()));
+            }
+            if show_growth {
+                row.push(pending_cell(status.disk_growth_pending));
             }
             if show_network {
                 row.push(
@@ -2607,6 +2748,10 @@ fn write_instance_status(
     Ok(())
 }
 
+fn pending_cell(pending: bool) -> String {
+    if pending { "pending" } else { "-" }.to_owned()
+}
+
 /// Inputs to `coop resize`. At least one of `disk`/`mem`/`vcpus` is set;
 /// that invariant is enforced at the CLI boundary by the `resize_targets`
 /// arg group, so this is a plain data bundle (kept together to stay under
@@ -2617,11 +2762,12 @@ pub(crate) struct ResizeOpts<'a> {
     pub(crate) mem: Option<config::VmMemory>,
     pub(crate) vcpus: Option<std::num::NonZeroU8>,
     pub(crate) start: bool,
+    pub(crate) config_path: &'a Path,
 }
 
 pub(crate) fn cmd_resize(
     be: &backend::PlatformBackend,
-    cfg: &config::CoopConfig,
+    cfg: &mut config::CoopConfig,
     opts: &ResizeOpts<'_>,
 ) -> Result<()> {
     // A below-minimum `--mem` is rejected at the CLI boundary by
@@ -2629,7 +2775,45 @@ pub(crate) fn cmd_resize(
     // here; no half-applied instance can result from a bad value. (The CLI
     // ArgGroup guarantees at least one of size/mem/vcpus is present.)
     let inst = cfg.resolve_instance(opts.name)?;
-    let stopped = be.as_stopped(inst)?;
+    crate::restore_intent::ensure_contract_ready(&inst)?;
+    if let Some(disk_size) = opts.disk {
+        let current = current_disk_bytes(be, &inst)?;
+        let size = disk_size.resolve_from_bytes(current)?;
+        anyhow::ensure!(
+            size.as_bytes() >= current,
+            "Shrinking is not supported (current image: {}; requested: {})",
+            config::format_disk_bytes(current),
+            config::format_disk_bytes(size.as_bytes())
+        );
+    }
+    let _provisioning = crate::creation_hooks::lock_provisioning(&inst)?;
+    let was_running = be.as_running(cfg, inst.clone())?.is_some();
+    let boot_agents = if was_running {
+        match crate::agent_boot_state::AgentBootState::load(&inst)? {
+            Some(crate::agent_boot_state::AgentBootState::Enabled) => true,
+            Some(crate::agent_boot_state::AgentBootState::Disabled) => false,
+            None => {
+                tracing::warn!(
+                    "Instance '{}' predates recorded agent boot state; resize will restart it without agent bootstrap",
+                    inst.name
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if was_running {
+        backend::boot_preflight_for_agents(cfg, &inst.agents()?)?;
+    }
+    let (stopped, stop_outcome) = if was_running {
+        stop_confirmed(be, cfg, &inst, true)?
+    } else {
+        (be.as_stopped(inst)?, backend::StopOutcome::AlreadyStopped)
+    };
+    let restart = stop_outcome == backend::StopOutcome::StoppedRunning;
+    let resized_inst = stopped.instance().clone();
+    let name = resized_inst.name.clone();
 
     if let Some(disk_size) = opts.disk {
         let new_size = match disk_size {
@@ -2641,35 +2825,66 @@ pub(crate) fn cmd_resize(
         be.resize_disk(cfg, &stopped, new_size)?;
     }
 
-    let _operation = if opts.mem.is_some() || opts.vcpus.is_some() {
-        // The backend applies mem/vcpu and, for `--start`, boots the
-        // instance itself (Lima must boot to validate regardless).
-        let name = stopped.instance().name.clone();
-        let result = be.set_machine_resources(cfg, stopped, opts.mem, opts.vcpus, opts.start);
-        let operation = if opts.disk.is_some() {
-            result.with_context(|| {
+    // A stopped Firecracker disk must boot once to complete online ext4
+    // growth before resize can report success. A running instance returns to
+    // running, while --start explicitly requests that state for any instance.
+    let grow_now = cfg!(target_os = "linux") && opts.disk.is_some();
+    let start_after = opts.start || restart || grow_now;
+    if opts.mem.is_some() || opts.vcpus.is_some() {
+        // A running VM needs the normal restart path to restore its forwards
+        // and guest setup. For an initially stopped VM, the backend's start
+        // also retains its machine-resource rollback on a failed boot.
+        let backend_start = start_after && !restart;
+        let operation = be
+            .set_machine_resources(cfg, stopped, opts.mem, opts.vcpus, backend_start)
+            .with_context(|| {
                 format!(
-                    "Disk resize for instance '{name}' completed before the machine-resource step failed"
+                    "Resize of instance '{name}' reached the machine-resource step; \
+                     inspect `coop status {name}` before retrying"
                 )
-            })?
-        } else {
-            result?
-        };
-        Some(operation)
-    } else if opts.start {
-        let name = stopped.instance().name.clone();
-        let _operation = be.start_confirmed_stopped(cfg, stopped).with_context(|| {
+            })?;
+        if restart {
+            let stopped = operation.into_stopped(resized_inst.clone());
+            let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
+            restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
+                .with_context(|| {
+                format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+            })?;
+        } else if backend_start && !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
+    } else if restart {
+        let restart_opts = network_restart_options(&name, opts.config_path, !boot_agents);
+        restart_confirmed_instance(be, cfg, stopped, &restart_opts, RestartPurpose::Resize)
+            .with_context(|| {
+            format!("Resize changed instance '{name}', but restart failed; inspect `coop status {name}` before retrying")
+        })?;
+    } else if start_after {
+        let operation = be.start_confirmed_stopped(cfg, stopped).with_context(|| {
             format!(
-                "Disk resize for instance '{name}' completed before start failed. \
+                "Disk image resize for instance '{name}' completed before start failed. \
                  The VM may have started; inspect it with `coop status {name}` before retrying"
             )
         })?;
-        return Ok(());
-    } else {
-        None
-    };
+        if !opts.start {
+            finish_temporary_resize_boot(be, cfg, &resized_inst, operation)?;
+        }
+    }
 
     Ok(())
+}
+
+fn finish_temporary_resize_boot(
+    be: &backend::PlatformBackend,
+    cfg: &config::CoopConfig,
+    inst: &config::Instance,
+    operation: backend::InstanceOperationGuard,
+) -> Result<()> {
+    if let Ok(target) = be.ssh_target(cfg, inst) {
+        port_forward::teardown_ssh_forwards(inst, &target);
+    }
+    let stopped = be.stop_started_with_guard(cfg, inst, operation)?;
+    cleanup_confirmed_stop(&stopped, |stopped| be.cleanup_stopped(cfg, stopped))
 }
 
 /// Save a stopped instance's filesystem as a reusable image.
@@ -2702,6 +2917,14 @@ pub(crate) fn cmd_commit(
     }
 
     let stopped = be.as_stopped(inst)?;
+
+    #[cfg(not(target_os = "macos"))]
+    if crate::disk_growth::is_pending(stopped.instance())? {
+        bail!(
+            "Instance '{}' has disk growth pending; start it and finish ext4 growth before committing",
+            stopped.instance().name
+        );
+    }
 
     // Carry the source image's template config over to the new image with a
     // fresh creation timestamp. This is the backend-agnostic half of the
@@ -2836,6 +3059,8 @@ pub(crate) fn cmd_restore(
         &be.disk_path(stopped.instance())?,
         || be.restore_disk(cfg, &stopped, image),
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::disk_growth::clear(stopped.instance())?;
 
     // Persist lineage only after replacement finishes. A failed copy or network
     // patch can leave a partial disk; re-running restore completes replacement.
@@ -2921,6 +3146,13 @@ fn reprovision_instance(
     validate_reprovision_image(be, cfg, &inst, &image, opts.no_agents)?;
     let target_template = setup::TemplateConfig::load_for(cfg, &image)?;
     super::model::validate_restore_target(&inst, cfg, &target_template.agents)?;
+    #[cfg(not(target_os = "macos"))]
+    ensure_reprovision_growth_supported(
+        cfg,
+        &image,
+        &target_template,
+        current_disk_bytes(be, &inst)?,
+    )?;
 
     // Installed before the stop, so a Ctrl-C during it is handled too.
     let _guard = signal::install_handlers();
@@ -2974,6 +3206,8 @@ fn reprovision_instance(
     // the exact old length before the swap so no partial GiB is lost.
     let previous_disk_bytes = current_disk_bytes(be, stopped.instance())?;
     let previous_disk = config::GiB::from_bytes_ceil(previous_disk_bytes)?;
+    #[cfg(not(target_os = "macos"))]
+    ensure_reprovision_growth_supported(cfg, &image, &target_template, previous_disk_bytes)?;
 
     // Last chance to honour a Ctrl-C. `install_handlers` only sets a sticky
     // flag, so the SIGINT that arrived during the stop above is recorded but
@@ -2987,12 +3221,13 @@ fn reprovision_instance(
         phase: crate::restore_intent::RestorePhase::DiskSwapPending,
     }
     .save(stopped.instance())?;
-
     crate::creation_hooks::restore_disk(
         stopped.instance(),
         &be.disk_path(stopped.instance())?,
         || be.restore_disk(cfg, &stopped, &image),
     )?;
+    #[cfg(not(target_os = "macos"))]
+    crate::disk_growth::clear(stopped.instance())?;
 
     // Past this point the old disk is gone and there is nothing to roll back
     // to. Failures before creation preparation completes need disk-replacement
@@ -3367,6 +3602,28 @@ fn current_disk_bytes(be: &backend::PlatformBackend, inst: &config::Instance) ->
         .len())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn ensure_reprovision_growth_supported(
+    cfg: &config::CoopConfig,
+    image: &config::ImageName,
+    metadata: &setup::TemplateConfig,
+    previous_bytes: u64,
+) -> Result<()> {
+    let image_bytes = std::fs::metadata(cfg.template_path_for(image))
+        .context("Cannot stat reprovision image")?
+        .len();
+    if previous_bytes > image_bytes
+        && !metadata
+            .capabilities
+            .contains(&setup::ImageCapability::FirecrackerOnlineExt4Growth)
+    {
+        bail!(
+            "Image '{image}' has not been verified to contain guest resize2fs. Reprovisioning would require regrowth. The current instance was not replaced; rebuild a base image or use an image committed with e2fsprogs installed"
+        );
+    }
+    Ok(())
+}
+
 fn reprovision_regrow_target(
     previous_bytes: u64,
     replacement_bytes: u64,
@@ -3522,6 +3779,7 @@ mod tests {
                 image: &image,
                 agents: crate::agents::AgentSet::default(),
                 restore_pending: None,
+                disk_growth_pending: false,
                 model_apply_pending: false,
                 backend: BackendKind::of(&PlatformBackend::new()),
                 network,
@@ -3567,6 +3825,7 @@ mod tests {
             image: &image,
             agents: crate::agents::AgentSet::default(),
             restore_pending: None,
+            disk_growth_pending: false,
             model_apply_pending: false,
             backend: BackendKind::of(&PlatformBackend::new()),
             network: None,
@@ -4073,6 +4332,47 @@ mod tests {
             }"#,
         )
         .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reprovision_regrowth_rejects_unverified_image_before_disk_swap() {
+        let root = private_test_root();
+        let cfg = cfg_with_data_dir(root.path().join("data"));
+        let image = super::config::ImageName::new("legacy").unwrap();
+        write_legacy_firecracker_image(&cfg, &image);
+        let metadata = super::setup::TemplateConfig::load_for(&cfg, &image).unwrap();
+        let image_bytes = std::fs::metadata(cfg.template_path_for(&image))
+            .unwrap()
+            .len();
+
+        let error =
+            super::ensure_reprovision_growth_supported(&cfg, &image, &metadata, image_bytes + 1)
+                .unwrap_err();
+        assert!(format!("{error:#}").contains("not been verified to contain guest resize2fs"));
+        super::ensure_reprovision_growth_supported(&cfg, &image, &metadata, image_bytes).unwrap();
+
+        let mut verified = metadata;
+        verified
+            .capabilities
+            .insert(super::setup::ImageCapability::FirecrackerOnlineExt4Growth);
+        super::ensure_reprovision_growth_supported(&cfg, &image, &verified, image_bytes + 1)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_up_cannot_resume_creation_while_growth_is_pending() {
+        let root = private_test_root();
+        let cfg = cfg_with_data_dir(root.path().join("data"));
+        let image = super::config::ImageName::new("base").unwrap();
+        let name = super::config::InstanceName::new("pending").unwrap();
+        let inst = cfg.allocate_instance(Some(&name), &image, None).unwrap();
+
+        super::ensure_running_disk_growth_complete(&inst).unwrap();
+        crate::disk_growth::mark_pending(&inst, super::config::GIB_BYTES).unwrap();
+        let error = super::ensure_running_disk_growth_complete(&inst).unwrap_err();
+        assert!(format!("{error:#}").contains("Stop it with `coop stop pending`"));
     }
 
     #[cfg(target_os = "linux")]
