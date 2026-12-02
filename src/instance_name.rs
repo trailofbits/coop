@@ -14,7 +14,8 @@ use std::ops::Deref;
 #[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 
-use crate::config::InstanceName;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_INSTANCE_NAME_LEN: usize = 58;
 pub const MAX_LIMA_VM_NAME_LEN: usize = 76;
@@ -25,6 +26,102 @@ const _: () = {
     assert!(MAX_INSTANCE_NAME_LEN + DERIVED_NAME_PREFIX.len() <= MAX_LIMA_VM_NAME_LEN);
     assert!(MAX_INSTANCE_NAME_LEN + DERIVED_NAME_PREFIX.len() <= MAX_GUEST_HOSTNAME_LEN);
 };
+
+/// Validated instance name. Construction guarantees the name matches
+/// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream
+/// code (path construction, shell commands, SSH config blocks) can use it
+/// without re-checking.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InstanceName(String);
+
+impl InstanceName {
+    pub fn new(name: &str) -> Result<Self> {
+        validate_instance_name(name)?;
+        Ok(Self(name.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for InstanceName {
+    #[mutants::skip] // equivalent: trivial forwarder; a test would duplicate the as_str() coverage above
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for InstanceName {
+    #[mutants::skip] // equivalent: trivial forwarder; a test would duplicate the as_str() coverage above
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for InstanceName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl Serialize for InstanceName {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InstanceName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::new(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_instance_name(name: &str) -> Result<()> {
+    if ValidatedNameBytes::parse(name.as_bytes()).is_some() {
+        return Ok(());
+    }
+    if name.is_empty() {
+        bail!("Instance name must not be empty");
+    }
+    if name.len() > MAX_INSTANCE_NAME_LEN {
+        bail!(
+            "Instance name too long ({} bytes, max {MAX_INSTANCE_NAME_LEN})",
+            name.len()
+        );
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-'))
+    {
+        let mut msg = format!(
+            "Instance name contains invalid character '{c}' \
+             (allowed: a-z, A-Z, 0-9, '-')"
+        );
+        if looks_like_path(name) {
+            msg.push_str(
+                ".\nIf you meant to create or reconnect to a project environment, \
+                 use `coop up <PATH>`",
+            );
+        }
+        bail!(msg);
+    }
+    if name.starts_with('-') {
+        bail!("Instance name must not start with '-'");
+    }
+    if name.ends_with('-') {
+        bail!("Instance name must not end with '-'");
+    }
+    bail!("Instance name must not contain adjacent '-' characters")
+}
+
+/// Whether a rejected instance name looks like the user typed a filesystem
+/// path by mistake (e.g. `coop start ~/projects/foo`). Used only to enrich
+/// the validation error with a hint toward `coop up <PATH>`.
+fn looks_like_path(name: &str) -> bool {
+    name.contains('/') || name.starts_with('~')
+}
 
 /// Borrowed proof-carrying view of a portable name. Parsing never edits bytes.
 /// The exact language is `[A-Za-z0-9]+(-[A-Za-z0-9]+)*`, at most 58 bytes.
@@ -406,6 +503,137 @@ mod proofs {
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    // ── Instance name validation ──────────────────────────────
+
+    #[test]
+    fn validate_name_accepts_valid() {
+        for name in ["foo", "my-project", "test-vm", "Dev-Box-01", "a", "A", "0"] {
+            validate_instance_name(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_leading_hyphen() {
+        for name in ["--all", "-vm", "-"] {
+            let err = InstanceName::new(name).unwrap_err().to_string();
+            assert!(err.contains("must not start with '-'"), "{err}");
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_nonportable_separators() {
+        for name in ["_vm", "test_vm", "_", "vm-_one", "vm_-one"] {
+            let err = InstanceName::new(name).unwrap_err().to_string();
+            assert!(err.contains("invalid character '_'"), "{err}");
+        }
+        for name in ["vm-", "vm--one"] {
+            assert!(InstanceName::new(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_empty() {
+        let err = validate_instance_name("").unwrap_err();
+        assert!(err.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn validate_name_rejects_path_traversal() {
+        let err = validate_instance_name("../../../tmp/evil").unwrap_err();
+        assert!(err.to_string().contains("invalid character"));
+    }
+
+    #[test]
+    fn validate_name_rejects_spaces_and_special_chars() {
+        for name in ["has space", "semi;colon", "new\nline", "sl/ash", "d.ot"] {
+            let err = validate_instance_name(name).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid character"),
+                "expected rejection for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_name_path_like_suggests_workspace() {
+        for name in [
+            "/Users/example/projects/foo",
+            "~/projects/foo",
+            "./relative",
+            "~",
+        ] {
+            let err = validate_instance_name(name).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid character"),
+                "expected base rejection for {name:?}, got: {err}"
+            );
+            assert!(
+                err.contains("coop up <PATH>"),
+                "expected coop up hint for {name:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_name_non_path_omits_workspace_hint() {
+        for name in ["has space", "semi;colon", "d.ot"] {
+            let err = validate_instance_name(name).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid character"),
+                "expected rejection for {name:?}, got: {err}"
+            );
+            assert!(
+                !err.contains("coop up <PATH>"),
+                "did not expect path hint for {name:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_too_long() {
+        let long = "a".repeat(59);
+        let err = validate_instance_name(&long).unwrap_err();
+        assert!(err.to_string().contains("too long"));
+    }
+
+    #[test]
+    fn validate_name_accepts_max_length() {
+        let max = "a".repeat(58);
+        validate_instance_name(&max).unwrap();
+    }
+
+    #[test]
+    fn validate_name_reports_invalid_character_at_max_length() {
+        let invalid = format!("{}_", "a".repeat(57));
+        let err = validate_instance_name(&invalid).unwrap_err().to_string();
+        assert!(err.contains("invalid character '_'"), "{err}");
+    }
+
+    // ── InstanceName ──────────────────────────────────────────
+
+    #[test]
+    fn instance_name_roundtrip_serde() {
+        let name = InstanceName::new("my-vm").unwrap();
+        let json = serde_json::to_string(&name).unwrap();
+        assert_eq!(json, r#""my-vm""#);
+        let loaded: InstanceName = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded, name);
+    }
+
+    #[test]
+    fn instance_name_rejects_invalid_on_deserialize() {
+        for json in [r#""../evil""#, r#""--all""#, r#""test_vm""#] {
+            assert!(serde_json::from_str::<InstanceName>(json).is_err());
+        }
+    }
+
+    #[test]
+    fn instance_name_compares_to_str() {
+        let name = InstanceName::new("foo").unwrap();
+        assert!(name == *"foo");
+        assert!(name != *"bar");
+    }
 
     #[test]
     fn valid_name_is_preserved_through_owned_and_derived_types() {
