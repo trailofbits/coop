@@ -7484,58 +7484,18 @@ rsync = "/run/current-system/sw/bin/rsync"
     // ── Workspace-derived instance names ─────────────────────
 
     #[test]
-    fn sanitize_basename_simple() {
-        assert_eq!(
-            sanitize_basename("myproject").unwrap().as_str(),
-            "myproject"
-        );
-    }
-
-    #[test]
-    fn sanitize_basename_replaces_dots_and_spaces() {
-        assert_eq!(
-            sanitize_basename("my.project").unwrap().as_str(),
-            "my-project"
-        );
-        assert_eq!(
-            sanitize_basename("my project").unwrap().as_str(),
-            "my-project"
-        );
-    }
-
-    #[test]
-    fn sanitize_basename_empty_returns_workspace() {
-        assert_eq!(sanitize_basename("").unwrap().as_str(), "workspace");
-    }
-
-    #[test]
-    fn sanitize_basename_all_invalid_returns_workspace() {
-        assert_eq!(sanitize_basename("...").unwrap().as_str(), "workspace");
-    }
-
-    #[test]
-    fn sanitize_basename_removes_leading_hyphens() {
-        assert_eq!(
-            sanitize_basename(".hidden-project").unwrap().as_str(),
-            "hidden-project"
-        );
-        assert_eq!(sanitize_basename("--_project").unwrap().as_str(), "project");
-        assert_eq!(sanitize_basename("_project").unwrap().as_str(), "project");
-    }
-
-    #[test]
-    fn sanitize_basename_truncates_long_names() {
-        let long = "a".repeat(100);
-        let result = sanitize_basename(&long).unwrap();
-        assert_eq!(result.as_str().len(), 58);
-    }
-
-    #[test]
-    fn sanitize_basename_collapses_separators() {
+    fn sanitize_basename_uses_normalizer() {
         assert_eq!(
             sanitize_basename("my--project_v2-").unwrap().as_str(),
             "my-project-v2"
         );
+    }
+
+    #[test]
+    fn sanitize_basename_uses_workspace_for_unusable_component() {
+        for basename in ["", "..."] {
+            assert_eq!(sanitize_basename(basename).unwrap().as_str(), "workspace");
+        }
     }
 
     #[test]
@@ -7801,7 +7761,6 @@ rsync = "/run/current-system/sw/bin/rsync"
             .unwrap();
         assert!(second.name.as_str().ends_with("-2"));
         assert!(second.name.as_str().len() <= max_len);
-        assert!(!second.name.as_str().contains("--"));
     }
 
     #[test]

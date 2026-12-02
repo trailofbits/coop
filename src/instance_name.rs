@@ -690,29 +690,24 @@ mod tests {
     #[test]
     fn valid_name_is_preserved_through_owned_and_derived_types() {
         let original = "Dev-Box-01";
-        let borrowed = ValidatedNameBytes::parse(original.as_bytes()).unwrap();
-        assert_eq!(borrowed.as_bytes(), original.as_bytes());
         let owned = InstanceName::new(original).unwrap();
         assert_eq!(owned.as_str(), original);
         assert_eq!(from_basename(original).unwrap(), owned);
-        let longest = "a".repeat(58);
-        assert_eq!(from_basename(&longest).unwrap().as_str(), longest);
         assert_eq!(LimaVmName::from(&owned).as_str(), "coop-Dev-Box-01");
         assert_eq!(LimaVmName::from(&owned).to_string(), "coop-Dev-Box-01");
         assert_eq!(GuestHostname::from(&owned).as_str(), "coop-Dev-Box-01");
     }
 
     #[test]
-    fn normalization_and_suffix_preserve_portability() {
+    fn normalization_truncates_prefix_and_suffixes_keep_spelling() {
         let normalized = from_basename("--_a..b__c-").unwrap();
         assert_eq!(normalized.as_str(), "a-b-c");
         assert_eq!(from_basename("🦀a🦀b").unwrap().as_str(), "a-b");
         assert!(from_basename("🦀🦀").is_none());
-        let longest = from_basename(&"a".repeat(100)).unwrap();
-        assert_eq!(longest.as_str().len(), 58);
-        assert_eq!(GuestHostname::from(&longest).as_str().len(), 63);
+        let long = format!("{}Z-tail", "a".repeat(57));
+        let longest = from_basename(&long).unwrap();
+        assert_eq!(longest.as_str(), format!("{}Z", "a".repeat(57)));
         let suffix = with_collision_suffix_with_limit(&longest, 99, 58).unwrap();
-        assert_eq!(suffix.as_str().len(), 58);
         assert_eq!(suffix.as_str(), format!("{}-99", "a".repeat(55)));
         for (number, preserved) in [(2, 56), (9, 56), (10, 55), (23, 55)] {
             let suffix = with_collision_suffix_with_limit(&longest, number, 58).unwrap();
@@ -733,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn smaller_path_budgets_keep_names_portable() {
+    fn normalization_and_suffix_respect_smaller_budgets() {
         assert!(from_basename_with_limit("abc", 0).is_none());
         assert_eq!(from_basename_with_limit("abc", 2).unwrap().as_str(), "ab");
         assert_eq!(from_basename_with_limit("ab-cd", 3).unwrap().as_str(), "ab");

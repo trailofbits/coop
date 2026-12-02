@@ -305,24 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn git_repo_default_instance_name_removes_leading_hyphens() {
-        let name = git_repo_default_instance_name("https://example.com/org/_-widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-
-        let name = git_repo_default_instance_name("https://example.com/org/--widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_caps_long_basenames() {
-        let long = format!("https://example.com/org/{}.git", "a".repeat(200));
-        let name = git_repo_default_instance_name(&long).unwrap();
-        assert_eq!(name.as_str().len(), 58);
-        assert!(name.as_str().chars().all(|c| c == 'a'));
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_is_portable() {
+    fn git_repo_default_instance_name_normalizes_repo_basename() {
         let name =
             git_repo_default_instance_name("https://example.com/org/_my--repo_.git").unwrap();
         assert_eq!(name.as_str(), "my-repo");
