@@ -2262,22 +2262,23 @@ check_codex_code_mode_host() {
 }
 
 check_native_codex() {
-    local guest_home launcher native_host version codex_path host_path
-    guest_home=$(guest_exec printenv HOME)
-    launcher="$guest_home/.local/bin/codex"
-    native_host="$guest_home/.codex/packages/standalone/current/bin/codex-code-mode-host"
-
-    if guest_exec test -x "$launcher" \
-        && guest_exec test -L /usr/local/bin/codex \
-        && guest_exec test /usr/local/bin/codex -ef "$launcher" \
-        && guest_exec test -x "$native_host" \
-        && guest_exec test -L /usr/local/bin/codex-code-mode-host \
-        && guest_exec test /usr/local/bin/codex-code-mode-host -ef "$native_host" \
-        && [[ "$(guest_exec sh -c 'command -v codex')" == "$launcher" ]]; then
+    local version codex_path host_path
+    # Check the whole layout in one SSH session, including resolution on PATH.
+    if guest_exec bash -ec '
+        launcher="$HOME/.local/bin/codex"
+        native_host="$HOME/.codex/packages/standalone/current/bin/codex-code-mode-host"
+        test -x "$launcher"
+        test -L /usr/local/bin/codex
+        test /usr/local/bin/codex -ef "$launcher"
+        test -x "$native_host"
+        test -L /usr/local/bin/codex-code-mode-host
+        test /usr/local/bin/codex-code-mode-host -ef "$native_host"
+        test "$(command -v codex)" = "$launcher"
+    '; then
         pass "Codex and its Code Mode host resolve through native-package compatibility links"
     else
         fail "Codex and its Code Mode host resolve through native-package compatibility links" \
-            "expected launcher: $launcher; host: $native_host; stderr: $(guest_stderr)"
+            "expected Codex launcher in ~/.local/bin and Code Mode host in the current native release; stderr: $(guest_stderr)"
     fi
 
     if version=$(guest_exec /usr/local/bin/codex --version) \
