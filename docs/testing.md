@@ -421,9 +421,9 @@ paths cover exact-no-fallback behavior, non-FHS symlink targets, unknown config
 keys, path syntax, cleanup-category independence, and kernel-ordered handling
 of parent components inside symlink targets. The ignored Linux
 network namespace test additionally resolves the production `sudo` and
-`bridge` policy before exercising bridge-port isolation; ordinary unit tests do
-not require the production tools because CI installs those prerequisites only
-for the later isolated network gate.
+`bridge` policy before exercising bridge-port isolation. Ordinary unit tests do
+not require the production network tools. CI installs them before
+`cargo test --workspace` for the later isolated network gate.
 
 For file-transfer changes, extend the fixture through the later host operation
 that consumes the transferred data. Use the relevant real tool to exercise
