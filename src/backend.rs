@@ -8207,7 +8207,8 @@ url = "https://example.com/m"
     // built for SSH. This needs neither a VM nor a host-wide environment change.
     fn forwarding_guest(ssh: &Command) -> Command {
         let mut guest = Command::new("/bin/sh");
-        guest.env_clear();
+        // sshd sets SHELL to the provisioned guest account’s login shell.
+        guest.env_clear().env("SHELL", "/bin/bash");
         for (name, value) in ssh.get_envs() {
             guest.env(name, value.unwrap());
         }
