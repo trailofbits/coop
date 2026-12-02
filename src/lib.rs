@@ -1036,22 +1036,20 @@ pub fn run() -> Result<()> {
         purge,
     } = cli.command
     {
-        // Best-effort config load — uninstall must work even on a half-installed
-        // or partially-corrupted system. `load` already tolerates a missing file;
-        // a parse failure means we fall back to defaults, which can mask a
-        // custom `data_dir` — warn so the user can re-run with --keep-data.
-        let cfg = match config::CoopConfig::load(&cli.config) {
+        let config = if cli.config == config::CoopConfig::default_path() {
+            config::CoopConfig::load(&cli.config)
+        } else {
+            config::CoopConfig::load_required(&cli.config)
+        };
+        let cfg = match config {
             Ok(cfg) => cfg,
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse {} ({e}); using defaults. \
-                     A custom data_dir may not be honoured — re-run with \
-                     --keep-data if your data lives outside {}.",
-                    cli.config.display(),
-                    config::CoopConfig::default().data_dir.display(),
-                );
+            Err(e) if keep_data => {
+                tracing::warn!("Could not load {}: {e}. Preserving data.", cli.config.display());
                 config::CoopConfig::default()
             }
+            Err(e) => return Err(e).context(
+                "Cannot determine which data directory to remove. Repair the config or pass --keep-data.",
+            ),
         };
         let be: backend::PlatformBackend = backend::PlatformBackend::new();
         return cmd_uninstall(

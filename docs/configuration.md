@@ -2,7 +2,7 @@
 
 coop reads configuration from `~/.coop/config.toml` by default. Pass `--config <path>` to use a different file. Files with a `.json` extension are parsed as JSON for backward compatibility.
 
-If the file does not exist, coop falls back to built-in defaults. A valid minimal config is an empty file.
+If the file does not exist, coop falls back to built-in defaults. The exception is `coop uninstall` with a missing custom `--config` path: it refuses to purge data because it cannot determine the configured data directory. Pass `--keep-data` to remove only the binary. A valid minimal config is an empty file.
 
 A leading `~` is expanded to the home directory in every path-valued field (`guest_files.source`, `data_dir`, `firecracker_bin`, `vm.kernel_path`, `claude.config_dir`, `codex.config_dir`, `grok.config_dir`, and the `claude.marketplaces` / `codex.marketplaces` / `grok.marketplaces` / `profiles.<name>.marketplaces` lists). The shell does not expand `~` inside config-file values, so coop does it when loading the file.
 

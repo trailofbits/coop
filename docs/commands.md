@@ -1096,6 +1096,8 @@ coop uninstall [FLAGS]
 | `--keep-data` | Remove only the binary; preserve `~/.coop` and the update-check state. Conflicts with `--purge`. |
 | `--purge` | Also remove `~/.coop` and the update-check state without prompting. Conflicts with `--keep-data`. Pairs with `--yes` for CI. |
 
+An unreadable or malformed config, or a missing custom `--config` path, blocks data removal. Repair the config or use `--keep-data` to uninstall the binary.
+
 Without `--yes`, the command prints a summary (binary path, data directory, instance and image counts) and asks for confirmation. A second prompt asks whether to also remove the data directory unless `--keep-data` or `--purge` is set. Non-interactive runs require `--yes`.
 
 Homebrew binaries are refused before any data or SSH configuration is changed,

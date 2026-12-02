@@ -2884,7 +2884,7 @@ pub fn utc_timestamp() -> String {
     let Ok(seconds) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
         return "unknown".into();
     };
-    let Ok(seconds) = libc::time_t::try_from(seconds.as_secs()) else {
+    let Ok(seconds) = seconds.as_secs().try_into() else {
         return "unknown".into();
     };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();

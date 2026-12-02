@@ -226,7 +226,7 @@ For tools you want in every new VM, set a top-level
 workspace is ready. Failed setup keeps the
 VM available for debugging and resumes when you repeat `coop up`.
 
-coop reads `~/.coop/config.toml` by default. Override the path with `--config`. If the file doesn't exist, coop falls back to built-in defaults. Run `coop init` to generate a starter config file.
+coop reads `~/.coop/config.toml` by default. Override the path with `--config`. If the file doesn't exist, coop falls back to built-in defaults, except that `coop uninstall` refuses to purge data when a custom `--config` path is missing. Pass `--keep-data` to remove only the binary. Run `coop init` to generate a starter config file.
 
 A minimal config (an empty file is valid; all fields have defaults):
 
