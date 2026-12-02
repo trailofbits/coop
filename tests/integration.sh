@@ -11,13 +11,13 @@ set -euo pipefail
 #
 # Options:
 #   --binary PATH    Path to pre-built binary (required)
-#   --profile LIST   Comma-separated profiles to install (default: none)
+#   --profile LIST   Comma-separated profiles to install (default: python,node)
 #   --name NAME      Instance name prefix (default: test-<pid>)
 #   --full           Run extended tests (workspace sync, multi-instance)
 #   --shard NAME     Run all (default), lifecycle, workspace, config, features, or selective phases.
 #                    Named shards require --full and separate disposable hosts.
 #
-# Environment variables (override flags):
+# Environment defaults (flags take precedence):
 #   TEST_BINARY            — Path to pre-built binary
 #   TEST_PROFILES          — Comma-separated profiles to install
 #   TEST_INSTANCE          — Instance name prefix
@@ -53,7 +53,10 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --help|-h)
-            sed -n '3,21s/^# //p' "$0"
+            sed -n '/^# Usage:/,/^$/{
+                /^$/q
+                s/^# \{0,1\}//p
+            }' "$0"
             exit 0
             ;;
         *)
