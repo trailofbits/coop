@@ -23,7 +23,7 @@ use crate::remote_command::RemoteCommand;
 use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp};
 use crate::sha256_hash::Sha256Hash;
 
-use crate::instance_name::DERIVED_NAME_PREFIX;
+use crate::instance_name::{DERIVED_NAME_PREFIX, LimaVmName};
 // Keep the image builder outside the namespace reserved for project VMs.
 const BUILDER_PREFIX: &str = "cb-";
 const BUILDER_ID_FILE: &str = "lima-builder-id";
@@ -2524,7 +2524,7 @@ fn wait_for_lima_ssh(
 /// Returns `None` if the file is missing or has no usable `Port` line —
 /// both signal "not ready yet" and the caller will retry.
 fn get_lima_ssh_port(name: &InstanceName) -> Option<u16> {
-    let config_dir = lima_home().ok()?.join(lima_name_for(name));
+    let config_dir = lima_home().ok()?.join(LimaVmName::from(name));
     let content = PrivateDir::open_existing(&config_dir)
         .ok()?
         .read_to_string(OsStr::new("ssh.config"))
@@ -2621,12 +2621,8 @@ fn extract_logfmt_msg(line: &str) -> Option<String> {
     Some(msg)
 }
 
-fn lima_name(inst: &Instance) -> crate::instance_name::LimaVmName {
-    lima_name_for(&inst.name)
-}
-
-fn lima_name_for(name: &InstanceName) -> crate::instance_name::LimaVmName {
-    crate::instance_name::LimaVmName::from(name)
+fn lima_name(inst: &Instance) -> LimaVmName {
+    LimaVmName::from(&inst.name)
 }
 
 fn is_coop_lima_name(name: &OsStr, builder_name: Option<&str>) -> bool {
@@ -3043,7 +3039,7 @@ fn resolved_host_path(path: &Path) -> Result<PathBuf> {
 /// Get the lifecycle state for a Lima instance. Absence is distinct from
 /// malformed output and a failed `limactl` probe.
 fn lima_state(name: &InstanceName) -> Result<Option<LimaState>> {
-    let Some(info) = limactl_list_entry_optional(&lima_name_for(name))? else {
+    let Some(info) = limactl_list_entry_optional(&LimaVmName::from(name))? else {
         return Ok(None);
     };
     let status = info["status"]
@@ -3054,7 +3050,7 @@ fn lima_state(name: &InstanceName) -> Result<Option<LimaState>> {
 
 /// Get full instance info from limactl for a coop instance.
 fn limactl_info(name: &InstanceName) -> Result<serde_json::Value> {
-    limactl_list_entry(&lima_name_for(name))
+    limactl_list_entry(&LimaVmName::from(name))
 }
 
 /// Find a `limactl list --json` entry by its Lima VM name (the
@@ -3178,7 +3174,7 @@ mod tests {
 
     #[test]
     fn image_builder_name_is_outside_project_namespace() {
-        let project_vm = lima_name_for(&InstanceName::new("builder").unwrap());
+        let project_vm = LimaVmName::from(&InstanceName::new("builder").unwrap());
         assert_eq!(project_vm.as_str(), "coop-builder");
         let builder =
             builder_name(&LimaBuilderId::new("0123456789abcdef0123456789abcdef").unwrap());
