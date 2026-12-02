@@ -236,15 +236,16 @@ impl fmt::Display for LimaVmName {
 }
 
 /// Validated Linux static hostname, including coop's prefix.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestHostname(String);
 
+#[cfg(any(target_os = "linux", test))]
 impl GuestHostname {
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn parse(hostname: &str) -> anyhow::Result<Self> {
         let name = hostname
             .strip_prefix(DERIVED_NAME_PREFIX)
@@ -254,12 +255,14 @@ impl GuestHostname {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl From<&InstanceName> for GuestHostname {
     fn from(name: &InstanceName) -> Self {
         Self(format!("{DERIVED_NAME_PREFIX}{name}"))
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl fmt::Display for GuestHostname {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

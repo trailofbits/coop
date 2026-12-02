@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::config::Instance;
-use crate::config::{CoopConfig, ImageName, InstanceName};
+use crate::config::{CoopConfig, ImageName};
 use crate::guest::{
     DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_CLAUDE_CODE, SCRIPT_CODEX,
     SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK, resolve_profiles,
 };
+#[cfg(target_os = "linux")]
+use crate::instance_name::GuestHostname;
 use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
 
@@ -790,7 +792,7 @@ fn patch_guest_network(inst: &Instance) -> Result<()> {
     let mount_dir = inst.dir.join("rootfs-mount");
     let mount_str = mount_dir.display().to_string();
 
-    let hostname = guest_hostname(&inst.name);
+    let hostname = GuestHostname::from(&inst.name);
     tracing::info!(
         "Patching guest network: IP={}, hostname={hostname}",
         inst.guest_ip()
@@ -820,13 +822,6 @@ const GUEST_HOSTS_ALIAS_IP: &str = "127.0.1.1";
 /// few hundred bytes.
 const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
-/// The validated name guarantees a 63-byte static hostname without truncation.
-fn guest_hostname(name: &InstanceName) -> crate::instance_name::GuestHostname {
-    let hostname = crate::instance_name::GuestHostname::from(name);
-    debug_assert!(hostname.as_str().len() <= crate::instance_name::MAX_GUEST_HOSTNAME_LEN);
-    hostname
-}
-
 /// Write `/etc/hostname` and the matching `/etc/hosts` alias inside a mounted
 /// guest rootfs.
 ///
@@ -838,7 +833,7 @@ fn guest_hostname(name: &InstanceName) -> crate::instance_name::GuestHostname {
 #[cfg(target_os = "linux")]
 pub(crate) fn patch_guest_network_files(
     mount: &Path,
-    hostname: &crate::instance_name::GuestHostname,
+    hostname: &GuestHostname,
     ip: std::net::Ipv4Addr,
 ) -> Result<()> {
     let network_config = format!(
@@ -4744,26 +4739,6 @@ mod tests {
         fs::create_dir_all(root.path().join("etc/hosts")).unwrap();
         assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(root.path().join("etc")).unwrap().count(), 1);
-    }
-
-    fn instance_name(name: &str) -> InstanceName {
-        InstanceName::new(name).unwrap()
-    }
-
-    #[test]
-    fn guest_hostname_prefixes_the_instance_name() {
-        assert_eq!(
-            guest_hostname(&instance_name("auditor-1")).as_str(),
-            "coop-auditor-1"
-        );
-    }
-
-    #[test]
-    fn guest_hostname_preserves_the_longest_instance_name() {
-        let name = "n".repeat(58);
-        let hostname = guest_hostname(&instance_name(&name));
-        assert_eq!(hostname.as_str(), format!("coop-{name}"));
-        assert_eq!(hostname.as_str().len(), 63);
     }
 
     #[test]
