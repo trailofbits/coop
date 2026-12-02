@@ -108,13 +108,25 @@ exclude_re = [
   "src/firecracker_install\\.rs:.*\\bverify_pair_at\\b",
   "src/firecracker_install\\.rs:.*\\bverify_pair_at_with\\b",
   "src/firecracker_install\\.rs:.*\\bconfigured_firecracker\\b",
-  # process_output.rs — status runner spawns and reaps real process groups.
-  # Its exit, timeout, cancellation, and stdin paths have direct process tests;
-  # pure capture/limit decisions remain in mutation scope.
+  # process_output.rs — bounded launch and terminal adapters spawn real children
+  # and manipulate process groups or the controlling TTY. PTY and real-sudo
+  # integration tests exercise these paths; pure capture decisions remain scoped.
+  "src/process_output\\.rs:.*\\bterminal_state\\b",
+  "src/process_output\\.rs:.*TerminalRestore::capture",
+  "src/process_output\\.rs:.*Drop for TerminalRestore>::drop",
+  "src/process_output\\.rs:.*\\bprepare_launch\\b",
   "src/process_output\\.rs:.*\\brun_status_bounded\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_mode\\b",
   "src/process_output\\.rs:.*\\brun_status_bounded_with_file\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_file_and_mode\\b",
   "src/process_output\\.rs:.*\\brun_status_bounded_with_shutdown\\b",
+  "src/process_output\\.rs:.*\\brun_status_bounded_with_shutdown_mode\\b",
+  "src/process_output\\.rs:.*\\bterminate_child\\b",
+  "src/process_output\\.rs:.*\\bkill_child\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_with_mode\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_with_shutdown_mode\\b",
   "src/process_output\\.rs:.*\\brun_bounded_tail\\b",
+  "src/process_output\\.rs:.*\\brun_bounded_tail_with_mode\\b",
   # Treating every read error as EINTR, or removing O_NONBLOCK, makes other
   # process tests block forever before libtest can report the focused unit-test
   # failure. Exclude only those structurally hanging mutations; the hard-error

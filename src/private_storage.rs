@@ -149,6 +149,22 @@ impl MigrationOutcome {
 
     fn apply(self, policy: MigrationPolicy) -> Result<()> {
         match (policy, self) {
+            (_, Self::Rejected(error))
+                if matches!(
+                    error.downcast_ref::<crate::process_output::CaptureError>(),
+                    Some(crate::process_output::CaptureError::Interrupted)
+                ) =>
+            {
+                Err(error).context("Managed storage repair interrupted")
+            }
+            (_, Self::Rejected(error))
+                if matches!(
+                    error.downcast_ref::<crate::process_output::CaptureError>(),
+                    Some(crate::process_output::CaptureError::Termination(_))
+                ) =>
+            {
+                Err(error).context("Managed storage repair cleanup failed")
+            }
             (MigrationPolicy::SharedCredentials, Self::Rejected(error)) => {
                 Err(error).context("Shared credential storage failed validation")
             }
@@ -576,6 +592,31 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::PermissionDenied
         );
+        for policy in [
+            MigrationPolicy::Independent,
+            MigrationPolicy::SharedCredentials,
+        ] {
+            let interrupted = apply_migration_policy(
+                policy,
+                Err(
+                    anyhow::Error::new(crate::process_output::CaptureError::Interrupted)
+                        .context("Failed to run privileged repair"),
+                ),
+            )
+            .unwrap_err();
+            assert!(interrupted.to_string().contains("interrupted"));
+            let cleanup_failed = apply_migration_policy(
+                policy,
+                Err(
+                    anyhow::Error::new(crate::process_output::CaptureError::Termination(
+                        std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                    ))
+                    .context("Failed to stop privileged repair"),
+                ),
+            )
+            .unwrap_err();
+            assert!(cleanup_failed.to_string().contains("cleanup failed"));
+        }
     }
 
     #[test]

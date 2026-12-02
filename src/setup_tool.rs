@@ -152,20 +152,17 @@ fn read_apt_configuration(path: &Path) -> Result<Vec<u8>, SetupToolError> {
     match fs::read(path) {
         Ok(contents) => Ok(contents),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut command = apt_cat_command(path)?.build();
-            let output = crate::process_output::run_bounded(
-                &mut command,
-                crate::process_output::CapturePolicy {
+            let output = apt_cat_command(path)?
+                .capture_bounded_output(crate::process_output::CapturePolicy {
                     stdout_max: APT_CONFIG_CAPTURE_LIMIT,
                     stderr_max: 4096,
                     completion: crate::process_output::CompletionPolicy::Deadline(
                         APT_CONFIG_READ_DEADLINE,
                     ),
-                },
-            )
-            .map_err(|error| SetupToolError::AptConfiguration {
-                reason: format!("elevated configuration read failed: {error}"),
-            })?;
+                })
+                .map_err(|error| SetupToolError::AptConfiguration {
+                    reason: format!("elevated configuration read failed: {error}"),
+                })?;
             if !output.status.success() {
                 return Err(SetupToolError::AptConfiguration {
                     reason: format!("elevated configuration read exited with {}", output.status),
@@ -692,7 +689,6 @@ impl SetupTool {
         Ok(Self::root_timeout_command(&sudo, &timeout, deadline).arg(tool.launch_path()))
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn sudo_command(deadline: Duration) -> Result<Cmd> {
         let sudo = Self::Sudo.resolve()?;
         let timeout = Self::Timeout.resolve()?;
@@ -707,6 +703,7 @@ impl SetupTool {
         let root_deadline = deadline.saturating_add(Duration::from_secs(30));
         TrustedLaunchContext::system()
             .command(sudo)
+            .foreground_sudo()
             .env("PATH", SYSTEM_HELPER_PATH)
             .arg("--")
             .arg(timeout.launch_path())
@@ -731,6 +728,7 @@ impl SetupTool {
         // through sudo so debconf cannot block an unattended package install.
         TrustedLaunchContext::system()
             .command(sudo)
+            .foreground_sudo()
             .env("PATH", SYSTEM_HELPER_PATH)
             .env("DEBIAN_FRONTEND", "noninteractive")
             .arg("--preserve-env=DEBIAN_FRONTEND")

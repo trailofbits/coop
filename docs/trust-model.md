@@ -57,6 +57,17 @@ does not pin the executable inode or loader closure. Setup's package manager
 still delegates to trusted host package policy. See [host tool configuration](configuration.md#exact-network-host-tool-paths)
 and [backend setup](backends.md).
 
+Linux setup runs trusted `sudo` in coop's foreground terminal group when a
+password may be needed. In a background terminal job or without a controlling
+terminal, it uses noninteractive `sudo`. Cancellation
+signals the direct sudo process. Its relay behavior depends on sudo policy;
+the root-side timeout remains a second bound on the privileged command. If
+sudo resists termination, coop reports uncertain privileged cleanup after a
+bounded wait, even if sudo itself is killed. Root-side timeout is still the
+last bound on work that may survive sudo.
+Terminal settings are restored when coop still owns the terminal. Other
+bounded setup tools use isolated process groups.
+
 Guest-bound environment variables use generated `COOP_SSH_ENV_*` aliases until
 a guest shell restores their intended names. Missing aliases or failed guest
 exports stop the command. Never pass the guest environment map to a host
