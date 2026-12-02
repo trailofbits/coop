@@ -2626,7 +2626,7 @@ fn lima_name(inst: &Instance) -> crate::instance_name::LimaVmName {
 }
 
 fn lima_name_for(name: &InstanceName) -> crate::instance_name::LimaVmName {
-    crate::instance_name::LimaVmName::from_instance(name)
+    crate::instance_name::LimaVmName::from(name)
 }
 
 fn is_coop_lima_name(name: &OsStr, builder_name: Option<&str>) -> bool {

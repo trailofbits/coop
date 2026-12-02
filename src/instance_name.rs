@@ -4,10 +4,14 @@
 //! by it consists entirely of ASCII bytes, so its byte length is its character
 //! length. The two backend identities are constructed only from `InstanceName`.
 
+#[cfg(any(target_os = "macos", test))]
 use std::borrow::Borrow;
+#[cfg(any(target_os = "macos", test))]
 use std::ffi::OsStr;
 use std::fmt;
+#[cfg(any(target_os = "macos", test))]
 use std::ops::Deref;
+#[cfg(any(target_os = "macos", test))]
 use std::path::Path;
 
 use crate::config::InstanceName;
@@ -64,23 +68,25 @@ fn is_portable_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Validated Lima VM identity, including coop's prefix.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LimaVmName(String);
 
-#[cfg_attr(
-    not(any(target_os = "macos", test)),
-    expect(dead_code, reason = "Lima-only")
-)]
+#[cfg(any(target_os = "macos", test))]
 impl LimaVmName {
-    pub fn from_instance(name: &InstanceName) -> Self {
-        Self(format!("{LIMA_PREFIX}{name}"))
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl From<&InstanceName> for LimaVmName {
+    fn from(name: &InstanceName) -> Self {
+        Self(format!("{LIMA_PREFIX}{name}"))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
 impl Deref for LimaVmName {
     type Target = str;
 
@@ -89,24 +95,28 @@ impl Deref for LimaVmName {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl AsRef<OsStr> for LimaVmName {
     fn as_ref(&self) -> &OsStr {
         OsStr::new(self.as_str())
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl AsRef<Path> for LimaVmName {
     fn as_ref(&self) -> &Path {
         Path::new(self.as_str())
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl Borrow<str> for LimaVmName {
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl fmt::Display for LimaVmName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -118,10 +128,6 @@ impl fmt::Display for LimaVmName {
 pub struct GuestHostname(String);
 
 impl GuestHostname {
-    pub fn from_instance(name: &InstanceName) -> Self {
-        Self(format!("{GUEST_HOSTNAME_PREFIX}{name}"))
-    }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -132,7 +138,13 @@ impl GuestHostname {
             .strip_prefix(GUEST_HOSTNAME_PREFIX)
             .ok_or_else(|| anyhow::anyhow!("Guest hostname must start with 'coop-'"))?;
         let name = InstanceName::new(name)?;
-        Ok(Self::from_instance(&name))
+        Ok(Self::from(&name))
+    }
+}
+
+impl From<&InstanceName> for GuestHostname {
+    fn from(name: &InstanceName) -> Self {
+        Self(format!("{GUEST_HOSTNAME_PREFIX}{name}"))
     }
 }
 
@@ -390,18 +402,9 @@ mod tests {
         assert_eq!(from_basename(original).unwrap(), owned);
         let longest = "a".repeat(58);
         assert_eq!(from_basename(&longest).unwrap().as_str(), longest);
-        assert_eq!(
-            LimaVmName::from_instance(&owned).as_str(),
-            "coop-Dev-Box-01"
-        );
-        assert_eq!(
-            LimaVmName::from_instance(&owned).to_string(),
-            "coop-Dev-Box-01"
-        );
-        assert_eq!(
-            GuestHostname::from_instance(&owned).as_str(),
-            "coop-Dev-Box-01"
-        );
+        assert_eq!(LimaVmName::from(&owned).as_str(), "coop-Dev-Box-01");
+        assert_eq!(LimaVmName::from(&owned).to_string(), "coop-Dev-Box-01");
+        assert_eq!(GuestHostname::from(&owned).as_str(), "coop-Dev-Box-01");
     }
 
     #[test]
@@ -412,7 +415,7 @@ mod tests {
         assert!(from_basename("🦀🦀").is_none());
         let longest = from_basename(&"a".repeat(100)).unwrap();
         assert_eq!(longest.as_str().len(), 58);
-        assert_eq!(GuestHostname::from_instance(&longest).as_str().len(), 63);
+        assert_eq!(GuestHostname::from(&longest).as_str().len(), 63);
         let suffix = with_collision_suffix(&longest, 99).unwrap();
         assert_eq!(suffix.as_str().len(), 58);
         assert_eq!(suffix.as_str(), format!("{}-99", "a".repeat(55)));

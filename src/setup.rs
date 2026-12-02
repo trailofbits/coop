@@ -822,7 +822,7 @@ const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
 /// The validated name guarantees a 63-byte static hostname without truncation.
 fn guest_hostname(name: &InstanceName) -> crate::instance_name::GuestHostname {
-    let hostname = crate::instance_name::GuestHostname::from_instance(name);
+    let hostname = crate::instance_name::GuestHostname::from(name);
     debug_assert!(hostname.as_str().len() <= crate::instance_name::MAX_GUEST_HOSTNAME_LEN);
     hostname
 }
