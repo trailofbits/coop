@@ -483,6 +483,10 @@ interactive `coop list` repairs the disk after password entry without echoing
 the password. It also cancels coop after a root command starts and checks the
 actual root process exits and terminal echo is restored. The test removes the
 user and fixture afterward.
+
+The Linux PTY unit test also makes a child exit with echo disabled, then checks
+that coop restores it. Disabling the restoration guard makes this test fail.
+
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.

@@ -727,6 +727,28 @@ mod tests {
         const NAME: &str =
             "process_output::tests::foreground_sudo_prompt_reads_terminal_without_echo";
         match std::env::var(ROLE).as_deref() {
+            Ok("leave_echo_off") => {
+                let tty = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .unwrap();
+                let mut attributes = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut attributes) },
+                    0
+                );
+                assert_ne!(attributes.c_lflag & libc::ECHO, 0);
+                attributes.c_lflag &= !libc::ECHO;
+                assert_eq!(
+                    unsafe {
+                        libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw const attributes)
+                    },
+                    0
+                );
+                // Exit with echo disabled so only the parent guard can restore it.
+                return;
+            }
             Ok("prompt") => {
                 let mut tty = OpenOptions::new()
                     .read(true)
@@ -800,6 +822,20 @@ mod tests {
                     .foreground_sudo()
                     .run_bounded(Duration::from_secs(2))
                     .unwrap();
+
+                crate::cmd::Cmd::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--nocapture"])
+                    .env(ROLE, "leave_echo_off")
+                    .foreground_sudo()
+                    .run_bounded(Duration::from_secs(2))
+                    .unwrap();
+                let tty = File::open("/dev/tty").unwrap();
+                let mut restored = unsafe { std::mem::zeroed() };
+                assert_eq!(
+                    unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut restored) },
+                    0
+                );
+                assert_ne!(restored.c_lflag & libc::ECHO, 0);
 
                 let fixture = tempfile::tempdir().unwrap();
                 let marker = fixture.path().join("ignoring-term");
