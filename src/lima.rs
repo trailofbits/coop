@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::agents::{AgentId, AgentSet};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use semver::Version;
 
 use crate::backend::{Hostname, LogMode, SshTarget, SshUser};
 use crate::config::{CoopConfig, GiB, ImageName, Instance, InstanceName, LimaBuilderId, MiB};
@@ -24,6 +25,7 @@ use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp
 use crate::sha256_hash::Sha256Hash;
 
 const LIMA_PREFIX: &str = "coop-";
+const MIN_TEMPLATE_LIMA_VERSION: Version = Version::new(2, 1, 3);
 const UBUNTU_ARM64_IMAGE: &str = "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-arm64.img";
 const UBUNTU_AMD64_IMAGE: &str = "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img";
 
@@ -200,7 +202,7 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
     )?;
     let (profiles, _) = crate::setup::resolve_template_config(cfg, opts)?;
     crate::setup::report_skipped_claude_profile_plugins(image, &profiles, &agents);
-    check_requirements()?;
+    check_template_lima_version()?;
     let builder = BuilderContext::acquire(cfg)?;
     ensure_ssh_key(cfg, &builder.lock)?;
     if base_img.exists()
@@ -687,6 +689,7 @@ pub fn commit_disk(
     image: &ImageName,
     metadata: &TemplateConfig,
 ) -> Result<()> {
+    check_template_lima_version()?;
     let (_disk_dir, src, source) = open_instance_disk(inst, DiskAccess::Read)?;
 
     let image_dir = cfg.image_dir(image);
@@ -1207,33 +1210,38 @@ fn ssh_target_from_info(
     ))
 }
 
-// ── Setup helpers ─────────────────────────────────────────────
+// ── Image helpers ──────────────────────────────────────────────
 
-fn check_requirements() -> Result<()> {
+fn check_template_lima_version() -> Result<()> {
     eprintln!("\n=> Checking Lima requirements");
 
     let output = private_limactl()
         .context("Could not resolve limactl; install Lima with `brew install lima`")?
         .arg("--version")
-        .output();
+        .output()
+        .context("Failed to run `limactl --version`; check your Lima installation")?;
+    ensure!(
+        output.status.success(),
+        "`limactl --version` failed ({}); check your Lima installation",
+        output.status
+    );
 
-    match output {
-        Ok(o) if o.status.success() => {
-            let version = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            eprintln!("  limactl: {version}");
-        }
-        _ => {
-            bail!(
-                "limactl not found. Install it with:\n\
-                 \n\
-                 \x20   brew install lima\n\
-                 \n\
-                 Then re-run `coop setup`."
-            );
-        }
-    }
-
+    let version = require_template_lima_version(&output.stdout)?;
+    eprintln!("  limactl version {version}");
     Ok(())
+}
+
+fn require_template_lima_version(stdout: &[u8]) -> Result<Version> {
+    let version = std::str::from_utf8(stdout)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("limactl version "))
+        .and_then(|version| Version::parse(version).ok())
+        .context("Could not determine the Lima version from `limactl --version`; check your Lima installation")?;
+    ensure!(
+        version >= MIN_TEMPLATE_LIMA_VERSION,
+        "Creating coop images requires Lima {MIN_TEMPLATE_LIMA_VERSION} or newer (found {version}). If you installed Lima with Homebrew, run `brew upgrade lima`; otherwise update your Lima installation."
+    );
+    Ok(version)
 }
 
 fn ensure_ssh_key(cfg: &CoopConfig, builder_lock: &FileLock) -> Result<()> {
@@ -4929,11 +4937,53 @@ mod tests {
     }
 
     #[test]
+    fn lima_image_templates_require_at_least_version_2_1_3() {
+        for version in ["1.0.2", "2.1.2", "2.1.3-rc.1"] {
+            let output = format!("limactl version {version}\n");
+            let error = require_template_lima_version(output.as_bytes()).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("requires Lima 2.1.3 or newer"),
+                "{message}"
+            );
+            assert!(message.contains(version), "{message}");
+            assert!(message.contains("brew upgrade lima"), "{message}");
+        }
+
+        for version in ["2.1.3", "2.1.3+build", "2.3.0", "3.0.0"] {
+            let output = format!("limactl version {version}\n");
+            assert_eq!(
+                require_template_lima_version(output.as_bytes()).unwrap(),
+                Version::parse(version).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn lima_image_templates_reject_unknown_version_output() {
+        for output in [b"".as_slice(), b"limactl version unknown\n", b"\xff"] {
+            let error = require_template_lima_version(output).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Could not determine the Lima version")
+            );
+        }
+    }
+
+    #[test]
     fn commit_disk_preserves_sparse_allocation() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let Ok(root) = std::env::var("COOP_TEST_LIMA_SPARSE_ROOT") else {
             let root = tempfile::tempdir().unwrap();
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let shim = root.path().join("limactl");
+            fs::write(
+                &shim,
+                "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho 'limactl version 2.1.2'\n",
+            )
+            .unwrap();
+            fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -4941,6 +4991,7 @@ mod tests {
                 ])
                 .env("COOP_TEST_LIMA_SPARSE_ROOT", root.path())
                 .env("LIMA_HOME", root.path().join("lima"))
+                .env("PATH", root.path())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -4983,6 +5034,15 @@ mod tests {
             guest_user: GuestUser::default(),
             capabilities: std::collections::BTreeSet::new(),
         };
+        let error = commit_disk(&cfg, &inst, &image, &metadata).unwrap_err();
+        assert!(error.to_string().contains("requires Lima 2.1.3 or newer"));
+        assert!(!cfg.image_dir(&image).exists());
+
+        fs::write(
+            root.join("limactl"),
+            "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho 'limactl version 2.1.3'\n",
+        )
+        .unwrap();
         commit_disk(&cfg, &inst, &image, &metadata).unwrap();
         let copied = fs::metadata(cfg.lima_base_path(&image)).unwrap();
         assert_eq!(copied.len(), 64 * 1024 * 1024);

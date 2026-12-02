@@ -10,13 +10,20 @@ The Lima backend runs VMs through [Lima](https://lima-vm.io/), which wraps Apple
 
 ### Prerequisites
 
-Install Lima before running `coop setup`:
+Install Lima 2.1.3 or newer before running `coop setup` or `coop commit`:
 
 ```
 brew install lima
 ```
 
-Coop resolves `limactl` through the shared host-tool validator and uses a fixed helper `PATH`: `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Setup verifies that `limactl --version` is reachable there; otherwise it fails with an install hint. The macOS Nix package instead embeds its exact Lima and helper store paths at build time and trusts the immutable Nix runtime closure. Neither route selects Lima from the caller's `PATH`.
+If you installed Lima with Homebrew, run `brew upgrade lima` to update it.
+For other installations, update Lima through the original installation method.
+
+Coop checks `limactl --version` before writing image artifacts. It resolves
+`limactl` through the shared host-tool validator and uses a fixed helper `PATH`
+of `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+The macOS Nix package embeds its exact Lima and helper store paths at build
+time and trusts the immutable Nix runtime closure.
 
 ### Setup process
 
