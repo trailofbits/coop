@@ -1000,10 +1000,10 @@ builder_artifacts_absent() {
     [[ ! -e "$HOME/.coop/instances/$name" ]] \
         && ! ip -o link show | grep -Eq '(^|[[:space:]])tap[0-9]+:' \
         && ! ip link show br0 >/dev/null 2>&1 \
-        && "$forward_rules" != *'-i br0 -o br0 -j DROP'* \
-        && "$forward_rules" != *'-i br0 -o '* \
-        && "$forward_rules" != *'-o br0 '* \
-        && "$nat_rules" != *"-A POSTROUTING -o $host_iface -j MASQUERADE"* \
+        && [[ "$forward_rules" != *'-i br0 -o br0 -j DROP'* ]] \
+        && [[ "$forward_rules" != *'-i br0 -o '* ]] \
+        && [[ "$forward_rules" != *'-o br0 '* ]] \
+        && [[ "$nat_rules" != *"-A POSTROUTING -o $host_iface -j MASQUERADE"* ]] \
         && [[ -z "$(systemctl --system --no-legend list-units --state=active 'coop-vmm-*' 2>/dev/null)" ]]
 }
 
