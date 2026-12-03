@@ -10,13 +10,20 @@ The Lima backend runs VMs through [Lima](https://lima-vm.io/), which wraps Apple
 
 ### Prerequisites
 
-Install Lima before running `coop setup`:
+Install Lima 2.1.3 or newer before running `coop setup` or `coop commit`:
 
 ```
 brew install lima
 ```
 
-Coop resolves `limactl` through the shared host-tool validator and uses a fixed helper `PATH`: `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`. Setup verifies that `limactl --version` is reachable there; otherwise it fails with an install hint. The macOS Nix package instead embeds its exact Lima and helper store paths at build time and trusts the immutable Nix runtime closure. Neither route selects Lima from the caller's `PATH`.
+If you installed Lima with Homebrew, run `brew upgrade lima` to update it.
+For other installations, update Lima through the original installation method.
+
+Coop checks `limactl --version` before writing image artifacts. It resolves
+`limactl` through the shared host-tool validator and uses a fixed helper `PATH`
+of `/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`.
+The macOS Nix package embeds its exact Lima and helper store paths at build
+time and trusts the immutable Nix runtime closure.
 
 ### Setup process
 
@@ -24,13 +31,15 @@ Coop resolves `limactl` through the shared host-tool validator and uses a fixed 
 
 1. Generates a builder ID once per coop data directory, confirms the Lima name is unused, and saves it in `data_dir/lima-builder-id` before creating the VM. A saved ID in an older config is adopted instead.
 2. Generates an ed25519 SSH key pair, stored in the coop data directory.
-3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 24.04 cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script.
+3. Creates a temporary builder VM named `cb-<id>` from an Ubuntu 26.04 LTS cloud image. Project VMs use the `coop-` prefix, so a project named `builder` keeps the name `coop-builder`. The Lima YAML template includes a cloud-init provision script and Lima's netplan setting for the first-boot NIC rename.
 4. The provision script installs Docker, GitHub CLI, the coding agents selected for the image, and any profile packages, creates the guest user with SSH access, and enables services.
 5. After provisioning completes, cleans cloud-init state so it re-runs on cloned instances.
 6. Stops the builder VM and extracts its disk as the golden image.
 7. Generates a fast-start Lima template that references the golden image directly. No cloud-init provisioning runs on instance start.
 
 Only one Lima image build runs at a time for a given Lima home. On first registration, coop checks both Lima's inventory and control directory for the generated name; it does not delete a VM under a newly registered name. Coop attempts to delete its builder after extraction or failure. A retry first deletes any VM with the saved builder name, then creates a new one; coop treats that recorded name as its own. If the recorded ID is lost (for example, after removing or changing `data_dir`), an interrupted builder under the old name needs manual cleanup. Older coop versions used `coop-builder`, which may also be a project VM, so this version leaves it alone. Inspect Lima's inventory and remove it manually only if it is a leftover builder.
+
+Running `coop setup` with a cached Ubuntu 24.04 golden image detects the changed source-image recipe and rebuilds it. New instances then clone the Ubuntu 26.04 image. Existing instance disks keep their current OS; stop/start does not upgrade them. Recreate an instance to use the new image, after saving any data you need from its disk.
 
 ### How instances work
 
