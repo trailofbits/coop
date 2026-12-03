@@ -51,6 +51,7 @@ pub struct Cmd {
     env_clear: bool,
     env: Vec<(OsString, OsString)>,
     current_dir: Option<OsString>,
+    bounded_launch: crate::process_output::LaunchMode,
 }
 
 /// Stdin authority granted to a child process.
@@ -73,6 +74,7 @@ impl Cmd {
             env_clear: false,
             env: Vec::new(),
             current_dir: None,
+            bounded_launch: crate::process_output::LaunchMode::Isolated,
         }
     }
 
@@ -104,6 +106,13 @@ impl Cmd {
     /// Run the command under `sudo`.
     pub fn sudo(mut self) -> Self {
         self.sudo = true;
+        self
+    }
+
+    /// Keep a trusted sudo launcher in coop's foreground terminal group while
+    /// it authenticates. Other bounded children retain isolated process groups.
+    pub(crate) fn foreground_sudo(mut self) -> Self {
+        self.bounded_launch = crate::process_output::LaunchMode::ForegroundSudo;
         self
     }
 
@@ -143,14 +152,24 @@ impl Cmd {
     /// Build the underlying `Command` for complex use cases that
     /// need custom stdio, spawn, or other `Command` methods.
     pub fn build(&self) -> Command {
+        self.build_with_sudo_option(None)
+    }
+
+    fn build_with_sudo_option(&self, sudo_option: Option<&str>) -> Command {
         let raw_args = self.args.iter().map(Arg::value);
         let mut cmd = if self.sudo {
             let mut cmd = Command::new("sudo");
+            if let Some(option) = sudo_option {
+                cmd.arg(option);
+            }
             cmd.arg(&self.program);
             cmd.args(raw_args);
             cmd
         } else {
             let mut cmd = Command::new(&self.program);
+            if let Some(option) = sudo_option {
+                cmd.arg(option);
+            }
             cmd.args(raw_args);
             cmd
         };
@@ -170,6 +189,21 @@ impl Cmd {
             }
         }
         cmd
+    }
+
+    pub(crate) fn bounded_command(&self) -> Result<(Command, crate::process_output::LaunchMode)> {
+        use crate::process_output::{LaunchMode, TerminalState};
+
+        match self.bounded_launch {
+            LaunchMode::Isolated => Ok((self.build(), LaunchMode::Isolated)),
+            LaunchMode::ForegroundSudo => match crate::process_output::terminal_state()? {
+                TerminalState::Foreground => Ok((self.build(), LaunchMode::ForegroundSudo)),
+                TerminalState::Absent | TerminalState::Background => Ok((
+                    self.build_with_sudo_option(Some("-n")),
+                    LaunchMode::Isolated,
+                )),
+            },
+        }
     }
 
     fn describe(&self) -> String {
@@ -215,8 +249,10 @@ impl Cmd {
     pub(crate) fn run_bounded(&self, deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running: {desc}");
-        let status = crate::process_output::run_status_bounded(&mut self.build(), deadline, None)
-            .with_context(|| format!("Failed to run {desc}"))?;
+        let (mut command, mode) = self.bounded_command()?;
+        let status =
+            crate::process_output::run_status_bounded_with_mode(&mut command, deadline, None, mode)
+                .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
             bail!("{desc} exited with {status}");
         }
@@ -228,9 +264,14 @@ impl Cmd {
     pub(crate) fn run_bounded_with_file(&self, file: File, deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running (file stdin): {desc}");
-        let status =
-            crate::process_output::run_status_bounded_with_file(&mut self.build(), deadline, file)
-                .with_context(|| format!("Failed to run {desc}"))?;
+        let (mut command, mode) = self.bounded_command()?;
+        let status = crate::process_output::run_status_bounded_with_file_and_mode(
+            &mut command,
+            deadline,
+            file,
+            mode,
+        )
+        .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
             bail!("{desc} exited with {status}");
         }
@@ -241,10 +282,12 @@ impl Cmd {
     pub(crate) fn stdin_write_bounded(&self, data: &[u8], deadline: Duration) -> Result<()> {
         let desc = self.describe();
         tracing::debug!("Running (stdin pipe): {desc}");
-        let status = crate::process_output::run_status_bounded(
-            self.build().stdout(Stdio::null()),
+        let (mut command, mode) = self.bounded_command()?;
+        let status = crate::process_output::run_status_bounded_with_mode(
+            command.stdout(Stdio::null()),
             deadline,
             Some(data),
+            mode,
         )
         .with_context(|| format!("Failed to run {desc}"))?;
         if !status.success() {
@@ -297,20 +340,26 @@ impl Cmd {
 
     pub(crate) fn capture_bounded(&self, deadline: Duration, max_output: usize) -> Result<String> {
         let desc = self.describe();
-        let output = crate::process_output::run_bounded(
-            &mut self.build(),
-            crate::process_output::CapturePolicy {
-                stdout_max: max_output,
-                stderr_max: max_output,
-                completion: crate::process_output::CompletionPolicy::Deadline(deadline),
-            },
-        )
-        .with_context(|| format!("Failed to capture {desc}"))?;
+        let output = self.capture_bounded_output(crate::process_output::CapturePolicy {
+            stdout_max: max_output,
+            stderr_max: max_output,
+            completion: crate::process_output::CompletionPolicy::Deadline(deadline),
+        })?;
         if !output.status.success() {
             bail!("{desc} exited with {}", output.status);
         }
         String::from_utf8(output.stdout)
             .with_context(|| format!("{desc} produced non-UTF-8 output"))
+    }
+
+    pub(crate) fn capture_bounded_output(
+        &self,
+        policy: crate::process_output::CapturePolicy,
+    ) -> Result<crate::process_output::BoundedOutput> {
+        let desc = self.describe();
+        let (mut command, mode) = self.bounded_command()?;
+        crate::process_output::run_bounded_with_mode(&mut command, policy, mode)
+            .with_context(|| format!("Failed to capture {desc}"))
     }
 
     /// Run the command with stdout and stderr suppressed.

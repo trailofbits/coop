@@ -475,6 +475,18 @@ separate `fsck-fix` operation accepts exit code 1 (errors corrected), as defined
 The privileged helper still treats reboot-required results, error combinations,
 and signals as failures. The copy-repair probe has its own explicit bitmask
 policy for a stopped image.
+Linux CI also runs `tests/integration-sudo-prompt.py` with a disposable user
+whose sudo policy requires a password. It checks cancellation during the sudo
+prompt, terminal echo restoration, and that a headless `coop list` denies
+authentication promptly without changing the root-owned disk. A subsequent
+interactive `coop list` repairs the disk after password entry without echoing
+the password. It also cancels coop after a root command starts and checks the
+actual root process exits and terminal echo is restored. The test removes the
+user and fixture afterward.
+
+The Linux PTY unit test also makes a child exit with echo disabled, then checks
+that coop restores it. Disabling the restoration guard makes this test fail.
+
 The ignored unmount probe swaps a checked mountpoint name to an outside-mounted
 symlink between validation and `umount2`; it also checks a normal unmount.
 This host probe does not replace either VM integration gate.
@@ -537,11 +549,11 @@ parsing, or state composition:
 - `src/github_repo.rs`, `src/github_pat.rs`, `src/secret_store.rs` — slug
   parsing and secret routing
 - `src/fs_util.rs` — path manipulation helpers
-- `src/process_output.rs` — bounded concurrent stdout/stderr capture, timeout,
-  overflow, process-group cleanup, and direct-child reaping. Hermetic process
-  fixtures cover exact bounds, asymmetric pipe closure, ordinary descendants,
-  and a deliberately detached pipe holder, so this module remains fully in
-  mutation scope despite owning host IO.
+- `src/process_output.rs` — bounded concurrent stdout/stderr capture and pure
+  capture decisions remain in mutation scope. Hermetic process fixtures cover
+  exact bounds, asymmetric pipe closure, ordinary descendants, and a detached
+  pipe holder. The process and terminal adapters are excluded from mutation
+  scope and covered by process, PTY, and real-sudo integration tests.
 - `src/update_policy.rs` — updater source, tag, and release-asset identity
   policy (the shell-out orchestration remains in excluded `src/update.rs`)
 - `src/commands/` — pure input-compatibility guards, summary/message builders,

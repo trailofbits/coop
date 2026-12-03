@@ -831,7 +831,7 @@ fn preserve_log(inst: &Instance, jail_root: &Path, generation: &str) -> Result<(
 
 fn saved_journal(inst: &Instance, generation: &str, limit: usize) -> Result<Vec<u8>> {
     let unit = crate::firecracker_service::unit_for_generation(inst, generation)?;
-    let mut command = SetupTool::Journalctl
+    let (mut command, mode) = SetupTool::Journalctl
         .elevated_with_deadline(DEADLINE)?
         .args([
             "--no-pager",
@@ -841,14 +841,15 @@ fn saved_journal(inst: &Instance, generation: &str, limit: usize) -> Result<Vec<
             &unit,
             "--lines=1000",
         ])
-        .build();
-    let output = crate::process_output::run_bounded_tail(
+        .bounded_command()?;
+    let output = crate::process_output::run_bounded_tail_with_mode(
         &mut command,
         crate::process_output::CapturePolicy {
             stdout_max: limit,
             stderr_max: 4096,
             completion: crate::process_output::CompletionPolicy::Deadline(DEADLINE),
         },
+        mode,
     )
     .context("Cannot read a bounded Firecracker journal snapshot")?;
     if !output.status.success() {

@@ -560,17 +560,20 @@ impl<'a> FirecrackerVm<'a, Running> {
                 crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
             };
             let journalctl = crate::setup_tool::SetupTool::Journalctl.resolve()?;
-            let command = crate::setup_tool::SetupTool::Sudo
-                .command()?
-                .arg("--")
-                .arg(journalctl.launch_path())
-                .args([
-                    "--no-pager",
-                    "--quiet",
-                    "--output=cat",
-                    "--unit",
-                    service.unit(),
-                ]);
+            let command = match mode {
+                LogMode::Follow => crate::setup_tool::SetupTool::Sudo.command()?.arg("--"),
+                LogMode::Snapshot => {
+                    crate::setup_tool::SetupTool::sudo_command(Duration::from_secs(30))?
+                }
+            }
+            .arg(journalctl.launch_path())
+            .args([
+                "--no-pager",
+                "--quiet",
+                "--output=cat",
+                "--unit",
+                service.unit(),
+            ]);
             return match mode {
                 LogMode::Follow => command.args(["--follow", "--lines=10"]).run(),
                 LogMode::Snapshot => command

@@ -43,6 +43,12 @@ jobs:
           sudo apt-get install -y cmake iproute2 iptables iputils-ping jq rsync \
             util-linux openssh-client openssh-server zsh
 
+      - name: Password-required sudo regression
+        run: |
+          cargo build --bin coop
+          cargo test -p coop --lib --no-run --message-format=json > target/sudo-test-artifacts.json
+          sudo python3 tests/integration-sudo-prompt.py target/debug/coop target/sudo-test-artifacts.json
+
       - name: Unit tests
         run: cargo test --workspace
 
@@ -181,6 +187,8 @@ jobs:
         run: cargo test --test lima_lookup --test lima_mount_guard
       - name: Prove private init clears inherited ACLs
         run: cargo test --lib commands::admin::tests::init_removes_inherited_read_acls -- --exact
+      - name: Clippy (macOS)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Integration harness regression tests (macOS Bash)
         run: >-
           python3 tests/test-integration-probes.py
