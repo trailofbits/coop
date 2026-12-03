@@ -2435,7 +2435,7 @@ pub(crate) fn cmd_destroy(
     all: bool,
 ) -> Result<()> {
     if all {
-        purge_all_data(be, cfg)?;
+        let _builder_lock = purge_all_data(be, cfg)?;
         tracing::info!("All resources cleaned up");
     } else {
         let inst = cfg.resolve_instance(name)?;

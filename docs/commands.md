@@ -183,10 +183,10 @@ coop setup [FLAGS]
 The Linux `--post-install` script runs in its own shell. Its filesystem changes
 remain in the image, while its shell variables, working directory, and `exit 0`
 do not skip the final image marker and cleanup. A nonzero exit fails the build.
-Linux base images built by the former host chroot are rebuilt in the builder VM
-on the next `coop setup`. A committed checkpoint needs `--rebuild` when setup
-inputs change, because replacing it would discard guest changes. Older Linux
-images whose origin is unknown need the same explicit choice when stale.
+Linux images built by the former host chroot have unknown origin metadata.
+Use `--rebuild` to replace one with a builder VM image. Rebuilding a committed
+checkpoint discards its guest changes, so inspect the image first. An image
+with unknown origin is not replaced implicitly when setup inputs change.
 
 Setup confirmations default to no. Empty input, end-of-file, and non-terminal
 stdin decline the action; pass `--yes` for an intentional non-interactive run.

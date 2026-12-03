@@ -2828,8 +2828,6 @@ fn create_ext4_image(cfg: &CoopConfig, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The old image is still staged;
-/// only this disposable instance's disk is ever booted or modified by guests.
 #[cfg(target_os = "linux")]
 fn ensure_firecracker_builder_name(cfg: &CoopConfig) -> Result<InstanceName> {
     if let Some(name) = cfg.firecracker_builder_name()? {
@@ -2868,17 +2866,29 @@ fn recover_firecracker_builder(cfg: &CoopConfig, name: &InstanceName) -> Result<
     cleanup_builder_vm(cfg, &previous).context("Cannot recover interrupted Firecracker builder")
 }
 
-/// Hold the builder lifecycle lock until `destroy --all` or uninstall has
-/// finished deleting shared state, so an in-flight builder cannot reappear.
+/// Recover a builder while holding its lock. Uninstall retains the returned
+/// lock through the final data-directory wipe.
 #[cfg(target_os = "linux")]
 pub(crate) fn recover_firecracker_builder_for_purge(
     cfg: &CoopConfig,
 ) -> Result<crate::fs_util::FileLock> {
-    let lock = crate::fs_util::lock_sibling(&cfg.data_dir.join("firecracker-builder"))?;
+    let lock = lock_firecracker_builder(cfg)?;
     if let Some(name) = cfg.firecracker_builder_name()? {
         recover_firecracker_builder(cfg, &name)?;
     }
     Ok(lock)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_firecracker_builder(cfg: &CoopConfig) -> Result<crate::fs_util::FileLock> {
+    let name = cfg
+        .data_dir
+        .file_name()
+        .context("Builder data directory has no final component")?;
+    let mut sibling = name.to_os_string();
+    sibling.push(".builder-lock");
+    let directory = cfg.data_dir.with_file_name(sibling);
+    crate::fs_util::lock_private_file(&directory, std::ffi::OsStr::new("lifecycle"))
 }
 
 #[cfg(target_os = "linux")]
@@ -2904,7 +2914,7 @@ fn install_guest_packages_in_builder(
 
     // One builder identity per installation lets a retry find an interrupted
     // VMM, disk, and TAP before allocating another network identity.
-    let _builder_lock = crate::fs_util::lock_sibling(&cfg.data_dir.join("firecracker-builder"))?;
+    let _builder_lock = lock_firecracker_builder(cfg)?;
     let builder_name = ensure_firecracker_builder_name(cfg)?;
     recover_firecracker_builder(cfg, &builder_name)?;
     let (mut builder, _provisioning) =
@@ -3799,6 +3809,39 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::config::InstanceName;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_lock_survives_data_directory_wipe() {
+        use std::os::fd::AsRawFd as _;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        let lock = lock_firecracker_builder(&cfg).unwrap();
+        fs::create_dir(&cfg.data_dir).unwrap();
+        fs::remove_dir(&cfg.data_dir).unwrap();
+        fs::create_dir(&cfg.data_dir).unwrap();
+
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("data.builder-lock/lifecycle"))
+            .unwrap();
+        // SAFETY: probe owns a live file descriptor and flock takes no pointers.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(lock);
+        // SAFETY: probe still owns a live file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -992,9 +992,18 @@ assert json.load(sys.stdin)["agents"] == ["codex"]
 }
 
 builder_artifacts_absent() {
-    local name="$1"
+    local name="$1" forward_rules nat_rules host_iface
+    forward_rules=$(sudo -n iptables -S FORWARD) || return 1
+    nat_rules=$(sudo -n iptables -t nat -S POSTROUTING) || return 1
+    host_iface=$(ip route show default | awk '$1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }') || return 1
+    [[ -n "$host_iface" ]] || return 1
     [[ ! -e "$HOME/.coop/instances/$name" ]] \
         && ! ip -o link show | grep -Eq '(^|[[:space:]])tap[0-9]+:' \
+        && ! ip link show br0 >/dev/null 2>&1 \
+        && "$forward_rules" != *'-i br0 -o br0 -j DROP'* \
+        && "$forward_rules" != *'-i br0 -o '* \
+        && "$forward_rules" != *'-o br0 '* \
+        && "$nat_rules" != *"-A POSTROUTING -o $host_iface -j MASQUERADE"* \
         && [[ -z "$(systemctl --system --no-legend list-units --state=active 'coop-vmm-*' 2>/dev/null)" ]]
 }
 

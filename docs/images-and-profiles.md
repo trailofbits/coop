@@ -199,9 +199,9 @@ available, but suppresses script stdout and stderr, limiting failure
 diagnostics. coop hashes the script content for
 staleness detection; modifying the script causes the next `coop setup` to
 rebuild automatically for a current, complete base template. Existing Linux
-base images built by the former host chroot migrate on the next setup. A
-committed checkpoint requires `--rebuild` when setup inputs
-change, so its guest changes are not replaced implicitly. An interrupted image
+images built by the former host chroot have unknown origin metadata and need
+`--rebuild` to move to the builder VM path. Rebuilding a committed checkpoint
+discards its guest changes, so inspect the image first. An interrupted image
 publication or an older Firecracker image without the vsock listener capability
 requires an explicit `--rebuild`. The Lima backend refuses `--post-install`.
 

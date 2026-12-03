@@ -341,8 +341,6 @@ fn host_is_loopback(host: Option<&url::Host<&str>>) -> bool {
     }
 }
 
-/// Ensure the bridge exists with the host IP, then create and attach the
-/// instance's tap device. Sets up NAT rules if this is the first instance.
 fn network_time_left(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -369,14 +367,19 @@ fn network_status(cmd: &Cmd, deadline: Option<Instant>) -> Result<bool> {
     let Some(deadline) = deadline else {
         return Ok(cmd.status_ok());
     };
-    let status = crate::process_output::run_status_bounded(
-        cmd.build().stdout(Stdio::null()).stderr(Stdio::null()),
+    let (mut command, mode) = cmd.bounded_command()?;
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let status = crate::process_output::run_status_bounded_with_mode(
+        &mut command,
         network_time_left(deadline)?,
         None,
+        mode,
     )?;
     Ok(status.success())
 }
 
+/// Ensure the bridge exists with the host IP, then create and attach the
+/// instance's tap device. Sets up NAT rules if this is the first instance.
 pub fn setup_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
     let policy = production_network_policy()?;
     let tools = SetupNetworkTools::resolve(cfg, &policy)?;
@@ -555,7 +558,10 @@ pub(crate) fn teardown_builder_tap(cfg: &NetworkConfig, inst: &Instance) -> Resu
             .args(["link", "show", "master", BRIDGE_NAME]),
         deadline,
     )?;
-    if !ports.status.success() || !String::from_utf8_lossy(&ports.stdout).trim().is_empty() {
+    if !ports.status.success() {
+        bail!("Failed to inspect builder bridge ports");
+    }
+    if !String::from_utf8_lossy(&ports.stdout).trim().is_empty() {
         return Ok(());
     }
     let host_iface = match &cfg.host_iface {
@@ -565,15 +571,20 @@ pub(crate) fn teardown_builder_tap(cfg: &NetworkConfig, inst: &Instance) -> Resu
                 &launch.command(&ip).args(["route", "show", "default"]),
                 deadline,
             )?;
+            if !output.status.success() {
+                bail!("Failed to inspect host route during builder network teardown");
+            }
             String::from_utf8_lossy(&output.stdout)
                 .split_whitespace()
                 .skip_while(|part| *part != "dev")
                 .nth(1)
-                .map_or_else(|| "eth0".to_owned(), str::to_owned)
+                .context("No default host interface during builder network teardown")?
+                .to_owned()
         }
     };
     let sudo = resolve(NetworkTool::Sudo)?;
-    if let Ok(iptables) = resolve(NetworkTool::Iptables) {
+    let iptables = resolve(NetworkTool::Iptables)?;
+    {
         let mut isolation = vec!["-D", "FORWARD"];
         isolation.extend(GUEST_ISOLATION_SPEC);
         for args in [
@@ -613,8 +624,27 @@ pub(crate) fn teardown_builder_tap(cfg: &NetworkConfig, inst: &Instance) -> Resu
                 "ACCEPT",
             ],
         ] {
-            let _ =
-                builder_network_status(&launch.elevated(&sudo, &iptables).args(args), deadline)?;
+            if !builder_network_status(&launch.elevated(&sudo, &iptables).args(&args), deadline)? {
+                let mut check = args.clone();
+                let rule = if check[0] == "-t" { 2 } else { 0 };
+                check[rule] = "-C";
+                if builder_network_status(
+                    &launch.elevated(&sudo, &iptables).args(&check),
+                    deadline,
+                )? {
+                    bail!("Failed to remove builder firewall rule");
+                }
+                let mut list = Vec::new();
+                if rule == 2 {
+                    list.extend(["-t", "nat"]);
+                }
+                list.extend(["-S", check[rule + 1]]);
+                builder_network_require(
+                    &launch.elevated(&sudo, &iptables).args(list),
+                    deadline,
+                    "builder firewall inspection",
+                )?;
+            }
         }
     }
     builder_network_require(
@@ -643,13 +673,15 @@ fn builder_network_output(
     if remaining.is_zero() {
         bail!("Builder network teardown deadline expired");
     }
-    crate::process_output::run_bounded(
-        &mut cmd.build(),
+    let (mut command, mode) = cmd.bounded_command()?;
+    crate::process_output::run_bounded_with_mode(
+        &mut command,
         crate::process_output::CapturePolicy {
             stdout_max: 64 * 1024,
             stderr_max: 4096,
             completion: crate::process_output::CompletionPolicy::Deadline(remaining),
         },
+        mode,
     )
     .context("Builder network teardown command failed")
 }
