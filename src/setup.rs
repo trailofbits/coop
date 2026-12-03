@@ -2972,10 +2972,11 @@ fn install_guest_packages_in_builder(
             .arg("--")
             .arg(target.addr())
             .arg("umask 077; cat > /root/.coop-builder-recipe.sh");
-        let status = crate::process_output::run_status_bounded_with_file(
+        let status = crate::process_output::run_status_bounded_with_file_and_mode(
             &mut upload,
             builder_remaining(started, deadline)?,
             input,
+            crate::process_output::LaunchMode::Isolated,
         )
         .context("Cannot send recipe to builder")?;
         if !status.success() {
@@ -2994,10 +2995,11 @@ fn install_guest_packages_in_builder(
             .arg("--")
             .arg(target.addr())
             .arg("umask 077; cat > /root/.coop-builder-run.sh");
-        let status = crate::process_output::run_status_bounded_with_file(
+        let status = crate::process_output::run_status_bounded_with_file_and_mode(
             &mut upload,
             builder_remaining(started, deadline)?,
             runner,
+            crate::process_output::LaunchMode::Isolated,
         )
         .context("Cannot send builder runner")?;
         if !status.success() {
