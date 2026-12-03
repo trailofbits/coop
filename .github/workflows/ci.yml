@@ -282,7 +282,7 @@ jobs:
 
       - name: Install cargo-binstall
         if: steps.cache-deny.outputs.cache-hit != 'true'
-        uses: cargo-bins/cargo-binstall@5885714d0a40a14b2535c6ffc051fd8e49aa9665 # v1.27.0
+        uses: cargo-bins/cargo-binstall@4b6fa09d0d1ef9740a0c332e31b9ae336f97efa0 # v1.28.0
 
       - name: Install cargo-deny
         if: steps.cache-deny.outputs.cache-hit != 'true'
@@ -333,6 +333,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
