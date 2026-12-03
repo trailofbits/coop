@@ -400,6 +400,7 @@ pub(crate) fn run_bounded_with_mode(
 /// Drain both output streams while retaining only their last bounded bytes.
 /// Oversized output alone does not terminate the child, so verbose diagnostics
 /// do not erase the exit status or their own useful tail.
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn run_bounded_tail(
     command: &mut Command,
     policy: CapturePolicy,
