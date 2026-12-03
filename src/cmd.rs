@@ -513,6 +513,14 @@ mod tests {
             other => unreachable!("unknown child stdin-policy mode: {other}"),
         };
         assert!(status.expect("run stdin-policy child"));
+
+        // Keep the parent's pipe open until it writes, and prove that the
+        // nested command did not consume the sentinel from that pipe.
+        let mut sentinel = String::new();
+        std::io::stdin()
+            .read_line(&mut sentinel)
+            .expect("read sentinel in child test");
+        assert_eq!(sentinel, "sentinel\n");
     }
 
     #[test]
