@@ -30,6 +30,7 @@ mod guest;
 mod guest_env_state;
 pub mod guest_files;
 mod host_tool;
+mod instance_name;
 mod model_apply;
 mod model_state;
 mod naming;
@@ -145,7 +146,8 @@ enum Commands {
     #[command(name = "__patch-guest-network", hide = true)]
     PatchGuestNetwork {
         mount: PathBuf,
-        hostname: String,
+        #[arg(value_parser = instance_name::GuestHostname::parse)]
+        hostname: instance_name::GuestHostname,
         ip: std::net::Ipv4Addr,
     },
     /// Internal privileged repair for a committed Firecracker rootfs.

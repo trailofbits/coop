@@ -187,6 +187,8 @@ jobs:
         run: cargo test --test lima_lookup --test lima_mount_guard
       - name: Prove private init clears inherited ACLs
         run: cargo test --lib commands::admin::tests::init_removes_inherited_read_acls -- --exact
+      - name: Lima socket path unit tests
+        run: cargo test --lib lima_socket
       - name: Clippy (macOS)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Integration harness regression tests (macOS Bash)

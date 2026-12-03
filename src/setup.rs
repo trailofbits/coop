@@ -15,11 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::config::Instance;
-use crate::config::{CoopConfig, ImageName, InstanceName};
+use crate::config::{CoopConfig, ImageName};
 use crate::guest::{
     DOCKER_PACKAGES, GH_PACKAGES, GuestUser, ProfileDef, SCRIPT_CLAUDE_CODE, SCRIPT_CODEX,
     SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK, resolve_profiles,
 };
+#[cfg(target_os = "linux")]
+use crate::instance_name::GuestHostname;
 use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
 
@@ -790,7 +792,7 @@ fn patch_guest_network(inst: &Instance) -> Result<()> {
     let mount_dir = inst.dir.join("rootfs-mount");
     let mount_str = mount_dir.display().to_string();
 
-    let hostname = guest_hostname(&inst.name);
+    let hostname = GuestHostname::from(&inst.name);
     tracing::info!(
         "Patching guest network: IP={}, hostname={hostname}",
         inst.guest_ip()
@@ -802,7 +804,7 @@ fn patch_guest_network(inst: &Instance) -> Result<()> {
         .arg(crate::privileged_disk::running_executable_path())
         .arg("__patch-guest-network")
         .arg(&mount_str)
-        .arg(&hostname)
+        .arg(hostname.as_str())
         .arg(inst.guest_ip().to_string())
         .run_bounded(SETUP_TOOL_DEADLINE)
         .context("Failed to patch guest network and identity")?;
@@ -820,18 +822,6 @@ const GUEST_HOSTS_ALIAS_IP: &str = "127.0.1.1";
 /// few hundred bytes.
 const MAX_GUEST_HOSTS_BYTES: usize = 64 * 1024;
 
-/// One byte under Linux's `HOST_NAME_MAX` of 64. `InstanceName` is limited to
-/// 58 ASCII bytes, so the `coop-` prefix always fits without truncation.
-const MAX_GUEST_HOSTNAME_LEN: usize = 63;
-
-/// The guest hostname for an instance: `coop-<name>`. The validated name
-/// guarantees this is a portable static hostname that fits `HOST_NAME_MAX`.
-fn guest_hostname(name: &InstanceName) -> String {
-    let hostname = format!("coop-{name}");
-    debug_assert!(hostname.len() <= MAX_GUEST_HOSTNAME_LEN);
-    hostname
-}
-
 /// Write `/etc/hostname` and the matching `/etc/hosts` alias inside a mounted
 /// guest rootfs.
 ///
@@ -843,7 +833,7 @@ fn guest_hostname(name: &InstanceName) -> String {
 #[cfg(target_os = "linux")]
 pub(crate) fn patch_guest_network_files(
     mount: &Path,
-    hostname: &str,
+    hostname: &GuestHostname,
     ip: std::net::Ipv4Addr,
 ) -> Result<()> {
     let network_config = format!(
@@ -863,7 +853,7 @@ pub(crate) fn patch_guest_network_files(
         format!("{hostname}\n").as_bytes(),
     )
     .context("Failed to write guest hostname")?;
-    patch_guest_hosts(mount, hostname).context("Failed to patch guest hosts file")
+    patch_guest_hosts(mount, hostname.as_str()).context("Failed to patch guest hosts file")
 }
 
 /// Install the canonical Firecracker vsock SSH units and enable the socket.
@@ -3046,6 +3036,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::config::InstanceName;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -4513,7 +4505,12 @@ mod tests {
         symlink(&sentinel, etc.join("hostname")).unwrap();
         symlink(&sentinel, etc.join("systemd/network/10-eth0.network")).unwrap();
 
-        patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap()).unwrap();
+        patch_guest_network_files(
+            root.path(),
+            &crate::instance_name::GuestHostname::parse("coop-a").unwrap(),
+            "172.16.0.2".parse().unwrap(),
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
         assert_eq!(
             fs::read_to_string(etc.join("hostname")).unwrap(),
@@ -4678,8 +4675,12 @@ mod tests {
         .unwrap();
 
         assert!(
-            patch_guest_network_files(root.path(), "coop-a", "172.16.0.2".parse().unwrap())
-                .is_err()
+            patch_guest_network_files(
+                root.path(),
+                &crate::instance_name::GuestHostname::parse("coop-a").unwrap(),
+                "172.16.0.2".parse().unwrap()
+            )
+            .is_err()
         );
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
     }
@@ -4740,40 +4741,6 @@ mod tests {
         fs::create_dir_all(root.path().join("etc/hosts")).unwrap();
         assert!(patch_guest_hosts(root.path(), "coop-a").is_err());
         assert_eq!(fs::read_dir(root.path().join("etc")).unwrap().count(), 1);
-    }
-
-    fn instance_name(name: &str) -> InstanceName {
-        InstanceName::new(name).unwrap()
-    }
-
-    #[test]
-    fn guest_hostname_prefixes_the_instance_name() {
-        assert_eq!(
-            guest_hostname(&instance_name("auditor-1")),
-            "coop-auditor-1"
-        );
-        assert_eq!(
-            guest_hostname(&instance_name("Dev-Box-01")),
-            "coop-Dev-Box-01"
-        );
-    }
-
-    #[test]
-    fn guest_hostname_preserves_the_longest_instance_name() {
-        let longest = instance_name(&"n".repeat(58));
-        assert_eq!(guest_hostname(&longest), format!("coop-{}", "n".repeat(58)));
-    }
-
-    /// The exact-fit boundary pins the guest hostname length independently of
-    /// the constant used by production code.
-    #[test]
-    fn guest_hostname_leaves_an_exactly_fitting_name_intact() {
-        let name = "n".repeat(58);
-        assert_eq!(
-            guest_hostname(&instance_name(&name)),
-            format!("coop-{name}")
-        );
-        assert_eq!(guest_hostname(&instance_name(&name)).len(), 63);
     }
 
     #[test]
