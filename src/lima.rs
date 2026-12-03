@@ -3281,7 +3281,10 @@ mod tests {
         fs::create_dir(&target).unwrap();
         let alias = root.path().join("l");
         symlink(&target, &alias).unwrap();
-        assert_eq!(effective_lima_home(&alias).unwrap(), target);
+        assert_eq!(
+            effective_lima_home(&alias).unwrap(),
+            target.canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -3307,7 +3310,7 @@ mod tests {
         fs::create_dir(&home).unwrap();
         assert_eq!(
             effective_lima_home(&alias.join("..").join("lima")).unwrap(),
-            home
+            home.canonicalize().unwrap()
         );
     }
 
