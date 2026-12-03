@@ -828,7 +828,7 @@ EOF
 
     local setup_started=$SECONDS
     if coop setup -y --image "$image" --agent codex --profile python \
-        --guest-user vscode --rebuild "${setup_args[@]}"; then
+        --guest-user vscode --rebuild "${setup_args[@]+"${setup_args[@]}"}"; then
         printf 'TIMING setup:codex-only %ds\n' "$((SECONDS - setup_started))"
         pass "Codex-only image setup"
     else
@@ -845,7 +845,7 @@ print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective
     else
         fail "image JSON records only Codex" "$HARNESS_ERR"
     fi
-    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]}" \
+    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]+"${setup_args[@]}"}" \
         && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* \
             || "$HARNESS_ERR" == *"Golden image '$image': up to date"* ]] \
         && coop images --json \
