@@ -21,7 +21,7 @@ use crate::guest::{
     SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK, resolve_profiles,
 };
 #[cfg(target_os = "linux")]
-use crate::instance_name::GuestHostname;
+use crate::instance_name::{GuestHostname, InstanceName};
 use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
 
@@ -893,7 +893,7 @@ pub(crate) fn prepare_builder_rootfs_files(mount: &Path, ip: std::net::Ipv4Addr)
         &["etc", "systemd", "system", "multi-user.target.wants"],
     )?;
     ensure_guest_directory(mount, &["root"])?;
-    patch_guest_network_files(mount, "coop-builder", ip)?;
+    patch_guest_network_files(mount, &GuestHostname::parse("coop-builder")?, ip)?;
     replace_guest_file(
         mount,
         &["etc"],
