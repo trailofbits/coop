@@ -3215,11 +3215,8 @@ fn wait_builder_provision(
             )
             .is_ok_and(|status| status.success())
         {
-            if let Some(code) = builder_recipe_exit_code(target) {
-                if let Some(stage) = builder_recipe_stage(target) {
-                    bail!("Builder recipe exited with status {code} at stage {stage}");
-                }
-                bail!("Builder recipe exited with status {code}");
+            if let Some(reason) = builder_recipe_failure_reason(target) {
+                bail!("{reason}");
             }
             bail!("Builder provisioning or listener repair failed in the guest");
         }
@@ -3233,6 +3230,11 @@ fn wait_builder_provision(
             )
             .is_ok_and(|status| status.success())
         {
+            // A marker probe can miss during listener repair even when the
+            // recipe exit code was already recorded in the guest.
+            if let Some(reason) = builder_recipe_failure_reason(target) {
+                bail!("{reason}");
+            }
             bail!("Builder provisioning unit failed in the guest");
         }
         match crate::firecracker_service::probe(builder)? {
@@ -3289,6 +3291,15 @@ fn builder_recipe_exit_code(target: &crate::backend::SshTarget) -> Option<u8> {
     .ok()?;
     output.status.success().then_some(())?;
     String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn builder_recipe_failure_reason(target: &crate::backend::SshTarget) -> Option<String> {
+    let code = builder_recipe_exit_code(target)?;
+    Some(match builder_recipe_stage(target) {
+        Some(stage) => format!("Builder recipe exited with status {code} at stage {stage}"),
+        None => format!("Builder recipe exited with status {code}"),
+    })
 }
 
 /// A fixed stage name is safe to show; arbitrary recipe output is not.
