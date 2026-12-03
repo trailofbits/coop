@@ -708,6 +708,9 @@ test_setup() {
     if [[ "$FULL" == "1" ]]; then
         args+=(--rebuild)
     fi
+    if [[ -n "${COOP_TEST_BUILDER_TIMEOUT:-}" ]]; then
+        args+=(--builder-timeout "$COOP_TEST_BUILDER_TIMEOUT")
+    fi
     if [[ -n "$PROFILES" ]]; then
         args+=(--profile "$PROFILES")
     fi
@@ -811,6 +814,9 @@ test_selective_image() {
     echo "=== Phase: selective coding-agent image ==="
     local image="selective-codex" vm="${INSTANCE}-selective"
     local setup_args=() linux_builder=0
+    if [[ -n "${COOP_TEST_BUILDER_TIMEOUT:-}" ]]; then
+        setup_args+=(--builder-timeout "$COOP_TEST_BUILDER_TIMEOUT")
+    fi
     [[ $(uname -s) == Linux ]] && linux_builder=1
     mkdir -p "$tmpdir/selective-ws"
     if [[ $linux_builder == 1 ]]; then
@@ -823,7 +829,7 @@ grep -qw reboot=k /proc/cmdline
 printf 'firecracker-builder\n' > /etc/coop-builder-witness
 systemctl disable --now ssh.service coop-vsock-ssh.socket
 EOF
-        setup_args=(--post-install "$tmpdir/builder-witness.sh")
+        setup_args+=(--post-install "$tmpdir/builder-witness.sh")
     fi
 
     local setup_started=$SECONDS
