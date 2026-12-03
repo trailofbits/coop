@@ -3780,6 +3780,20 @@ mod tests {
     }
 
     #[test]
+    fn image_recipe_hash_includes_both_source_images() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let user = GuestUser::default();
+        let script = compose_provision_script("", &[], &user);
+        let recipe = [UBUNTU_ARM64_IMAGE, UBUNTU_AMD64_IMAGE, script.as_str()].join("\n");
+
+        assert_eq!(image_recipe_hash(&cfg, &[], &user), Sha256Hash::of(recipe));
+    }
+
+    #[test]
     fn plain_setup_refuses_interrupted_publication_with_matching_metadata() {
         let root = tempfile::tempdir().unwrap();
         let cfg = CoopConfig {
