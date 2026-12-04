@@ -7508,6 +7508,7 @@ test_lima_stale_instance_recovery() {
     local lima_name="coop-$instance"
     local workspace="$tmpdir/${instance}-workspace"
     local state_dir="$HOME/.coop/instances/$instance"
+    local template="$HOME/.coop/images/default/lima-template.yaml"
     if [[ -e "$state_dir" || -L "$state_dir" ]]; then
         rmdir "$fixture_home"
         fail "create Lima recovery fixture" "instance name already exists"
@@ -7553,7 +7554,8 @@ test_lima_stale_instance_recovery() {
         mkdir -p "$workspace" 2>"$fixture_log" || exit 1
         # A stopped Lima entry without a coop record exercises the stale-name
         # replacement branch before a new project VM is created.
-        limactl create --tty=false --name="$lima_name" template:default \
+        # Reuse setup's template instead of downloading Lima's default image.
+        limactl create --tty=false --name="$lima_name" "$template" \
             >"$fixture_log" 2>&1 || exit 1
         touch "$marker" || exit 1
         attempted_up=1
