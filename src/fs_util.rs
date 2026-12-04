@@ -964,6 +964,20 @@ pub fn lock_sibling(target: &Path) -> Result<FileLock> {
     Ok(FileLock { file })
 }
 
+/// Lock a private file in a directory that remains after the target data
+/// directory is removed. The caller chooses that stable directory path.
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_private_file(directory: &Path, name: &OsStr) -> Result<FileLock> {
+    let private = PrivateDir::create(directory)?;
+    let file = normalize_lock_file(private.open_or_create_lock(name)?)?;
+    // SAFETY: the File owns a valid descriptor for the lock's lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("Failed to lock private file in {}", directory.display()));
+    }
+    Ok(FileLock { file })
+}
+
 /// Acquire a sibling lock with a bounded wait. The lock file stays outside
 /// an instance directory, so destroying that directory cannot replace the
 /// inode used by concurrent lifecycle operations.

@@ -708,6 +708,9 @@ test_setup() {
     if [[ "$FULL" == "1" ]]; then
         args+=(--rebuild)
     fi
+    if [[ -n "${COOP_TEST_BUILDER_TIMEOUT:-}" ]]; then
+        args+=(--builder-timeout "$COOP_TEST_BUILDER_TIMEOUT")
+    fi
     if [[ -n "$PROFILES" ]]; then
         args+=(--profile "$PROFILES")
     fi
@@ -810,10 +813,28 @@ test_selective_image() {
     echo ""
     echo "=== Phase: selective coding-agent image ==="
     local image="selective-codex" vm="${INSTANCE}-selective"
+    local setup_args=() linux_builder=0
+    if [[ -n "${COOP_TEST_BUILDER_TIMEOUT:-}" ]]; then
+        setup_args+=(--builder-timeout "$COOP_TEST_BUILDER_TIMEOUT")
+    fi
+    [[ $(uname -s) == Linux ]] && linux_builder=1
     mkdir -p "$tmpdir/selective-ws"
+    if [[ $linux_builder == 1 ]]; then
+        cat > "$tmpdir/builder-witness.sh" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+test -b /dev/vda
+test / -ef /proc/1/root
+grep -qw reboot=k /proc/cmdline
+printf 'firecracker-builder\n' > /etc/coop-builder-witness
+systemctl disable --now ssh.service coop-vsock-ssh.socket
+EOF
+        setup_args+=(--post-install "$tmpdir/builder-witness.sh")
+    fi
 
     local setup_started=$SECONDS
-    if coop setup -y --image "$image" --agent codex --rebuild; then
+    if coop setup -y --image "$image" --agent codex --profile python \
+        --guest-user vscode --rebuild "${setup_args[@]+"${setup_args[@]}"}"; then
         printf 'TIMING setup:codex-only %ds\n' "$((SECONDS - setup_started))"
         pass "Codex-only image setup"
     else
@@ -830,7 +851,10 @@ print("IMAGE_SIZE codex-only", next(i for i in images if i["name"] == "selective
     else
         fail "image JSON records only Codex" "$HARNESS_ERR"
     fi
-    if coop setup -y --image "$image" && coop images --json \
+    if coop setup -y --image "$image" --guest-user vscode "${setup_args[@]+"${setup_args[@]}"}" \
+        && [[ "$HARNESS_ERR" == *"Template rootfs: up to date"* \
+            || "$HARNESS_ERR" == *"Golden image '$image': up to date"* ]] \
+        && coop images --json \
         && printf '%s' "$HARNESS_OUT" | python3 -c '
 import json, sys
 images = json.load(sys.stdin)
@@ -855,6 +879,49 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         return
     fi
     GUEST_INSTANCE="$vm"
+    if [[ $linux_builder == 1 ]]; then
+        if guest_exec grep -qx firecracker-builder /etc/coop-builder-witness; then
+            pass "image provisioning ran inside the Firecracker guest"
+        else
+            fail "image provisioning ran inside the Firecracker guest" "$(guest_stderr)"
+        fi
+        local guest_name addresses expected_ip
+        guest_name=$(guest_exec hostname) || guest_name=""
+        expected_ip=$(expected_ip_from_index "$vm") || expected_ip=""
+        addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || addresses=""
+        if [[ "$guest_name" == "coop-$vm" && -n "$expected_ip" \
+            && "$addresses" == "$expected_ip/24" ]] \
+            && guest_exec systemctl is-enabled --quiet coop-instance-network.service; then
+            pass "builder image applies instance IP and hostname inside the guest"
+        else
+            fail "builder image applies instance IP and hostname inside the guest" \
+                "hostname=$guest_name, addresses=$addresses"
+        fi
+        local second_vm="${INSTANCE}-selective-two" second_ip second_addresses
+        mkdir -p "$tmpdir/selective-ws-two"
+        if coop up "$tmpdir/selective-ws-two" --name "$second_vm" --image "$image" --no-github --no-prompt; then
+            STARTED_INSTANCES+=("$second_vm")
+            GUEST_INSTANCE="$second_vm"
+            second_ip=$(expected_ip_from_index "$second_vm") || second_ip=""
+            second_addresses=$(guest_exec sh -c "ip -4 -o addr show dev eth0 | awk '{print \$4}'") || second_addresses=""
+            if [[ -n "$second_ip" && "$second_ip" != "$expected_ip" \
+                && "$second_addresses" == "$second_ip/24" \
+                && "$(guest_exec hostname)" == "coop-$second_vm" ]]; then
+                pass "two builder-image VMs use their distinct allocated IPs"
+            else
+                fail "two builder-image VMs use their distinct allocated IPs" \
+                    "expected=$second_ip, addresses=$second_addresses"
+            fi
+            if coop destroy "$second_vm"; then
+                pass "second builder-image VM cleanup"
+            else
+                fail "second builder-image VM cleanup" "$HARNESS_ERR"
+            fi
+            GUEST_INSTANCE="$vm"
+        else
+            fail "second builder-image VM boots" "$HARNESS_ERR"
+        fi
+    fi
     if guest_exec test -x /usr/local/bin/codex \
         && guest_exec test -x /usr/local/bin/codex-code-mode-host \
         && guest_exec test -x /usr/local/bin/codex-account \
@@ -862,6 +929,18 @@ assert next(i for i in images if i["name"] == "selective-codex")["agents"] == ["
         pass "Codex CLI, Code Mode host and account support are installed"
     else
         fail "Codex CLI, Code Mode host and account support are installed" "$(guest_stderr)"
+    fi
+    if [[ $linux_builder == 1 ]] \
+        && [[ "$(guest_exec id -un)" == vscode ]] \
+        && guest_exec dpkg-query -W python3-pip python3-venv >/dev/null \
+        && python3 - "$HOME/.coop/images/$image/template-config.json" <<'PY'
+import json, sys
+assert "python" in json.load(open(sys.argv[1]))["profiles"]
+PY
+    then
+        pass "builder image preserves alternate user and Python profile"
+    elif [[ $linux_builder == 1 ]]; then
+        fail "builder image preserves alternate user and Python profile" "$(guest_stderr)"
     fi
     if guest_exec test ! -e /usr/local/bin/claude \
         && guest_exec test ! -e /usr/local/bin/grok \
@@ -916,6 +995,201 @@ assert json.load(sys.stdin)["agents"] == ["codex"]
         fail "Codex-only VM cleanup" "$HARNESS_ERR"
     fi
     unset GUEST_INSTANCE
+}
+
+builder_artifacts_absent() {
+    local name="$1" forward_rules nat_rules host_iface links units
+    forward_rules=$(sudo -n iptables -S FORWARD) || return 1
+    nat_rules=$(sudo -n iptables -t nat -S POSTROUTING) || return 1
+    host_iface=$(ip route show default | awk '$1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }') || return 1
+    [[ -n "$host_iface" ]] || return 1
+    links=$(ip -o link show) || return 1
+    units=$(systemctl --system --no-legend list-units --state=active 'coop-vmm-*') || return 1
+    [[ ! -e "$HOME/.coop/instances/$name" ]] \
+        && [[ ! "$links" =~ (^|[[:space:]])tap[0-9]+: ]] \
+        && [[ ! "$links" =~ (^|[[:space:]])br0: ]] \
+        && [[ "$forward_rules" != *'-i br0 -o br0 -j DROP'* ]] \
+        && [[ "$forward_rules" != *'-i br0 -o '* ]] \
+        && [[ "$forward_rules" != *'-o br0 '* ]] \
+        && [[ "$nat_rules" != *"-A POSTROUTING -o $host_iface -j MASQUERADE"* ]] \
+        && [[ -z "$units" ]]
+}
+
+expected_ip_from_index() {
+    python3 - "$HOME/.coop/instances/$1/instance.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as state:
+    index = json.load(state)["index"]
+assert type(index) is int and 0 <= index <= 252
+print(f"172.16.0.{index + 2}")
+PY
+}
+
+wait_for_builder_pid() {
+    local name="$1"
+    for _ in {1..240}; do
+        [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+wait_for_builder_hold() {
+    local name="$1" setup_pid="$2" output="$3"
+    for _ in {1..240}; do
+        if [[ -f "$HOME/.coop/instances/$name/firecracker.pid" ]] \
+            && grep -q 'Builder test hold inside provisioning unit' "$output" \
+            && kill -0 "$setup_pid" 2>/dev/null; then
+            return 0
+        fi
+        kill -0 "$setup_pid" 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
+}
+
+published_image_unchanged() {
+    local image_dir="$1" inode="$2" config_hash="$3"
+    [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" == "$inode" \
+        && "$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)" == "$config_hash" ]]
+}
+
+test_builder_failure_recovery() {
+    [[ $(uname -s) == Linux ]] || return 0
+    echo ""
+    echo "=== Phase: Firecracker builder failure and recovery ==="
+    local image=selective-codex name image_dir original_inode original_config
+    image_dir="$HOME/.coop/images/$image"
+    name=$(cat "$HOME/.coop/firecracker-builder-name") || {
+        fail "builder persisted recovery identity" "identity file is missing"
+        return
+    }
+    original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
+    original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
+
+    printf '#!/bin/bash\necho COOP_BUILDER_OUTPUT_CANARY\necho COOP_BUILDER_ERROR_CANARY >&2\nexit 23\n' > "$tmpdir/builder-fail.sh"
+    if coop_fails setup -y --image "$image" --agent codex --rebuild \
+        --post-install "$tmpdir/builder-fail.sh" \
+        && [[ "$HARNESS_ERR" == *"Builder recipe exited with status 23"* ]] \
+        && [[ "$HARNESS_ERR" != *COOP_BUILDER_OUTPUT_CANARY* \
+            && "$HARNESS_ERR" != *COOP_BUILDER_ERROR_CANARY* \
+            && "$HARNESS_OUT" != *COOP_BUILDER_OUTPUT_CANARY* \
+            && "$HARNESS_OUT" != *COOP_BUILDER_ERROR_CANARY* ]] \
+        && builder_artifacts_absent "$name"; then
+        pass "failed builder provisioner tears down VM and TAP"
+    else
+        fail "failed builder provisioner tears down VM and TAP" "$HARNESS_ERR"
+    fi
+    if published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+        pass "failed builder leaves published image and metadata intact"
+    else
+        fail "failed builder leaves published image and metadata intact"
+    fi
+
+    printf '#!/bin/bash\nexit 0\n' > "$tmpdir/builder-early-exit.sh"
+    if coop setup -y --image "$image" --agent codex --rebuild \
+        --post-install "$tmpdir/builder-early-exit.sh" \
+        && [[ "$(stat -c %i "$image_dir/rootfs-template.ext4")" != "$original_inode" ]] \
+        && builder_artifacts_absent "$name"; then
+        pass "successful post-install exit still finalizes and publishes builder image"
+    else
+        fail "successful post-install exit still finalizes and publishes builder image" "$HARNESS_ERR"
+    fi
+    local exit_vm="${INSTANCE}-builder-exit"
+    if coop up "$tmpdir/selective-ws" --name "$exit_vm" --image "$image" --no-github --no-prompt; then
+        STARTED_INSTANCES+=("$exit_vm")
+        GUEST_INSTANCE="$exit_vm"
+        if guest_exec grep -q '"version"' /etc/coop-template \
+            && guest_exec systemctl is-enabled --quiet coop-instance-network.service \
+            && [[ "$(guest_exec hostname)" == "coop-$exit_vm" ]]; then
+            pass "post-install exit image boots with marker and instance network"
+        else
+            fail "post-install exit image boots with marker and instance network" "$(guest_stderr)"
+        fi
+        if coop destroy "$exit_vm"; then
+            pass "post-install exit image VM cleanup"
+        else
+            fail "post-install exit image VM cleanup" "$HARNESS_ERR"
+        fi
+        unset GUEST_INSTANCE
+    else
+        fail "post-install exit image boots" "$HARNESS_ERR"
+    fi
+    original_inode=$(stat -c %i "$image_dir/rootfs-template.ext4")
+    original_config=$(sha256sum "$image_dir/template-config.json" | cut -d' ' -f1)
+
+    local timeout_output="$tmpdir/builder-timeout.log" setup_pid timeout_status=0
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y \
+        --image "$image" --agent codex --rebuild --builder-timeout 300s \
+        >"$timeout_output" 2>&1 &
+    setup_pid=$!
+    local saw_timeout_hold=0
+    wait_for_builder_hold "$name" "$setup_pid" "$timeout_output" && saw_timeout_hold=1
+    for _ in {1..150}; do
+        kill -0 "$setup_pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$setup_pid" 2>/dev/null; then
+        kill -KILL "$setup_pid" 2>/dev/null || true
+    fi
+    wait "$setup_pid" 2>/dev/null || timeout_status=$?
+    if [[ "$saw_timeout_hold" == 1 && "$timeout_status" -ne 0 ]] \
+        && grep -q 'Builder provisioning did not complete within' "$timeout_output" \
+        && builder_artifacts_absent "$name" \
+        && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+        pass "live builder timeout tears down VM and TAP"
+    else
+        fail "live builder timeout tears down VM and TAP" "missing live hold, deadline error, or cleanup"
+    fi
+
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+        --rebuild >"$tmpdir/builder-interrupt.log" 2>&1 &
+    setup_pid=$!
+    if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-interrupt.log" \
+        && kill -TERM "$setup_pid" 2>/dev/null; then
+        for _ in {1..120}; do
+            kill -0 "$setup_pid" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$setup_pid" 2>/dev/null; then
+            kill -KILL "$setup_pid" 2>/dev/null || true
+        fi
+        local interrupted_status=0
+        wait "$setup_pid" 2>/dev/null || interrupted_status=$?
+        if [[ "$interrupted_status" -ne 0 ]] \
+            && grep -q 'Interrupted by signal' "$tmpdir/builder-interrupt.log" \
+            && builder_artifacts_absent "$name" \
+            && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+            pass "handled interruption tears down builder"
+        else
+            fail "handled interruption tears down builder" "builder artifacts remain"
+        fi
+    else
+        kill -KILL "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        fail "handled interruption reaches a running builder" "builder PID did not appear"
+    fi
+
+    COOP_TEST_BUILDER_HOLD_IN_UNIT=1 "$BINARY" --config "$SUITE_CONFIG" setup -y --image "$image" --agent codex \
+        --rebuild >"$tmpdir/builder-hard-kill.log" 2>&1 &
+    setup_pid=$!
+    if wait_for_builder_hold "$name" "$setup_pid" "$tmpdir/builder-hard-kill.log" \
+        && kill -KILL "$setup_pid" 2>/dev/null; then
+        wait "$setup_pid" 2>/dev/null || true
+        if coop_fails setup -y --image "$image" --agent codex --rebuild --builder-timeout 1s \
+            && builder_artifacts_absent "$name" \
+            && published_image_unchanged "$image_dir" "$original_inode" "$original_config"; then
+            pass "retry reclaims hard-interrupted builder before allocating a new one"
+        else
+            fail "retry reclaims hard-interrupted builder before allocating a new one" "$HARNESS_ERR"
+        fi
+    else
+        kill -KILL "$setup_pid" 2>/dev/null || true
+        wait "$setup_pid" 2>/dev/null || true
+        fail "hard interruption reaches a running builder" "builder PID did not appear"
+    fi
 }
 
 test_up_creates_primary_instance() {
@@ -5186,6 +5460,18 @@ test_commit_restore() {
         fail "commit exits 0" "exit code: $?; stderr: $HARNESS_ERR"
         return
     fi
+    if python3 - "$HOME/.coop/images/$snap/template-config.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as config:
+    assert json.load(config)["origin"] == "committed"
+PY
+    then
+        pass "committed image records its origin"
+    else
+        fail "committed image records its origin" "template metadata lacks committed origin"
+    fi
 
     # The committed image is an ordinary image — `coop images` lists it.
     if coop images && echo "$HARNESS_OUT" | grep -q "$snap"; then
@@ -9052,281 +9338,72 @@ PY
 
 # ── Interrupted setup test (--full only) ──────────────────────
 
-setup_session_live_count() {
-    ps -eo sid=,stat= | awk -v sid="$1" \
-        '$1 == sid && $2 !~ /^Z/ { count++ } END { print count + 0 }'
-}
-
-setup_chroot_child_live() {
-    local sid=$1 mount_path=$2 pid root
-
-    # The mount appears before setup launches chroot. Require a process whose
-    # actual root is that mount, not just another setup tool in the session.
-    while IFS= read -r pid; do
-        root=$(sudo -n readlink -- "/proc/$pid/root" 2>/dev/null) || continue
-        [[ $root == "$mount_path" ]] && return 0
-    done < <(ps -eo sid=,pid=,stat= | awk -v sid="$sid" \
-        '$1 == sid && $3 !~ /^Z/ { print $2 }')
-    return 1
-}
-
-stop_interrupted_setup_session() {
-    local sid=$1 remaining
-
-    [[ $sid =~ ^[1-9][0-9]*$ ]] || return 1
-
-    # setup's bounded subprocesses use separate process groups. A dedicated
-    # session lets the fixture stop every child left after SIGKILLing setup.
-    sudo -n pkill -TERM -s "$sid" 2>/dev/null || true
-    for _ in {1..5}; do
-        remaining=$(setup_session_live_count "$sid") || {
-            echo "  Could not inspect interrupted setup session" >&2
-            return 1
-        }
-        [[ $remaining -eq 0 ]] && return 0
-        sleep 1
-    done
-    sudo -n pkill -KILL -s "$sid" 2>/dev/null || true
-    for _ in {1..10}; do
-        remaining=$(setup_session_live_count "$sid") || {
-            echo "  Could not inspect interrupted setup session" >&2
-            return 1
-        }
-        [[ $remaining -eq 0 ]] && return 0
-        sleep 1
-    done
-    echo "  Interrupted setup session still has $remaining live process(es)" >&2
-    return 1
-}
-
 test_interrupted_setup() {
+    if [[ $(uname -s) == Linux ]]; then
+        skip "interrupted setup recovery (covered by builder selective shard)"
+        return
+    fi
     echo ""
     echo "=== Phase: interrupted setup recovery ==="
 
-    # Use a separate named image so we don't risk the default image
-    local img="interrupted-$$"
-    local mount_path="$HOME/.coop/rootfs-mount"
-
-    # Linux setup tools use separate process groups. Keep them in one session
-    # so the fixture can end descendants after crashing the setup parent.
-    local linux_session=0
-    local session_file="$tmpdir/int-session"
-    if [[ $(uname -s) == Linux ]]; then
-        linux_session=1
-        local required_tool
-        for required_tool in python3 ps pkill awk mountpoint readlink; do
-            if ! command -v "$required_tool" >/dev/null 2>&1; then
-                fail "interrupted setup prerequisites" "missing $required_tool"
-                return
-            fi
-        done
-        if mountpoint -q "$mount_path"; then
-            fail "interrupted setup starts with unmounted rootfs" "mount already active"
-            return
-        fi
-        # setsid(1) can fork when its caller is a process-group leader. Python
-        # calls setsid(2), records its own PID only after success, and execs
-        # in place; $! stays the setup PID and wait can prove SIGKILL occurred.
-        python3 -c '
-import os
-import sys
-os.setsid()
-with open(sys.argv[1], "x", encoding="ascii") as session_file:
-    session_file.write(f"{os.getpid()}\n")
-os.execvp(sys.argv[2], sys.argv[2:])
-' "$session_file" "$BINARY" setup -y --image "$img" --profile python,node \
-            >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
-    else
-        "$BINARY" setup -y --image "$img" --profile python,node \
-            >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
-    fi
-    local setup_pid=$!
-    local setup_sid=""
-
-    if [[ $linux_session -eq 1 ]]; then
-        # The launcher writes this private handoff only after setsid(2)
-        # succeeds. It remains available even if setup exits immediately.
-        for _ in {1..20}; do
-            if [[ -s $session_file ]]; then
-                IFS= read -r setup_sid < "$session_file" || true
-                break
-            fi
-            sleep 0.1
-        done
-        if [[ $setup_sid != "$setup_pid" ]]; then
-            kill -9 "$setup_pid" 2>/dev/null || true
-            wait "$setup_pid" 2>/dev/null || true
-            fail "interrupted setup isolated session" "leader PID and session ID differ"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-    fi
-
-    # On Linux, interrupt while the template mount is active. The old broad
-    # log marker could fire during download, before recovery had any mount to
-    # clean up. The Lima path retains its existing build marker.
-    local waited=0
-    local wait_limit=90
-    [[ $linux_session -eq 1 ]] && wait_limit=240
-    while [[ $waited -lt $wait_limit ]]; do
-        # Check if process already exited (build finished before we could kill)
+    local img="interrupted-$$" setup_pid waited=0 wait_rc=0 kill_rc=0
+    "$BINARY" setup -y --image "$img" --profile python,node \
+        >"$tmpdir/int-stdout" 2>"$tmpdir/int-stderr" &
+    setup_pid=$!
+    while [[ $waited -lt 90 ]]; do
         if ! kill -0 "$setup_pid" 2>/dev/null \
                 || [[ $(ps -o stat= -p "$setup_pid" 2>/dev/null) == Z* ]]; then
             break
         fi
-        if [[ $linux_session -eq 1 ]] \
-                && mountpoint -q "$mount_path" \
-                && setup_chroot_child_live "$setup_sid" "$mount_path"; then
-            break
-        fi
-        if [[ $linux_session -eq 0 ]] \
-                && grep -qi "building\|installing\|Starting builder\|downloading" \
-                    "$tmpdir/int-stderr" 2>/dev/null; then
+        if grep -qi "building\|installing\|Starting builder\|downloading" \
+                "$tmpdir/int-stderr" 2>/dev/null; then
             break
         fi
         sleep 1
         waited=$((waited + 1))
     done
-
     if ! kill -0 "$setup_pid" 2>/dev/null \
             || [[ $(ps -o stat= -p "$setup_pid" 2>/dev/null) == Z* ]]; then
-        # A completed build cannot be interrupted; an early error is a test
-        # failure, not a reason to skip the recovery check.
-        local setup_rc=0
-        wait "$setup_pid" 2>/dev/null || setup_rc=$?
-        if [[ $linux_session -eq 1 ]] \
-                && ! stop_interrupted_setup_session "$setup_sid"; then
-            fail "interrupted setup fixture stopped" "live descendants remain"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-        if [[ $linux_session -eq 1 ]]; then
-            fail "interrupted setup reached build" "setup exited before interruption (status $setup_rc)"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-        elif [[ $setup_rc -eq 0 ]]; then
-            skip "interrupted setup" "build completed before kill"
-        else
-            fail "interrupted setup reached build" "setup exited before interruption"
-        fi
-        [[ $linux_session -eq 0 ]] && coop images --delete "$img" 2>/dev/null || true
-        return
-    fi
-
-    if [[ $linux_session -eq 1 ]] \
-            && { ! mountpoint -q "$mount_path" \
-                || [[ ! -f "$HOME/.coop/images/$img/rootfs-template.ext4.new" ]] \
-                || ! setup_chroot_child_live "$setup_sid" "$mount_path"; }; then
-        kill -9 "$setup_pid" 2>/dev/null || true
         wait "$setup_pid" 2>/dev/null || true
-        if ! stop_interrupted_setup_session "$setup_sid"; then
-            fail "interrupted setup fixture stopped" "live descendants remain"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-        fail "interrupted setup reached its chroot child" "no live chroot child after ${waited}s"
-        echo "  Retaining interrupted setup image $img for inspection" >&2
+        fail "interrupted setup reached build" "setup exited before interruption"
+        coop images --delete "$img" 2>/dev/null || true
         return
     fi
-    [[ $linux_session -eq 1 ]] && pass "interrupted setup entered chroot"
-
-    # Let it get deeper into the build
-    [[ $linux_session -eq 0 ]] && sleep 5
-
-    # SIGKILL — bypasses signal handlers, simulates a crash. Require the
-    # signal exit status so a process that finished during the race cannot
-    # make this recovery check pass without an actual interruption.
-    local kill_rc=0 wait_rc=0
+    sleep 5
     kill -9 "$setup_pid" 2>/dev/null || kill_rc=$?
     wait "$setup_pid" 2>/dev/null || wait_rc=$?
     if [[ $kill_rc -ne 0 || $wait_rc -ne 137 ]]; then
-        if [[ $linux_session -eq 1 ]] \
-                && ! stop_interrupted_setup_session "$setup_sid"; then
-            fail "interrupted setup fixture stopped" "live descendants remain"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
         fail "setup killed mid-build (SIGKILL)" "signal rc=$kill_rc, wait status=$wait_rc"
-        if [[ $linux_session -eq 1 ]]; then
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-        else
-            coop images --delete "$img" 2>/dev/null || true
-        fi
+        coop images --delete "$img" 2>/dev/null || true
         return
     fi
     pass "setup killed mid-build (SIGKILL)"
 
-    if [[ $linux_session -eq 1 ]]; then
-        if ! setup_chroot_child_live "$setup_sid" "$mount_path"; then
-            if ! stop_interrupted_setup_session "$setup_sid"; then
-                fail "interrupted setup fixture stopped" "live descendants remain"
-            fi
-            fail "interrupted setup left an orphaned chroot child" "none remained after SIGKILL"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-        pass "interrupted setup left an orphaned chroot child"
-
-        # The parent died without running MountGuard. End the fixture's
-        # orphaned chroot work before checking recovery; a live child can
-        # legitimately keep the mount busy beyond recovery's 90s deadline.
-        if ! stop_interrupted_setup_session "$setup_sid"; then
-            fail "interrupted setup fixture stopped" "live descendants remain"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-        # Recovery must see the mount left by the crash. This trips if the
-        # fixture was killed before mounting or cleanup already removed it.
-        if mountpoint -q "$mount_path"; then
-            pass "interrupted rootfs remains mounted for recovery"
-        else
-            fail "interrupted rootfs remains mounted for recovery" "mount absent"
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-            return
-        fi
-    fi
-
-    # Retry — setup should clean up leftover state and succeed
     if coop setup -y --image "$img" --profile python,node; then
         pass "setup succeeds after interrupted build"
     else
-        fail "setup succeeds after interrupted build" "exit code: $?"
-        echo "stderr: $HARNESS_ERR"
-        if [[ $linux_session -eq 1 ]]; then
-            local mount_state=unmounted
-            mountpoint -q "$mount_path" && mount_state=mounted
-            echo "recovery diagnostics: rootfs=$mount_state, fixture session live=$(setup_session_live_count "$setup_sid")"
-        fi
-        if [[ $linux_session -eq 1 ]]; then
-            echo "  Retaining interrupted setup image $img for inspection" >&2
-        else
-            coop images --delete "$img" 2>/dev/null || true
-        fi
+        fail "setup succeeds after interrupted build" "$HARNESS_ERR"
+        coop images --delete "$img" 2>/dev/null || true
         return
     fi
 
-    # Verify the image works: start a VM and check basic connectivity
-    local inst_name="${INSTANCE}-recovery"
-    local recovery_ws="$tmpdir/${inst_name}-ws"
+    local inst_name="${INSTANCE}-recovery" recovery_ws="$tmpdir/${INSTANCE}-recovery-ws"
     mkdir -p "$recovery_ws"
     if coop up "$recovery_ws" --name "$inst_name" --no-agents --image "$img"; then
         STARTED_INSTANCES+=("$inst_name")
         pass "up from recovered image exits 0"
     else
-        fail "up from recovered image exits 0" "exit code: $?"
+        fail "up from recovered image exits 0" "$HARNESS_ERR"
         coop images --delete "$img" 2>/dev/null || true
         return
     fi
-
     GUEST_INSTANCE="$inst_name"
-    local reply
-    if reply=$(guest_exec echo ok) && [[ "$reply" == *ok* ]]; then
+    if [[ $(guest_exec echo ok) == *ok* ]]; then
         pass "guest SSH works after recovery"
     else
-        fail "guest SSH works after recovery" "reply: '$reply'"
+        fail "guest SSH works after recovery" "$(guest_stderr)"
     fi
     unset GUEST_INSTANCE
-
-    # Clean up
     coop destroy "$inst_name" 2>/dev/null || true
     untrack_instance "$inst_name"
     coop images --delete "$img" 2>/dev/null || true
@@ -10308,6 +10385,7 @@ EOF
 
     if [[ "$SHARD" == selective ]]; then
         run_timed_test test_selective_image
+        run_timed_test test_builder_failure_recovery
         summary
         return
     fi

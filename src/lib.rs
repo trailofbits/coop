@@ -154,6 +154,13 @@ enum Commands {
     #[cfg(target_os = "linux")]
     #[command(name = "__patch-guest-vsock-listener", hide = true)]
     PatchGuestVsockListener { mount: PathBuf },
+    /// Internal privileged preparation of a temporary Linux builder rootfs.
+    #[cfg(target_os = "linux")]
+    #[command(name = "__prepare-builder-rootfs", hide = true)]
+    PrepareBuilderRootfs {
+        mount: PathBuf,
+        ip: std::net::Ipv4Addr,
+    },
 
     /// Ensure an environment for a project directory exists and is running.
     ///
@@ -259,7 +266,7 @@ enum Commands {
         /// Extra apt packages to install (comma-separated; Linux/Firecracker only)
         #[arg(long, value_delimiter = ',')]
         extra_packages: Vec<String>,
-        /// Path to a post-install script to run in the chroot (Linux/Firecracker only)
+        /// Path to a post-install script to run during Linux image setup
         #[arg(long)]
         post_install: Option<String>,
         /// Template rootfs size in GiB: bare, G/g, or GiB (default: 8)
@@ -1011,6 +1018,11 @@ pub fn run() -> Result<()> {
         return setup::patch_guest_vsock_listener_files(mount);
     }
 
+    #[cfg(target_os = "linux")]
+    if let Commands::PrepareBuilderRootfs { ref mount, ip } = cli.command {
+        return setup::prepare_builder_rootfs_files(mount, ip);
+    }
+
     if let Commands::Completions { shell } = cli.command {
         completions::emit(shell)?;
         return Ok(());
@@ -1116,6 +1128,10 @@ pub fn run() -> Result<()> {
         Commands::PatchGuestNetwork { .. } => unreachable!("handled before config loading"),
         #[cfg(target_os = "linux")]
         Commands::PatchGuestVsockListener { .. } => {
+            unreachable!("handled before config loading")
+        }
+        #[cfg(target_os = "linux")]
+        Commands::PrepareBuilderRootfs { .. } => {
             unreachable!("handled before config loading")
         }
         Commands::Up {
@@ -1532,6 +1548,7 @@ fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_secs(seconds))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn format_duration(duration: Duration) -> String {
     format!("{}s", duration.as_secs())
 }

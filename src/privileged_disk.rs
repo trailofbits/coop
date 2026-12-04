@@ -960,16 +960,6 @@ pub(crate) fn recover_stale_template_mount(path: &Path) -> Result<()> {
     let _mount_lock = lock_template_mount(path)?;
     recover_template_mount_under_lock(path)
 }
-pub(crate) fn mount_sub(path: &Path, name: &str) -> Result<()> {
-    invoke(&format!("mount-{name}"), path, None)
-}
-pub(crate) fn unmount_sub(path: &Path, name: &str) -> Result<()> {
-    invoke(&format!("unmount-{name}"), path, None)
-}
-pub(crate) fn write_resolv_conf(path: &Path) -> Result<()> {
-    invoke("resolv", path, None)
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "test assertions")]
 mod tests {

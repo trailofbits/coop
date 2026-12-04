@@ -139,6 +139,7 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: crate::guest::GuestUser::default(),
             capabilities: std::collections::BTreeSet::default(),
+            origin: crate::setup::ImageOrigin::Built,
         };
         let mut intent = RestoreIntent {
             image: target,
