@@ -7490,6 +7490,94 @@ test_host_mount() {
     rm -rf "$mount_dir"
 }
 
+test_lima_stale_instance_recovery() {
+    if [[ "$(uname -s)" != Darwin ]]; then
+        skip "Lima stale instance recovery" "macOS only"
+        return
+    fi
+
+    echo ""
+    echo "=== Phase: Lima stale instance recovery ==="
+
+    local fixture_home
+    fixture_home=$(mktemp -d /tmp/coop-lima-stale.XXXXXXXXXXXX) || {
+        fail "create Lima recovery fixture home"
+        return
+    }
+    local instance="stale-${fixture_home##*.}"
+    local lima_name="coop-$instance"
+    local workspace="$tmpdir/${instance}-workspace"
+    local state_dir="$HOME/.coop/instances/$instance"
+    local template="$HOME/.coop/images/default/lima-template.yaml"
+    if [[ -e "$state_dir" || -L "$state_dir" ]]; then
+        rmdir "$fixture_home"
+        fail "create Lima recovery fixture" "instance name already exists"
+        return
+    fi
+
+    if (
+        export LIMA_HOME="$fixture_home"
+        local lima_dir="$LIMA_HOME/$lima_name"
+        local marker="$lima_dir/coop-stale-marker"
+        local attempted_up=0
+        local fixture_log="$tmpdir/lima-stale-recovery.log"
+
+        cleanup_lima_stale_fixture() {
+            local status=$?
+            local retry_coop_destroy=0
+            trap - EXIT
+            if [[ "$attempted_up" == 1 ]] &&
+                ! coop destroy "$instance" >>"$fixture_log" 2>&1; then
+                retry_coop_destroy=1
+            fi
+            if [[ -e "$lima_dir" || -L "$lima_dir" ]] &&
+                ! limactl delete --force "$lima_name" >>"$fixture_log" 2>&1; then
+                printf '%s\n' "limactl delete failed for recovery fixture" >>"$fixture_log"
+                status=1
+            fi
+            if [[ "$retry_coop_destroy" == 1 ]] &&
+                ! coop destroy "$instance" >>"$fixture_log" 2>&1; then
+                printf '%s\n' "coop destroy failed for recovery fixture" >>"$fixture_log"
+                status=1
+            fi
+            if [[ -e "$state_dir" || -L "$state_dir" ]]; then
+                printf '%s\n' "coop instance record remains after recovery fixture" >>"$fixture_log"
+                status=1
+            fi
+            if [[ ! -e "$lima_dir" && ! -L "$lima_dir" && ! -e "$state_dir" ]]; then
+                rm -rf "$LIMA_HOME" || status=1
+            fi
+            exit "$status"
+        }
+        trap cleanup_lima_stale_fixture EXIT
+
+        mkdir -p "$workspace" 2>"$fixture_log" || exit 1
+        # A stopped Lima entry without a coop record exercises the stale-name
+        # replacement branch before a new project VM is created.
+        # Reuse setup's template instead of downloading Lima's default image.
+        limactl create --tty=false --name="$lima_name" "$template" \
+            >"$fixture_log" 2>&1 || exit 1
+        touch "$marker" || exit 1
+        attempted_up=1
+        if ! coop up "$workspace" --name "$instance" --no-agents; then
+            printf '%s\n' "$HARNESS_ERR" >>"$fixture_log"
+            exit 1
+        fi
+        if [[ -e "$marker" ]]; then
+            printf '%s\n' "stale Lima entry survived replacement" >>"$fixture_log"
+            exit 1
+        fi
+        if ! coop exec "$instance" -- true; then
+            printf '%s\n' "$HARNESS_ERR" >>"$fixture_log"
+            exit 1
+        fi
+    ); then
+        pass "coop replaces a stale Lima instance and reaches its guest"
+    else
+        fail "coop replaces a stale Lima instance" "$(tail -5 "$tmpdir/lima-stale-recovery.log")"
+    fi
+}
+
 test_lima_mount_state_boundary() {
     if [[ "$(uname -s)" != Darwin ]]; then
         skip "Lima writable mount state boundary" "macOS only"
@@ -10405,6 +10493,7 @@ EOF
         run_timed_test test_up_project_workflow
         run_timed_test test_git_repo
         run_timed_test test_host_mount
+        run_timed_test test_lima_stale_instance_recovery
         run_timed_test test_lima_mount_state_boundary
         run_timed_test test_host_mount_custom_guest_path
         run_timed_test test_port_forwards
