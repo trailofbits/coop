@@ -404,13 +404,15 @@ from cargo-mutants. Run such checks only in an authorized test environment;
 read-only CI review must report them as unrun when contributor execution is
 forbidden. The concrete forwarding checks above implement this pattern for SSH.
 
-The `lima-lookup` CI job installs Lima on macOS and runs
-`cargo test --test lima_lookup`. This CLI test supplies a hostile `PATH`, requires
-a successful production `limactl --version` probe, and stops setup at SSH key
-generation before creating a VM. The required `check` job depends on this
-positive execution witness. The Darwin Nix install check exercises the packaged
-Lima route; the Linux unit regression separately executes a packaged Lima fixture
-and a helper from its embedded search path. Neither check replaces VM integration.
+The `lima-lookup` CI job installs Lima on macOS and runs the full `coop`
+library unit suite (`cargo test -p coop --lib`) alongside
+`cargo test --test lima_lookup --test lima_mount_guard`. The lookup CLI test
+supplies a hostile `PATH`, requires a successful production `limactl --version`
+probe, and stops setup at SSH key generation before creating a VM. The required
+`check` job depends on this positive execution witness. The Darwin Nix install
+check exercises the packaged Lima route; the Linux unit regression separately
+executes a packaged Lima fixture and a helper from its embedded search path.
+Neither check replaces VM integration.
 
 The trusted-host-tool unit fixtures use a private synthetic filesystem root so
 they do not depend on tools installed on the development host. They cover fixed
@@ -729,7 +731,7 @@ The `kani` CI job runs every workspace proof on PRs and pushes to `main`. It
 needs its own toolchain.
 
 Proofs live in a `#[cfg(kani)]` module so the normal build never compiles them.
-They live beside their kernels in `src/config.rs`, `src/proxy.rs`,
+They live beside their kernels in `src/config.rs`, `src/instance_name.rs`, `src/proxy.rs`,
 `src/privileged_disk.rs`, `src/setup_tool.rs`, `src/vsock_proxy.rs`,
 `src/commands/lifecycle.rs`, and `coop-proxy/src/proxy.rs`.
 
@@ -743,6 +745,21 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 ```
 
 **Current proofs:**
+
+- `portable_name_is_exact_and_preserved` — parsing accepts exactly the portable
+  public-name grammar through 58 bytes and returns the original bytes unchanged.
+- `prefixing_valid_name_preserves_grammar` — explicitly concatenating the shared
+  `coop-` prefix with any accepted name fits both derived-name limits and
+  produces a name with single internal separators.
+- `normalization_step_and_finish_preserve_grammar` — one normalization step
+  preserves a provisional name with at most one trailing separator; finishing
+  removes that separator. The bounded step invariant applies to arbitrarily
+  long input and any name budget through 58 bytes.
+- `normalization_preserves_every_valid_bounded_name` — a valid public name is
+  unchanged when used as a derived basename if it fits the name budget.
+- `every_bounded_collision_suffix_is_portable` — suffixes `-2` through `-99`
+  remain valid under any budget with room for the suffix, preserve the retained
+  base prefix, and spell the requested number exactly.
 
 - `disk_relative_add_never_wraps` — the arithmetic kernel of `DiskSize::resolve`'s
   relative branch (`current.checked_add(delta)`): for any two non-zero `u32`
@@ -791,6 +808,11 @@ cargo kani --workspace --harness disk_relative_add_never_wraps
 - `apt_directive_separator_handles_comments` — a block comment separates a
   directive when it contains a newline or is followed by whitespace; a line
   comment separates one only when it ends with a newline.
+
+The parser, normalization, and suffix proofs operate on production byte code.
+The prefixing proof checks byte concatenation, but does not model the `String`
+formatting in the derived-name constructors. Unit tests check their exact
+output from a validated `InstanceName`.
 
 The APT proofs cover byte-index decisions shared by the configuration scanner
 and directive parser. They do not establish equivalence with APT's full grammar

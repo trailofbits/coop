@@ -151,8 +151,7 @@ fn canonicalize(path: &str) -> Option<RepoSlug> {
 ///
 /// Prefers the canonical GitHub slug's repo segment; otherwise falls back to
 /// the URL's trailing path segment (with any `.git` suffix stripped). The
-/// basename is sanitized to the portable instance-name charset and capped at
-/// 55 chars to leave room for collision suffixes.
+/// basename is normalized to a portable instance name.
 /// Returns `None` when nothing usable remains.
 pub(crate) fn git_repo_default_instance_name(repo_url: &str) -> Option<InstanceName> {
     let base = parse_repo_slug_from_url(repo_url)
@@ -164,8 +163,7 @@ pub(crate) fn git_repo_default_instance_name(repo_url: &str) -> Option<InstanceN
                 .next()
                 .map(|s| s.trim_end_matches(".git").to_string())
         })?;
-    let sanitized = crate::config::sanitize_instance_basename(&base)?;
-    InstanceName::new(&sanitized).ok()
+    crate::instance_name::from_basename(&base)
 }
 
 /// Detect the `owner/repo` slug for the GitHub remote of `git_dir`.
@@ -307,24 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn git_repo_default_instance_name_removes_leading_hyphens() {
-        let name = git_repo_default_instance_name("https://example.com/org/_-widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-
-        let name = git_repo_default_instance_name("https://example.com/org/--widget").unwrap();
-        assert_eq!(name.as_str(), "widget");
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_caps_long_basenames() {
-        let long = format!("https://example.com/org/{}.git", "a".repeat(200));
-        let name = git_repo_default_instance_name(&long).unwrap();
-        assert_eq!(name.as_str().len(), 55);
-        assert!(name.as_str().chars().all(|c| c == 'a'));
-    }
-
-    #[test]
-    fn git_repo_default_instance_name_is_portable() {
+    fn git_repo_default_instance_name_normalizes_repo_basename() {
         let name =
             git_repo_default_instance_name("https://example.com/org/_my--repo_.git").unwrap();
         assert_eq!(name.as_str(), "my-repo");

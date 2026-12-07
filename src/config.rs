@@ -21,6 +21,9 @@ use crate::cmd::Cmd;
 #[cfg(target_os = "linux")]
 use crate::firecracker_install::require_managed_path;
 use crate::guest_env_state::EnvVarName;
+pub use crate::instance_name::InstanceName;
+#[cfg(not(target_os = "macos"))]
+use crate::instance_name::MAX_INSTANCE_NAME_LEN;
 use crate::naming::validate_safe_chars;
 use crate::paths::GuestPath;
 
@@ -2028,106 +2031,6 @@ impl<'de> Deserialize<'de> for LocalModel {
 /// Permissive local servers (Ollama, LM Studio, vLLM) ignore the value.
 pub const LOCAL_MODEL_AUTH_FALLBACK: &str = "coop-local";
 
-// Firecracker prefixes `coop-` to the guest hostname and keeps it within
-// 63 bytes. Lima uses the same prefix and allows up to 76 bytes.
-const MAX_INSTANCE_NAME_LEN: usize = 58;
-const MAX_DERIVED_INSTANCE_NAME_LEN: usize = MAX_INSTANCE_NAME_LEN - 3;
-
-fn validate_instance_name(name: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("Instance name must not be empty");
-    }
-    if name.len() > MAX_INSTANCE_NAME_LEN {
-        bail!(
-            "Instance name too long ({} chars, max {MAX_INSTANCE_NAME_LEN})",
-            name.len()
-        );
-    }
-    if let Some(c) = name
-        .chars()
-        .find(|c| !matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '-'))
-    {
-        let mut msg = format!(
-            "Instance name contains invalid character '{c}' \
-             (allowed: a-z, A-Z, 0-9, '-')"
-        );
-        if looks_like_path(name) {
-            msg.push_str(
-                ".\nIf you meant to create or reconnect to a project environment, \
-                 use `coop up <PATH>`",
-            );
-        }
-        bail!(msg);
-    }
-    if name.starts_with('-') {
-        bail!("Instance name must not start with '-'");
-    }
-    if name.ends_with('-') {
-        bail!("Instance name must not end with '-'");
-    }
-    if name.contains("--") {
-        bail!("Instance name must not contain adjacent '-' characters");
-    }
-    Ok(())
-}
-
-/// Whether a rejected instance name looks like the user typed a filesystem
-/// path by mistake (e.g. `coop start ~/projects/foo`). Used only to enrich
-/// the validation error with a hint toward `coop up <PATH>`.
-fn looks_like_path(name: &str) -> bool {
-    name.contains('/') || name.starts_with('~')
-}
-
-/// Validated instance name. Construction guarantees the name matches
-/// `[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*` with at most 58 bytes, so downstream code
-/// (path construction, shell commands, SSH config blocks) need not re-check it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct InstanceName(String);
-
-impl InstanceName {
-    pub fn new(name: &str) -> Result<Self> {
-        validate_instance_name(name)?;
-        Ok(Self(name.to_string()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for InstanceName {
-    #[mutants::skip] // equivalent: trivial forwarder; a test would duplicate the as_str() coverage above
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl AsRef<str> for InstanceName {
-    #[mutants::skip] // equivalent: trivial forwarder; a test would duplicate the as_str() coverage above
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl PartialEq<str> for InstanceName {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == other
-    }
-}
-
-impl Serialize for InstanceName {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for InstanceName {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::new(&s).map_err(serde::de::Error::custom)
-    }
-}
-
 const MAX_IMAGE_NAME_LEN: usize = 64;
 
 fn validate_image_name(name: &str) -> Result<()> {
@@ -2224,42 +2127,61 @@ fn lock_dir(dir: &Path) -> Result<File> {
 
 /// Sanitize a directory basename for use as an instance name.
 ///
-/// Replaces non-alphanumeric runs with one `-` and removes leading and trailing
-/// separators. Returns `"workspace"` if the result would be empty.
-/// Truncates to 55 characters to leave room for collision suffixes.
-fn sanitize_basename(name: &str) -> String {
-    sanitize_instance_basename(name).unwrap_or_else(|| "workspace".to_string())
-}
-
-/// Derive a portable name from a workspace or repository basename.
-/// `None` lets callers choose their own fallback when no alphanumeric remains.
-pub(crate) fn sanitize_instance_basename(name: &str) -> Option<String> {
-    let mut sanitized = String::new();
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            sanitized.push(c);
-        } else if !sanitized.is_empty() && !sanitized.ends_with('-') {
-            sanitized.push('-');
-        }
+/// Returns `workspace` if no ASCII alphanumeric remains. The result is
+/// already a validated name; a colliding name is shortened before suffixing.
+fn sanitize_basename(name: &str) -> Result<InstanceName> {
+    match crate::instance_name::from_basename(name) {
+        Some(name) => Ok(name),
+        None => InstanceName::new("workspace"),
     }
-    let sanitized = sanitized.trim_end_matches('-');
-    let max = MAX_DERIVED_INSTANCE_NAME_LEN.min(sanitized.len());
-    let sanitized = sanitized[..max].trim_end_matches('-');
-    (!sanitized.is_empty()).then(|| sanitized.to_string())
 }
 
-/// Find a unique instance name by appending `-2`, `-3`, etc. on collision.
-fn unique_instance_name(base: &str, instances: &[Instance]) -> Result<InstanceName> {
-    if !instances.iter().any(|i| i.name.as_str() == base) {
-        return InstanceName::new(base);
+/// Find a unique name under the allocation lock. The probe checks the actual
+/// directory spelling, including aliases on case-insensitive filesystems.
+fn unique_instance_name(
+    base: &InstanceName,
+    max_len: usize,
+    mut available: impl FnMut(&InstanceName) -> Result<bool>,
+) -> Result<InstanceName> {
+    // Keep automatic basenames at 55 bytes, as workspace names were before.
+    // The remaining three bytes allow a two-digit collision suffix without
+    // growing common no-collision paths used by other per-instance sockets.
+    let base = crate::instance_name::from_basename_with_limit(base.as_str(), max_len.min(55))
+        .context("VM socket path leaves no room for an instance name")?;
+    if available(&base)? {
+        return Ok(base);
     }
     for n in 2..=99 {
-        let candidate = format!("{base}-{n}");
-        if !instances.iter().any(|i| i.name.as_str() == candidate) {
-            return InstanceName::new(&candidate);
+        let Some(candidate) =
+            crate::instance_name::with_collision_suffix_with_limit(&base, n, max_len)
+        else {
+            bail!(
+                "Instance name '{base}' cannot fit a collision suffix in this host's VM socket path"
+            );
+        };
+        if available(&candidate)? {
+            return Ok(candidate);
         }
     }
     bail!("Could not find unique instance name for '{base}'")
+}
+
+#[cfg(target_os = "macos")]
+fn instance_name_limit(_instances_dir: &Path) -> Result<usize> {
+    crate::lima::max_instance_name_len()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn instance_name_limit(instances_dir: &Path) -> Result<usize> {
+    // Keep room for Firecracker's per-instance API socket path.
+    // Linux permits at most 107 path bytes plus the terminating NUL.
+    let one_byte_name = instances_dir.join("x").join("firecracker.socket");
+    let fixed = one_byte_name.as_os_str().as_bytes().len() - 1;
+    let limit = 107usize.saturating_sub(fixed).min(MAX_INSTANCE_NAME_LEN);
+    if limit == 0 {
+        bail!("Instance data directory is too long for a VM socket path");
+    }
+    Ok(limit)
 }
 
 /// How the name for a newly allocated instance is chosen.
@@ -2799,7 +2721,8 @@ impl CoopConfig {
         name: AllocationName<'_>,
         image: &ImageName,
     ) -> Result<(Instance, crate::fs_util::FileLock)> {
-        let _lock = lock_dir(&self.instances_dir())?;
+        let instances_dir = self.instances_dir();
+        let _lock = lock_dir(&instances_dir)?;
 
         // A directory with unreadable metadata may own any index. Keep it
         // reserved until the owner repairs or removes it; guessing a free
@@ -2836,6 +2759,13 @@ impl CoopConfig {
                 .context("All 253 instance slots are in use")?,
         };
 
+        let max_name_len = instance_name_limit(&instances_dir)?;
+        let available = |candidate: &InstanceName| {
+            candidate_dir_available(
+                fs::symlink_metadata(instances_dir.join(candidate.as_str())).map(|_| ()),
+            )
+        };
+
         let name = match name {
             AllocationName::Explicit(name) => name.clone(),
             AllocationName::Workspace(path) => {
@@ -2843,17 +2773,25 @@ impl CoopConfig {
                     .file_name()
                     .unwrap_or(OsStr::new("workspace"))
                     .to_string_lossy();
-                unique_instance_name(&sanitize_basename(&basename), &instances)?
+                unique_instance_name(&sanitize_basename(&basename)?, max_name_len, available)?
             }
-            AllocationName::Generated(base) => unique_instance_name(base.as_str(), &instances)?,
+            AllocationName::Generated(base) => unique_instance_name(base, max_name_len, available)?,
             AllocationName::Index => {
                 let s = index.to_string();
                 InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
             }
         };
 
-        let dir = self.instances_dir().join(name.as_str());
-        classify_instance_dir_probe(&name, fs::symlink_metadata(&dir).map(|_| ()))?;
+        if name.as_str().len() > max_name_len {
+            bail!(
+                "Instance name is too long for this host's VM socket path ({} bytes; max {max_name_len})",
+                name.as_str().len()
+            );
+        }
+        let dir = instances_dir.join(name.as_str());
+        if !available(&name)? {
+            bail!("Instance '{name}' already exists");
+        }
         validate_configured_firecracker_control(self.vm.firecracker_control)?;
         #[cfg(target_os = "macos")]
         let firecracker_control = self.vm.firecracker_control;
@@ -3681,10 +3619,10 @@ fn should_warn_about_missing_firecracker(path_exists: bool, is_linux: bool) -> b
     !path_exists && is_linux
 }
 
-fn classify_instance_dir_probe(name: &InstanceName, result: std::io::Result<()>) -> Result<()> {
+fn candidate_dir_available(result: std::io::Result<()>) -> Result<bool> {
     match result {
-        Ok(()) => bail!("Instance '{name}' already exists"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error).context("Failed to check instance directory"),
     }
 }
@@ -4687,21 +4625,15 @@ mod tests {
 
     #[test]
     fn instance_directory_probe_classifies_every_result() {
-        let name = iname("probe");
+        assert!(!candidate_dir_available(Ok(())).unwrap());
+        assert!(
+            candidate_dir_available(Err(std::io::Error::from(std::io::ErrorKind::NotFound)))
+                .unwrap()
+        );
 
-        let exists = classify_instance_dir_probe(&name, Ok(())).unwrap_err();
-        assert!(exists.to_string().contains("already exists"), "{exists:#}");
-
-        classify_instance_dir_probe(
-            &name,
-            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
-        )
-        .unwrap();
-
-        let denied = classify_instance_dir_probe(
-            &name,
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-        )
+        let denied = candidate_dir_available(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )))
         .unwrap_err();
         assert!(
             format!("{denied:#}").contains("Failed to check instance directory"),
@@ -4753,105 +4685,6 @@ mod tests {
             .allocate_instance(Some(&iname("fill")), &default_img(), None)
             .unwrap();
         assert_eq!(inst.index.as_u16(), 0);
-    }
-
-    // ── Instance name validation ──────────────────────────────
-
-    #[test]
-    fn validate_name_accepts_valid() {
-        for name in ["foo", "my-project", "test-vm", "Dev-Box-01", "a", "A", "0"] {
-            validate_instance_name(name).unwrap();
-        }
-    }
-
-    #[test]
-    fn validate_name_rejects_leading_hyphen() {
-        for name in ["--all", "-vm", "-"] {
-            let err = InstanceName::new(name).unwrap_err().to_string();
-            assert!(err.contains("must not start with '-'"), "{err}");
-        }
-    }
-
-    #[test]
-    fn validate_name_rejects_nonportable_separators() {
-        for name in ["_vm", "test_vm", "_", "vm-_one", "vm_-one"] {
-            let err = InstanceName::new(name).unwrap_err().to_string();
-            assert!(err.contains("invalid character '_'"), "{err}");
-        }
-        for name in ["vm-", "vm--one"] {
-            assert!(InstanceName::new(name).is_err(), "accepted {name:?}");
-        }
-    }
-
-    #[test]
-    fn validate_name_rejects_empty() {
-        let err = validate_instance_name("").unwrap_err();
-        assert!(err.to_string().contains("must not be empty"));
-    }
-
-    #[test]
-    fn validate_name_rejects_path_traversal() {
-        let err = validate_instance_name("../../../tmp/evil").unwrap_err();
-        assert!(err.to_string().contains("invalid character"));
-    }
-
-    #[test]
-    fn validate_name_rejects_spaces_and_special_chars() {
-        for name in ["has space", "semi;colon", "new\nline", "sl/ash", "d.ot"] {
-            let err = validate_instance_name(name).unwrap_err();
-            assert!(
-                err.to_string().contains("invalid character"),
-                "expected rejection for {name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_name_path_like_suggests_workspace() {
-        for name in [
-            "/Users/hbrodin/projects/foo",
-            "~/projects/foo",
-            "./relative",
-            "~",
-        ] {
-            let err = validate_instance_name(name).unwrap_err().to_string();
-            assert!(
-                err.contains("invalid character"),
-                "expected base rejection for {name:?}, got: {err}"
-            );
-            assert!(
-                err.contains("coop up <PATH>"),
-                "expected coop up hint for {name:?}, got: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_name_non_path_omits_workspace_hint() {
-        for name in ["has space", "semi;colon", "d.ot"] {
-            let err = validate_instance_name(name).unwrap_err().to_string();
-            assert!(
-                err.contains("invalid character"),
-                "expected rejection for {name:?}, got: {err}"
-            );
-            assert!(
-                !err.contains("coop up <PATH>"),
-                "did not expect path hint for {name:?}, got: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn validate_name_rejects_too_long() {
-        let long = "a".repeat(59);
-        let err = validate_instance_name(&long).unwrap_err();
-        assert!(err.to_string().contains("too long"));
-    }
-
-    #[test]
-    fn validate_name_accepts_max_length() {
-        let max = "a".repeat(58);
-        validate_instance_name(&max).unwrap();
     }
 
     // ── List instances ───────────────────────────────────────
@@ -5767,31 +5600,6 @@ skip = ["not-a-slug"]
     fn zero_template_size_rejected_at_parse() {
         let json = r#"{"vm": {"template_size_gib": 0}}"#;
         assert!(serde_json::from_str::<CoopConfig>(json).is_err());
-    }
-
-    // ── InstanceName ──────────────────────────────────────────
-
-    #[test]
-    fn instance_name_roundtrip_serde() {
-        let name = InstanceName::new("my-vm").unwrap();
-        let json = serde_json::to_string(&name).unwrap();
-        assert_eq!(json, r#""my-vm""#);
-        let loaded: InstanceName = serde_json::from_str(&json).unwrap();
-        assert_eq!(loaded, name);
-    }
-
-    #[test]
-    fn instance_name_rejects_invalid_on_deserialize() {
-        for json in [r#""../evil""#, r#""--all""#, r#""test_vm""#] {
-            assert!(serde_json::from_str::<InstanceName>(json).is_err());
-        }
-    }
-
-    #[test]
-    fn instance_name_compares_to_str() {
-        let name = InstanceName::new("foo").unwrap();
-        assert!(name == *"foo");
-        assert!(name != *"bar");
     }
 
     // ── ImageName ─────────────────────────────────────────────
@@ -7676,74 +7484,221 @@ rsync = "/run/current-system/sw/bin/rsync"
     // ── Workspace-derived instance names ─────────────────────
 
     #[test]
-    fn sanitize_basename_simple() {
-        assert_eq!(sanitize_basename("myproject"), "myproject");
-    }
-
-    #[test]
-    fn sanitize_basename_replaces_dots_and_spaces() {
-        assert_eq!(sanitize_basename("my.project"), "my-project");
-        assert_eq!(sanitize_basename("my project"), "my-project");
-    }
-
-    #[test]
-    fn sanitize_basename_empty_returns_workspace() {
-        assert_eq!(sanitize_basename(""), "workspace");
-    }
-
-    #[test]
-    fn sanitize_basename_all_invalid_returns_workspace() {
-        assert_eq!(sanitize_basename("..."), "workspace");
-    }
-
-    #[test]
-    fn sanitize_basename_removes_leading_hyphens() {
-        assert_eq!(sanitize_basename(".hidden-project"), "hidden-project");
-        assert_eq!(sanitize_basename("--_project"), "project");
-        assert_eq!(sanitize_basename("_project"), "project");
-    }
-
-    #[test]
-    fn sanitize_basename_truncates_long_names() {
-        let long = "a".repeat(100);
-        let result = sanitize_basename(&long);
-        assert_eq!(result.len(), 55);
-    }
-
-    #[test]
-    fn sanitize_basename_collapses_and_trims_separators() {
-        assert_eq!(sanitize_basename("my--project_v2-"), "my-project-v2");
-        assert_eq!(sanitize_basename("my-_project"), "my-project");
-        assert_eq!(sanitize_basename("my_-project"), "my-project");
-        assert_eq!(sanitize_basename("a".repeat(54).as_str()), "a".repeat(54));
+    fn sanitize_basename_uses_normalizer() {
         assert_eq!(
-            sanitize_basename(&format!("{}-end", "a".repeat(54))),
-            "a".repeat(54)
+            sanitize_basename("my--project_v2-").unwrap().as_str(),
+            "my-project-v2"
         );
     }
 
     #[test]
+    fn sanitize_basename_uses_workspace_for_unusable_component() {
+        for basename in ["", "..."] {
+            assert_eq!(sanitize_basename(basename).unwrap().as_str(), "workspace");
+        }
+    }
+
+    #[test]
     fn unique_name_no_collision() {
-        let instances = vec![];
-        let name = unique_instance_name("foo", &instances).unwrap();
+        let name = unique_instance_name(&iname("foo"), 58, |_| Ok(true)).unwrap();
         assert_eq!(name, *"foo");
     }
 
     #[test]
     fn unique_name_with_collision() {
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let inst = make_instance(tmp.path(), "foo", idx(0));
-        let name = unique_instance_name("foo", &[inst]).unwrap();
+        let name =
+            unique_instance_name(&iname("foo"), 58, |candidate| Ok(candidate != "foo")).unwrap();
         assert_eq!(name, *"foo-2");
     }
 
     #[test]
     fn unique_name_multiple_collisions() {
-        let tmp = crate::test_support::private_tempdir().unwrap();
-        let i1 = make_instance(tmp.path(), "foo", idx(0));
-        let i2 = make_instance(tmp.path(), "foo-2", idx(1));
-        let name = unique_instance_name("foo", &[i1, i2]).unwrap();
+        let name = unique_instance_name(&iname("foo"), 58, |candidate| {
+            Ok(candidate != "foo" && candidate != "foo-2")
+        })
+        .unwrap();
         assert_eq!(name, *"foo-3");
+    }
+
+    #[test]
+    fn unique_name_probes_case_insensitive_aliases_and_suffixes() {
+        let prefix = "a".repeat(54);
+        let occupied = format!("{prefix}x");
+        let base = iname(&format!("{prefix}X"));
+        let name = unique_instance_name(&base, 58, |candidate| {
+            Ok(!candidate.as_str().eq_ignore_ascii_case(&occupied)
+                && !candidate
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{prefix}X-2")))
+        })
+        .unwrap();
+        assert_eq!(name.as_str(), format!("{prefix}X-3"));
+    }
+
+    #[test]
+    fn unique_name_probes_truncated_spelling_before_suffixing() {
+        let prefix = "a".repeat(55);
+        let requested = iname(&format!("{prefix}X"));
+        let name =
+            unique_instance_name(&requested, 58, |candidate| Ok(candidate != prefix.as_str()))
+                .unwrap();
+        assert_eq!(name.as_str(), format!("{}-2", "a".repeat(55)));
+    }
+
+    #[test]
+    fn unique_name_propagates_unexpected_probe_error() {
+        let mut probes = 0;
+        let error = unique_instance_name(&iname("foo"), 58, |_| {
+            probes += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+        })
+        .unwrap_err();
+        assert_eq!(probes, 1);
+        assert!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn unique_name_honors_smaller_socket_budget() {
+        let base = iname(&format!("{}-xy", "a".repeat(55)));
+        let first = unique_instance_name(&base, 56, |_| Ok(true)).unwrap();
+        assert_eq!(first.as_str(), "a".repeat(55));
+        let second = unique_instance_name(&base, 56, |candidate| Ok(candidate != &first)).unwrap();
+        assert_eq!(second.as_str(), format!("{}-2", "a".repeat(54)));
+    }
+
+    #[test]
+    fn unique_name_reports_when_socket_budget_cannot_fit_suffix() {
+        let error = unique_instance_name(&iname("ab"), 2, |_| Ok(false)).unwrap_err();
+        assert!(error.to_string().contains("collision suffix"), "{error:#}");
+    }
+
+    #[test]
+    fn allocated_spellings_fit_lima_socket_budget() {
+        let home = Path::new("/aaaaaaaaaaaaaa");
+        let cap = crate::lima::max_instance_name_len_at(home).unwrap();
+        assert_eq!(cap, 56);
+        let requested = iname(&"a".repeat(58));
+        let first = unique_instance_name(&requested, cap, |_| Ok(true)).unwrap();
+        assert_eq!(first.as_str().len(), 55);
+        let second = unique_instance_name(&requested, cap, |name| Ok(name != &first)).unwrap();
+        for name in [&first, &second] {
+            let lima_name = crate::instance_name::LimaVmName::from(name);
+            let socket = home.join(lima_name).join("ssh.sock.1234567890123456");
+            assert!(socket.as_os_str().len() < 104, "{}", socket.display());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_allocation_uses_lima_home_budget() {
+        // Isolate LIMA_HOME so parallel tests never observe this fixture.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "config::tests::macos_allocation_budget_child",
+            ])
+            .env("LIMA_HOME", "/aaaaaaaaaaaaaa")
+            .env("COOP_TEST_LIMA_BUDGET_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("LIMA_BUDGET_ALLOCATION_CHECKED"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run through macos_allocation_uses_lima_home_budget with an isolated LIMA_HOME"]
+    fn macos_allocation_budget_child() {
+        if std::env::var_os("COOP_TEST_LIMA_BUDGET_CHILD").is_none() {
+            return;
+        }
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let workspace = tmp.path().join("a".repeat(58));
+        fs::create_dir(&workspace).unwrap();
+        let first = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        let second = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        assert_eq!(first.name.as_str().len(), 55);
+        assert_eq!(second.name.as_str().len(), 56);
+        for inst in [&first, &second] {
+            let lima_name = crate::instance_name::LimaVmName::from(&inst.name);
+            let socket = Path::new("/aaaaaaaaaaaaaa")
+                .join(lima_name)
+                .join("ssh.sock.1234567890123456");
+            assert!(socket.as_os_str().len() < 104);
+        }
+        std::io::Write::write_all(&mut std::io::stdout(), b"LIMA_BUDGET_ALLOCATION_CHECKED\n")
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_socket_budget_rejects_an_explicit_name_before_allocation() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: ConfigPath::new(tmp.path().join("a".repeat(30))),
+            ..CoopConfig::default()
+        };
+        let instances_dir = cfg.instances_dir();
+        let max = instance_name_limit(&instances_dir).unwrap();
+        assert!(max < MAX_INSTANCE_NAME_LEN);
+        assert!(
+            instances_dir
+                .join("a".repeat(max))
+                .join("firecracker.socket")
+                .as_os_str()
+                .len()
+                <= 107
+        );
+        let too_long = iname(&"a".repeat(max + 1));
+        assert_eq!(
+            instances_dir
+                .join(too_long.as_str())
+                .join("firecracker.socket")
+                .as_os_str()
+                .len(),
+            108
+        );
+
+        let error = cfg
+            .allocate_instance(Some(&too_long), &default_img(), None)
+            .unwrap_err();
+        assert!(error.to_string().contains("VM socket path"), "{error:#}");
+        assert!(!instances_dir.join(too_long.as_str()).exists());
+    }
+
+    #[test]
+    fn allocation_skips_occupied_directory_spelling() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        crate::fs_util::private_dir(&cfg.instances_dir()).unwrap();
+        std::os::unix::fs::symlink("missing", cfg.instances_dir().join("occupied")).unwrap();
+
+        let workspace = tmp.path().join("occupied");
+        fs::create_dir(&workspace).unwrap();
+        let inst = cfg
+            .allocate_instance(None, &default_img(), Some(&workspace))
+            .unwrap();
+        assert_eq!(inst.name, *"occupied-2");
+        assert!(fs::symlink_metadata(cfg.instances_dir().join("occupied")).is_ok());
     }
 
     #[test]
@@ -7779,6 +7734,33 @@ rsync = "/run/current-system/sw/bin/rsync"
             .allocate_instance(None, &default_img(), Some(&ws))
             .unwrap();
         assert_eq!(inst2.name, *"dupe-2");
+    }
+
+    #[test]
+    fn allocate_bounded_basename_and_suffix() {
+        let tmp = crate::test_support::private_tempdir().unwrap();
+        let cfg = test_config(&tmp);
+        let max_len = instance_name_limit(&cfg.instances_dir()).unwrap();
+        let basename = format!("{}-xy", "a".repeat(55));
+        let ws = tmp.path().join(&basename);
+        fs::create_dir(&ws).unwrap();
+
+        let first = cfg
+            .allocate_instance(None, &default_img(), Some(&ws))
+            .unwrap();
+        let expected = basename[..max_len.min(55).min(basename.len())].trim_end_matches('-');
+        assert_eq!(first.name.as_str(), expected);
+        let derived = crate::instance_name::LimaVmName::from(&first.name);
+        let lima_socket = Path::new("/aaaaaaaaaaaaaa")
+            .join(derived)
+            .join("ssh.sock.1234567890123456");
+        assert!(lima_socket.as_os_str().len() < 104);
+
+        let second = cfg
+            .allocate_instance(None, &default_img(), Some(&ws))
+            .unwrap();
+        assert!(second.name.as_str().ends_with("-2"));
+        assert!(second.name.as_str().len() <= max_len);
     }
 
     #[test]
