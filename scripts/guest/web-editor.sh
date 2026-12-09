@@ -103,11 +103,11 @@ launch_child_running() {
     return 1
 }
 
-version=4.146.0
+version=4.149.1
 reason=unsupported_architecture
 case $(uname -m) in
-    x86_64) arch=amd64; checksum=cf7e82ca5fe1df664d43a43d900c3c9710f8f3403a5e8d0e18f6a12d10d7401b ;;
-    aarch64|arm64) arch=arm64; checksum=3df88f7f1feecce3583ab0109c5f6bf14f90ae3a44939b4257ccd9850ef37a6e ;;
+    x86_64) arch=amd64; checksum=28d330e82b77898d1340e8cc1cd9a811b5e6134e321120a93ae8f92e0241e2fe ;;
+    aarch64|arm64) arch=arm64; checksum=4892a40b95b68cf3b839dff4b4e73eba1dbf8fc574a485604f735b635ff655a1 ;;
     *) exit 64 ;;
 esac
 reason=project_missing
