@@ -12,15 +12,16 @@ change the production code. Investigate failures before changing expectations,
 including compiler errors from private interface changes. Update tests to
 express the preserved behavior and verify they still detect a relevant regression.
 
-The `Firecracker integration` workflow runs the full suite across eight
-disposable GitHub-hosted x64 runners: four on Ubuntu 24.04 and four on
+The `Firecracker integration` workflow runs the full suite across ten
+disposable GitHub-hosted x64 runners: five on Ubuntu 24.04 and five on
 Ubuntu 26.04. It runs daily at 03:17 UTC on the default branch and on manual
 dispatch. Each runner executes
 `./tests/run-integration.sh --full --shard NAME`: `lifecycle` keeps the primary
 VM sequence together, `workspace` covers independent workspace phases,
 `config` covers configuration, alternate guest-user, proxy, and setup recovery,
-and `features` covers commit/restore plus independent profile, guest-file, and
-configuration-source phases. The `config`
+`features` covers commit/restore plus independent profile, guest-file, and
+configuration-source phases, and `selective` covers an image with only Codex
+selected. The `config`
 shard also passes `--require-proxy`. Matrix failures do not cancel other shards.
 It does not run automatically for pull requests or pushes.
 It enables
@@ -40,6 +41,16 @@ The runner logs `TIMING build:*` durations, and the suite logs `TIMING test:*`
 durations, so shard logs show which work is on the critical path.
 The KVM matrix sets `COOP_TEST_SKIP_BRIDGE=1` because regular CI runs that
 host-only gate. Unsharded full runs still include it.
+The `selective` shard exercises the Linux builder's recovery paths. Its
+post-install witness runs inside Firecracker,
+disables SSH and vsock before the detached provisioning unit repairs them, and
+the resulting Codex-only image boots as two project VMs with distinct allocated
+IPs, an alternate guest user, and a Python profile. A successful `exit 0` in
+post-install is also checked by booting the rebuilt image. The shard checks
+failed provisioning, timeout inside the detached unit, handled interruption, and
+retry after a hard interruption, including builder VM and TAP teardown. All
+Linux shards use the builder for image setup. Full agent/profile combinations and the
+macOS/Lima backend are separate validation gates.
 
 ## Cross-platform compile and lint checks
 
@@ -464,7 +475,7 @@ rejection, sparse copy, and reuse of staging data left by an interrupted copy.
 It holds the loop mount busy to check that unmount fails and the mounted disk
 cannot be removed, then verifies the unmounted path is accepted.
 It also waits for a short-lived holder during interrupted-mount recovery and
-removes the fixed chroot child mounts before rebuilding.
+removes fixed child mounts left by an interrupted legacy chroot build before rebuilding.
 It also corrupts an ext4 inode reference count, checks that read-only verification
 rejects it, then retries `coop resize` at the already extended image size and
 checks that the inconsistent inode remains unrepaired with growth pending.

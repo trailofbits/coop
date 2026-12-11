@@ -938,6 +938,7 @@ impl TrustedLaunchContext {
             &target.canonical_target,
         );
         self.base_command(sudo.launch_path.as_os_str())
+            .foreground_sudo()
             .arg("--")
             .arg(&target.launch_path)
     }

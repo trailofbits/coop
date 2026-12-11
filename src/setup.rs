@@ -21,7 +21,7 @@ use crate::guest::{
     SCRIPT_CODEX_ACCOUNT, SCRIPT_DOCKER_REPO, SCRIPT_GH_REPO, SCRIPT_GROK, resolve_profiles,
 };
 #[cfg(target_os = "linux")]
-use crate::instance_name::GuestHostname;
+use crate::instance_name::{GuestHostname, InstanceName};
 use crate::setup_tool::SetupTool;
 use crate::sha256_hash::Sha256Hash;
 
@@ -34,6 +34,36 @@ pub(crate) const SETUP_TOOL_DEADLINE: Duration = Duration::from_secs(6 * 60 * 60
 const S3_BUCKET: &str = "https://s3.amazonaws.com/spec.ccfc.min";
 const GH_RELEASES: &str = "https://github.com/firecracker-microvm/firecracker/releases";
 const FIRECRACKER_ARCHIVE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const BUILDER_BOOTSTRAP_UNIT: &str = "[Unit]\nDescription=Prepare coop image builder SSH\nWants=systemd-networkd.service\nAfter=systemd-networkd.service\n\n[Service]\nType=oneshot\nExecStart=/bin/bash /root/coop-builder-bootstrap.sh\n\n[Install]\nWantedBy=multi-user.target\n";
+
+#[cfg(target_os = "linux")]
+const BUILDER_BOOTSTRAP_SCRIPT: &str = r"#!/bin/bash
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive
+export DPKG_OPTIONS='--force-confnew'
+# Firecracker's CI squashfs normally has sshd already (and systemd starts it
+# during boot). Avoid an apt round trip before the host can reach the builder.
+if ! command -v sshd >/dev/null 2>&1; then
+    sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+    sed -i 's|http://|https://|g' /etc/apt/sources.list 2>/dev/null || true
+    for attempt in 1 2 3; do
+        if apt-get update -qq -o Acquire::Retries=3; then break; fi
+        if [[ $attempt == 3 ]]; then exit 1; fi
+        sleep 5
+    done
+    apt-get install -y -qq -o Acquire::Retries=3 -o Dpkg::Options::=--force-confnew --no-install-recommends openssh-server
+fi
+mkdir -p /run/sshd /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/99-coop-builder.conf <<'EOF'
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+EOF
+systemctl enable --now ssh.service
+touch /run/coop-builder-ready
+";
 
 /// Monotonic version bumped when the base install script changes
 /// in a way that requires rebuilding templates.
@@ -141,6 +171,19 @@ pub struct TemplateConfig {
     /// Missing on older images, which must conservatively mean unsupported.
     #[serde(default)]
     pub capabilities: BTreeSet<ImageCapability>,
+    /// Whether the disk came from setup or was saved from a project VM.
+    /// Older records have unknown provenance and must not be rebuilt implicitly.
+    #[serde(default)]
+    pub origin: ImageOrigin,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageOrigin {
+    #[default]
+    Unknown,
+    Built,
+    Committed,
 }
 
 const FIRECRACKER_VSOCK_SOCKET_UNIT: &str = "[Unit]\n\
@@ -171,6 +214,9 @@ pub enum ImageCapability {
     /// The published image has an executable guest resize2fs at the fixed
     /// path used by Firecracker's online root growth gate.
     FirecrackerOnlineExt4Growth,
+    /// Per-instance IP and hostname are applied inside the guest before
+    /// systemd-networkd starts; the host need not mount the copied disk.
+    FirecrackerGuestNetwork,
 }
 
 impl TemplateConfig {
@@ -342,7 +388,6 @@ const IMAGE_TOOLS: &[SetupTool] = &[
     SetupTool::Install,
     SetupTool::Mv,
     SetupTool::Tee,
-    SetupTool::Chroot,
     SetupTool::Rmdir,
     SetupTool::MkfsExt4,
     SetupTool::E2fsck,
@@ -461,7 +506,12 @@ pub fn create_instance(
         }
     }
 
-    patch_guest_network(inst)?;
+    if !TemplateConfig::load_for(cfg, &inst.image)?
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+    {
+        patch_guest_network(inst)?;
+    }
 
     Ok(())
 }
@@ -679,20 +729,16 @@ pub fn restore_instance_rootfs(cfg: &CoopConfig, inst: &Instance, image: &ImageN
 
     tracing::info!("Restoring instance '{}' from image '{image}'", inst.name);
     reflink_copy(&template, &rootfs)?;
-    patch_guest_network(inst)?;
+    if !TemplateConfig::load_for(cfg, image)?
+        .capabilities
+        .contains(&ImageCapability::FirecrackerGuestNetwork)
+    {
+        patch_guest_network(inst)?;
+    }
     Ok(())
 }
 
 // ── Mount guard (RAII) ─────────────────────────────────────────
-
-/// How a [`MountGuard`] was set up, selecting the matching teardown on drop.
-#[cfg(target_os = "linux")]
-enum MountKind {
-    /// Single loop mount of the rootfs.
-    Simple,
-    /// Full chroot: rootfs plus proc/sys/dev/devpts/tmp.
-    Chroot,
-}
 
 /// RAII guard that unmounts a filesystem on drop, preventing leaked
 /// mounts if an operation between mount and unmount fails.
@@ -700,7 +746,6 @@ enum MountKind {
 struct MountGuard {
     mount_path: String,
     disk_path: PathBuf,
-    kind: MountKind,
     mounted: bool,
     _mount_lock: crate::fs_util::FileLock,
 }
@@ -714,20 +759,6 @@ impl MountGuard {
         Ok(Self {
             mount_path: mount_path.to_string(),
             disk_path: PathBuf::from(rootfs),
-            kind: MountKind::Simple,
-            mounted: true,
-            _mount_lock: mount_lock,
-        })
-    }
-
-    /// Full chroot mount: rootfs + proc/sys/dev/devpts/tmp.
-    fn chroot(rootfs: &str, mount_path: &str) -> Result<Self> {
-        let mount_lock = crate::fs_util::lock_sibling(Path::new(mount_path))?;
-        mount_chroot(rootfs, mount_path)?;
-        Ok(Self {
-            mount_path: mount_path.to_string(),
-            disk_path: PathBuf::from(rootfs),
-            kind: MountKind::Chroot,
             mounted: true,
             _mount_lock: mount_lock,
         })
@@ -735,10 +766,7 @@ impl MountGuard {
 
     /// Tear down the mount while errors can still abort publication.
     fn finish(mut self) -> Result<()> {
-        match self.kind {
-            MountKind::Chroot => self.unmount_with(unmount_chroot),
-            MountKind::Simple => self.unmount_with(unmount_simple),
-        }
+        self.unmount_with(unmount_simple)
     }
 
     fn unmount_with(&mut self, unmount: impl FnOnce(&Path, &str) -> Result<()>) -> Result<()> {
@@ -756,10 +784,7 @@ impl Drop for MountGuard {
         if !self.mounted {
             return;
         }
-        let result = match self.kind {
-            MountKind::Chroot => unmount_chroot(&self.disk_path, &self.mount_path),
-            MountKind::Simple => unmount_simple(&self.disk_path, &self.mount_path),
-        };
+        let result = unmount_simple(&self.disk_path, &self.mount_path);
         if let Err(error) = result {
             tracing::warn!(
                 "Failed to clean up mount {} (non-fatal during error recovery): {error}",
@@ -854,6 +879,114 @@ pub(crate) fn patch_guest_network_files(
     )
     .context("Failed to write guest hostname")?;
     patch_guest_hosts(mount, hostname.as_str()).context("Failed to patch guest hosts file")
+}
+
+/// Seed only the services needed to reach the temporary builder. This helper
+/// runs before untrusted provisioners; the finished disk is never host-mounted.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_builder_rootfs_files(mount: &Path, ip: std::net::Ipv4Addr) -> Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    ensure_guest_directory(mount, &["etc", "systemd", "network"])?;
+    ensure_guest_directory(
+        mount,
+        &["etc", "systemd", "system", "multi-user.target.wants"],
+    )?;
+    ensure_guest_directory(mount, &["root"])?;
+    patch_guest_network_files(mount, &GuestHostname::parse("coop-builder")?, ip)?;
+    replace_guest_file(
+        mount,
+        &["etc"],
+        "resolv.conf",
+        b"nameserver 8.8.8.8\nnameserver 8.8.4.4\n",
+    )?;
+    replace_guest_file(
+        mount,
+        &["etc", "systemd", "system"],
+        "coop-builder-bootstrap.service",
+        BUILDER_BOOTSTRAP_UNIT.as_bytes(),
+    )?;
+    replace_guest_file(
+        mount,
+        &["etc", "systemd", "system"],
+        "coop-vsock-ssh.socket",
+        FIRECRACKER_VSOCK_SOCKET_UNIT.as_bytes(),
+    )?;
+    replace_guest_file(
+        mount,
+        &["etc", "systemd", "system"],
+        "coop-vsock-ssh.service",
+        FIRECRACKER_VSOCK_SERVICE_UNIT.as_bytes(),
+    )?;
+    replace_guest_file(
+        mount,
+        &["root"],
+        "coop-builder-bootstrap.sh",
+        BUILDER_BOOTSTRAP_SCRIPT.as_bytes(),
+    )?;
+
+    let system = ensure_guest_directory(mount, &["etc", "systemd", "system"])?;
+    let system_path = PathBuf::from(format!("/proc/self/fd/{}", system.as_raw_fd()));
+    replace_guest_symlink(&system_path, "fcnet.service", "/dev/null")?;
+    let wants = ensure_guest_directory(
+        mount,
+        &["etc", "systemd", "system", "multi-user.target.wants"],
+    )?;
+    let wants_path = PathBuf::from(format!("/proc/self/fd/{}", wants.as_raw_fd()));
+    replace_guest_symlink(
+        &wants_path,
+        "systemd-networkd.service",
+        "/usr/lib/systemd/system/systemd-networkd.service",
+    )?;
+    replace_guest_symlink(
+        &wants_path,
+        "coop-builder-bootstrap.service",
+        "../coop-builder-bootstrap.service",
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_guest_directory(mount: &Path, components: &[&str]) -> Result<fs::File> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let open = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+    };
+    let mut dir = open(mount).context("Cannot open builder rootfs")?;
+    for component in components {
+        let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let path = parent.join(component);
+        match fs::DirBuilder::new().mode(0o755).create(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("Cannot create builder rootfs directory"),
+        }
+        dir = open(&path).context("Builder rootfs directory is not a real directory")?;
+    }
+    Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn replace_guest_symlink(parent: &Path, name: &str, target: &str) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let staging = parent.join(format!(".{name}.{}.new", std::process::id()));
+    if let Err(error) = fs::remove_file(&staging)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error).context("Cannot remove stale guest symlink staging entry");
+    }
+    symlink(target, &staging).context("Cannot stage guest symlink")?;
+    let result = fs::rename(&staging, parent.join(name)).context("Cannot replace guest symlink");
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result
 }
 
 /// Install the canonical Firecracker vsock SSH units and enable the socket.
@@ -1226,40 +1359,35 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         opts.agents.as_ref(),
         opts.rebuild,
     )?;
-    // A legacy checkpoint must not be replaced implicitly, even when its
-    // recipe hashes differ from today's setup inputs.
-    if template.exists()
-        && !opts.rebuild
-        && let Ok(existing) = TemplateConfig::load_for(cfg, image)
-        && !existing
-            .capabilities
-            .contains(&ImageCapability::FirecrackerVsockSsh)
-    {
-        bail!(
-            "Image '{image}' lacks the Firecracker vsock SSH listener. A base image can be \
-             rebuilt with `coop setup --image {image} --rebuild`; rebuilding a committed \
-             checkpoint discards its contents"
-        );
-    }
     let (profiles, extra_packages) = resolve_template_config(cfg, opts)?;
     report_skipped_claude_profile_plugins(image, &profiles, &agents);
 
     // Compose the install recipe and compute its hashes.
     let recipe_script =
         compose_recipe_for_agents(&profiles, &extra_packages, &opts.guest_user, &agents);
+    let script_hash = Sha256Hash::of(format!("{recipe_script}{SCRIPT_BUILDER_NETWORK}"));
     let post_install_content = load_post_install(opts.post_install.as_ref())?;
     let recipe = BuildRecipe {
         profiles: &profiles,
         extra_packages: &extra_packages,
-        script_hash: Sha256Hash::of(&recipe_script),
+        script_hash,
         post_install_hash: post_install_content.as_ref().map(Sha256Hash::of),
         script: &recipe_script,
         post_install_content: post_install_content.as_deref(),
     };
 
-    // Check existing template — rebuild automatically if stale
+    // Check existing template before replacing any saved guest changes.
     if template.exists() && !opts.rebuild {
-        if !needs_rebuild(cfg, image, recipe.script_hash, recipe.post_install_hash) {
+        let rebuild = match TemplateConfig::load_for(cfg, image) {
+            Ok(existing) => existing_image_needs_rebuild(
+                &existing,
+                image,
+                recipe.script_hash,
+                recipe.post_install_hash,
+            )?,
+            Err(_) => true,
+        };
+        if !rebuild {
             step("Template rootfs: up to date");
             return Ok(());
         }
@@ -1271,8 +1399,7 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     // so a crash mid-build leaves the old image intact.
     let staging = template.with_extension("ext4.new");
 
-    // SIGKILL can bypass MountGuard while a chroot child is still running.
-    // Reap the fixed shared mount tree before replacing any staging disk.
+    // Recover a mount left by an interrupted setup before replacing its disk.
     crate::fs_util::private_dir(&cfg.image_dir(image))
         .context("Failed to create image directory")?;
     crate::privileged_disk::recover_stale_template_mount(&staging)
@@ -1301,9 +1428,11 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
         grok_marketplaces: Vec::new(),
         grok_plugins: Vec::new(),
         guest_user: opts.guest_user.clone(),
+        origin: ImageOrigin::Built,
         capabilities: BTreeSet::from([
             ImageCapability::FirecrackerVsockSsh,
             ImageCapability::FirecrackerOnlineExt4Growth,
+            ImageCapability::FirecrackerGuestNetwork,
         ]),
     };
 
@@ -1320,6 +1449,45 @@ fn build_or_check_template(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> 
     publish_template(cfg, image, &template_config, || {
         crate::privileged_disk::swap(&staging).context("Failed to swap staging template into place")
     })
+}
+
+#[cfg(target_os = "linux")]
+fn existing_image_needs_rebuild(
+    existing: &TemplateConfig,
+    image: &ImageName,
+    current_hash: Sha256Hash,
+    current_post_hash: Option<Sha256Hash>,
+) -> Result<bool> {
+    if !existing
+        .capabilities
+        .contains(&ImageCapability::FirecrackerVsockSsh)
+    {
+        bail!(
+            "Image '{image}' lacks the Firecracker vsock SSH listener. A base image can be \
+             rebuilt with `coop setup --image {image} --rebuild`; rebuilding a committed \
+             checkpoint discards its contents"
+        );
+    }
+    if !template_config_needs_rebuild(existing, current_hash, current_post_hash)
+        && (existing.origin != ImageOrigin::Built
+            || existing
+                .capabilities
+                .contains(&ImageCapability::FirecrackerGuestNetwork))
+    {
+        return Ok(false);
+    }
+    match existing.origin {
+        ImageOrigin::Built => {}
+        ImageOrigin::Committed => bail!(
+            "Image '{image}' is a committed checkpoint. Its setup inputs changed; \
+             rebuilding it would discard guest changes. Pass `--rebuild` to replace it explicitly"
+        ),
+        ImageOrigin::Unknown => bail!(
+            "Image '{image}' predates image-origin tracking and may contain a committed \
+             checkpoint. Its setup inputs changed; pass `--rebuild` to replace it explicitly"
+        ),
+    }
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -1342,23 +1510,6 @@ fn publish_template(
 
 fn profile_names(profiles: &[ProfileDef]) -> Vec<String> {
     profiles.iter().map(|p| p.name.clone()).collect()
-}
-
-/// Returns `true` if the template needs rebuilding.
-///
-/// A rebuild is needed when metadata is missing, recipe inputs changed, or an
-/// image predates the required Firecracker control-plane capability.
-fn needs_rebuild(
-    cfg: &CoopConfig,
-    image: &ImageName,
-    current_hash: Sha256Hash,
-    current_post_hash: Option<Sha256Hash>,
-) -> bool {
-    let Ok(existing) = TemplateConfig::load_for(cfg, image) else {
-        tracing::info!("Template config missing — treating template as stale");
-        return true;
-    };
-    template_config_needs_rebuild(&existing, current_hash, current_post_hash)
 }
 
 fn template_config_needs_rebuild(
@@ -1440,18 +1591,15 @@ fn build_template(
     let marker_json = serde_json::to_string_pretty(template_config)
         .context("Failed to serialize version marker")?;
     let full_script = compose_full_script(recipe.script, &marker_json, recipe.post_install_content);
-    install_guest_packages(
+    install_guest_packages_in_builder(
         cfg,
+        image,
         output_path,
         &full_script,
         &opts.guest_user,
         &template_config.agents,
         opts.builder_timeout,
     )?;
-    // A root post-install script can replace or disable the control listener.
-    // Re-establish the canonical files only after all guest-authored setup has
-    // completed, then verify that unmounting succeeds before publication.
-    patch_image_vsock_listener(output_path, &cfg.data_dir.join("rootfs-mount"))?;
 
     // Clean up intermediate files
     eprintln!("  Cleaning up...");
@@ -1569,10 +1717,11 @@ fn compose_recipe_for_agents(
 
     let mut s = String::with_capacity(8192);
 
-    // Preamble (chroot workarounds + initial apt-get update)
+    // Preamble (guest setup workarounds + initial apt-get update)
+    append_builder_stage(&mut s, "base-update");
     s.push_str(SCRIPT_PREAMBLE);
 
-    // Export GUEST_USER so the chroot scripts (`guest-config.sh`,
+    // Export GUEST_USER so the guest scripts (`guest-config.sh`,
     // `claude-code.sh`) and any user-supplied post-install can pick it
     // up. `GuestUser::new` validated the name against POSIX-portable
     // chars, so single-quoting is sufficient against shell injection.
@@ -1582,6 +1731,7 @@ fn compose_recipe_for_agents(
     append_agent_exports(&mut s, agents);
 
     // Install base packages first (provides curl/gpg for repo setup)
+    append_builder_stage(&mut s, "core-tools");
     s.push_str("echo '  [guest] Installing core tools...'\n");
     s.push_str(
         "apt-get install -y -qq \"${APT_OPTS[@]}\" \
@@ -1592,6 +1742,7 @@ fn compose_recipe_for_agents(
     s.push_str(" < /dev/null\n\n");
 
     // Profile pre-install (repo additions like NodeSource)
+    append_builder_stage(&mut s, "profile-pre-install");
     for pre in &pre_installs {
         s.push('\n');
         s.push_str(pre);
@@ -1601,12 +1752,14 @@ fn compose_recipe_for_agents(
     }
 
     // Add third-party repos (curl/gpg now available from base)
+    append_builder_stage(&mut s, "repositories");
     s.push('\n');
     s.push_str(SCRIPT_GH_REPO);
     s.push('\n');
     s.push_str(SCRIPT_DOCKER_REPO);
 
     // Single update covering all third-party repos
+    append_builder_stage(&mut s, "third-party-update");
     s.push_str(
         "\necho '  [guest] Updating package lists \
          (third-party repos)...'\n",
@@ -1622,6 +1775,7 @@ fn compose_recipe_for_agents(
         .collect();
 
     if !third_party.is_empty() {
+        append_builder_stage(&mut s, "third-party-install");
         s.push_str("echo '  [guest] Installing third-party packages...'\n");
         s.push_str(
             "apt-get install -y -qq \"${APT_OPTS[@]}\" \
@@ -1632,6 +1786,7 @@ fn compose_recipe_for_agents(
     }
 
     // Profile post-install scripts (rustup, etc.)
+    append_builder_stage(&mut s, "profile-post-install");
     for post in &post_installs {
         s.push('\n');
         s.push_str(post);
@@ -1648,18 +1803,22 @@ fn compose_recipe_for_agents(
     }
 
     // Guest config sets the user and shortcuts before selected installers run.
+    append_builder_stage(&mut s, "guest-config");
     s.push_str(SCRIPT_GUEST_CONFIG);
-    // Direct binary download (runs as root in chroot, installs for guest user).
+    // Direct binary download (runs as root, installs for guest user).
     if agents.contains(crate::agents::AgentId::Claude) {
+        append_builder_stage(&mut s, "claude-installer");
         s.push_str(SCRIPT_CLAUDE_CODE);
     }
     // Codex's native installer keeps the full package under the guest user's home.
     if agents.contains(crate::agents::AgentId::Codex) {
+        append_builder_stage(&mut s, "codex-installer");
         s.push_str(SCRIPT_CODEX);
         s.push_str(SCRIPT_CODEX_ACCOUNT);
     }
     // Grok Build installs under ~/.grok/bin for the guest user.
     if agents.contains(crate::agents::AgentId::Grok) {
+        append_builder_stage(&mut s, "grok-installer");
         s.push_str(SCRIPT_GROK);
     }
 
@@ -1681,7 +1840,15 @@ fn append_agent_exports(script: &mut String, agents: &crate::agents::AgentSet) {
     }
 }
 
-/// Compose the full chroot script from recipe + marker + post-install + cleanup.
+/// A stage marker is optional outside the Firecracker builder, where `/run`
+/// may not exist (for example a script-composition test).
+fn append_builder_stage(script: &mut String, stage: &str) {
+    script.push_str("{ printf '%s\\n' '");
+    script.push_str(stage);
+    script.push_str("' > /run/coop-builder-stage; } 2>/dev/null || true\n");
+}
+
+/// Compose the full guest script from recipe, marker, post-install, and cleanup.
 fn compose_full_script(
     recipe: &str,
     version_marker_json: &str,
@@ -1691,16 +1858,22 @@ fn compose_full_script(
     s.push_str(recipe);
 
     if let Some(pi) = post_install {
-        s.push_str("\necho '  [guest] Running post-install script...'\n");
-        s.push_str(pi);
         s.push('\n');
+        append_builder_stage(&mut s, "post-install");
+        s.push_str("\necho '  [guest] Running post-install script...'\n");
+        s.push_str("(\n");
+        s.push_str(pi);
+        s.push_str("\n)\n");
     }
 
-    s.push_str("\necho '  [guest] Writing version marker...'\n");
+    s.push('\n');
+    append_builder_stage(&mut s, "version-marker");
+    s.push_str("echo '  [guest] Writing version marker...'\n");
     s.push_str("cat > /etc/coop-template <<'MARKEREOF'\n");
     s.push_str(version_marker_json);
     s.push_str("\nMARKEREOF\n");
 
+    append_builder_stage(&mut s, "cleanup");
     s.push_str(SCRIPT_CLEANUP);
 
     s
@@ -1711,6 +1884,8 @@ fn compose_full_script(
 const SCRIPT_PREAMBLE: &str = include_str!("../scripts/guest/preamble.sh");
 const SCRIPT_GUEST_CONFIG: &str = include_str!("../scripts/guest/guest-config.sh");
 const SCRIPT_CLEANUP: &str = include_str!("../scripts/guest/cleanup.sh");
+#[cfg(target_os = "linux")]
+const SCRIPT_BUILDER_NETWORK: &str = include_str!("../scripts/guest/builder-network.sh");
 
 // ── Infrastructure (prerequisites, FC, kernel) ────────────────
 
@@ -2653,143 +2828,739 @@ fn create_ext4_image(cfg: &CoopConfig, output_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Mount the template rootfs and run the install script in a chroot.
 #[cfg(target_os = "linux")]
-fn install_guest_packages(
+fn ensure_firecracker_builder_name(cfg: &CoopConfig) -> Result<InstanceName> {
+    if let Some(name) = cfg.firecracker_builder_name()? {
+        return Ok(name);
+    }
+    crate::fs_util::private_dir(&cfg.data_dir)?;
+    for _ in 0..32 {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).context("Cannot generate builder identity")?;
+        let name = InstanceName::new(&format!("setup-{}", hex::encode(bytes)))?;
+        if fs::symlink_metadata(cfg.instances_dir().join(name.as_str())).is_ok() {
+            continue;
+        }
+        let record = cfg.data_dir.join("firecracker-builder-name");
+        crate::fs_util::atomic_write_with_mode(&record, &format!("{name}\n"), 0o600)?;
+        fs::File::open(&record)?.sync_all()?;
+        fs::File::open(&cfg.data_dir)?.sync_all()?;
+        return Ok(name);
+    }
+    bail!("Could not reserve an unused Firecracker builder identity")
+}
+
+#[cfg(target_os = "linux")]
+fn recover_firecracker_builder(cfg: &CoopConfig, name: &InstanceName) -> Result<()> {
+    let dir = cfg.instances_dir().join(name.as_str());
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Cannot inspect interrupted builder directory"),
+        Ok(_) => {}
+    }
+    let previous =
+        Instance::load(&dir).context("Cannot recover interrupted Firecracker builder metadata")?;
+    if previous.name != *name || previous.dir != dir {
+        bail!("Saved Firecracker builder identity does not match its instance directory");
+    }
+    cleanup_builder_vm(cfg, &previous).context("Cannot recover interrupted Firecracker builder")
+}
+
+/// Recover a builder while holding its lock. Uninstall retains the returned
+/// lock through the final data-directory wipe.
+#[cfg(target_os = "linux")]
+pub(crate) fn recover_firecracker_builder_for_purge(
     cfg: &CoopConfig,
-    image_path: &Path,
+) -> Result<crate::fs_util::FileLock> {
+    let lock = lock_firecracker_builder(cfg)?;
+    if let Some(name) = cfg.firecracker_builder_name()? {
+        recover_firecracker_builder(cfg, &name)?;
+    }
+    Ok(lock)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_firecracker_builder(cfg: &CoopConfig) -> Result<crate::fs_util::FileLock> {
+    let name = cfg
+        .data_dir
+        .file_name()
+        .context("Builder data directory has no final component")?;
+    let mut sibling = name.to_os_string();
+    sibling.push(".builder-lock");
+    let directory = cfg.data_dir.with_file_name(sibling);
+    crate::fs_util::lock_private_file(&directory, std::ffi::OsStr::new("lifecycle"))
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered builder lifecycle and cleanup"
+)]
+fn install_guest_packages_in_builder(
+    cfg: &CoopConfig,
+    image: &ImageName,
+    staging: &Path,
     script: &str,
     guest_user: &GuestUser,
     agents: &crate::agents::AgentSet,
     builder_timeout: Option<Duration>,
 ) -> Result<()> {
-    eprintln!("  Installing guest packages (Docker and selected coding agents)...");
-    eprintln!("  This requires sudo and may take several minutes.");
+    use crate::backend::{Hostname, SshUser};
+    use crate::config::{AllocationName, FirecrackerControlMode};
+    use crate::remote_command::RemoteCommand;
+    use std::io::{Seek as _, SeekFrom};
+    use std::num::{NonZeroU16, NonZeroU32};
+    use std::time::Instant;
 
-    let template_str = image_path.display().to_string();
-    let mount_dir = cfg.data_dir.join("rootfs-mount");
-    let mount_str = mount_dir.display().to_string();
+    // One builder identity per installation lets a retry find an interrupted
+    // VMM, disk, and TAP before allocating another network identity.
+    let _builder_lock = lock_firecracker_builder(cfg)?;
+    let builder_name = ensure_firecracker_builder_name(cfg)?;
+    recover_firecracker_builder(cfg, &builder_name)?;
+    let (mut builder, _provisioning) =
+        cfg.allocate_for_provisioning(AllocationName::Builder(&builder_name), image)?;
+    builder.firecracker_control = FirecrackerControlMode::LegacyTcp;
+    let deadline = builder_timeout.unwrap_or(SETUP_TOOL_DEADLINE);
+    let started = Instant::now();
+    let result = (|| -> Result<()> {
+        builder.save()?;
+        eprintln!("  Starting temporary Firecracker builder VM...");
+        reflink_copy(staging, &builder.rootfs_path())?;
+        prepare_builder_image(&builder)?;
+        let network_deadline = started
+            .checked_add(deadline)
+            .context("Builder deadline exceeds monotonic clock range")?;
+        crate::network::setup_builder_tap(&cfg.network, &builder, network_deadline)?;
 
-    let guard = MountGuard::chroot(&template_str, &mount_str)?;
+        let vm = crate::vm::FirecrackerVm::new_builder(cfg, &builder);
+        vm.configure()?;
+        let _running = vm.start()?;
+        // The bootstrap carries only a readiness probe and listener setup;
+        // the potentially private recipe is sent after switching to vsock.
+        let bootstrap_target = crate::backend::SshTarget::tcp(
+            Hostname::from(builder.guest_ip()),
+            NonZeroU16::new(22).context("Fixed builder SSH port is zero")?,
+            SshUser::new("root")?,
+            std::path::absolute(cfg.ssh_key_path())?,
+            cfg.ssh.host_tools.clone(),
+        );
+        let boot_limit = builder_remaining(started, deadline)?.min(Duration::from_secs(10 * 60));
+        wait_builder_bootstrap(&bootstrap_target, &builder, boot_limit)?;
+        let status = builder_ssh_status(
+            &bootstrap_target,
+            RemoteCommand::new().literal("systemctl enable --now coop-vsock-ssh.socket"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Builder vsock socket activation exited with {status}");
+        }
+        let target = crate::backend::SshTarget::firecracker_vsock(
+            builder.vsock_path(),
+            NonZeroU32::new(22).context("Fixed builder SSH port is zero")?,
+            SshUser::new("root")?,
+            std::path::absolute(cfg.ssh_key_path())?,
+            cfg.ssh.host_tools.clone(),
+        )?;
+        let status = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal("true"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(15)),
+        )?;
+        if !status.success() {
+            bail!("Builder vsock SSH probe exited with {status}");
+        }
 
-    let host_deadline = chroot_host_deadline(builder_timeout);
-    let mut command = SetupTool::Chroot
-        .elevated_with_deadline(host_deadline)?
-        .arg(&mount_str);
-    if let Some(timeout) = builder_timeout {
-        let timeout_arg = crate::format_duration(timeout);
-        command = command.args(["/usr/bin/timeout", timeout_arg.as_str()]);
+        let mut input = tempfile::tempfile_in(&cfg.data_dir)
+            .context("Cannot create private builder recipe input")?;
+        input.write_all(script.as_bytes())?;
+        input.write_all(b"\n")?;
+        input.write_all(b"printf '%s\\n' 'builder-network' > /run/coop-builder-stage\n")?;
+        input.write_all(SCRIPT_BUILDER_NETWORK.as_bytes())?;
+        input.seek(SeekFrom::Start(0))?;
+        let mut upload = target.ssh_command()?;
+        upload
+            .arg("--")
+            .arg(target.addr())
+            .arg("umask 077; cat > /root/.coop-builder-recipe.sh");
+        let status = crate::process_output::run_status_bounded_with_file_and_mode(
+            &mut upload,
+            builder_remaining(started, deadline)?,
+            input,
+            crate::process_output::LaunchMode::Isolated,
+        )
+        .context("Cannot send recipe to builder")?;
+        if !status.success() {
+            bail!("Sending recipe to builder exited with {status}");
+        }
+        // The recipe runs in its own systemd unit. Stopping ssh.service in a
+        // post-install script kills its SSH session, but cannot kill this unit;
+        // the unit restores the listeners before the host probes its result.
+        let mut runner = tempfile::tempfile_in(&cfg.data_dir)
+            .context("Cannot create private builder runner input")?;
+        let hold_in_unit = std::env::var("COOP_TEST_BUILDER_HOLD_IN_UNIT").as_deref() == Ok("1");
+        runner.write_all(builder_provision_runner(hold_in_unit).as_bytes())?;
+        runner.seek(SeekFrom::Start(0))?;
+        let mut upload = target.ssh_command()?;
+        upload
+            .arg("--")
+            .arg(target.addr())
+            .arg("umask 077; cat > /root/.coop-builder-run.sh");
+        let status = crate::process_output::run_status_bounded_with_file_and_mode(
+            &mut upload,
+            builder_remaining(started, deadline)?,
+            runner,
+            crate::process_output::LaunchMode::Isolated,
+        )
+        .context("Cannot send builder runner")?;
+        if !status.success() {
+            bail!("Sending builder runner exited with {status}");
+        }
+        let launch = RemoteCommand::new()
+            .literal("systemd-run --unit=coop-builder-provision --property=Type=exec --property=RemainAfterExit=yes --property=StandardOutput=null --property=StandardError=null -- /bin/bash /root/.coop-builder-run.sh ")
+            .arg(builder.guest_ip().to_string());
+        eprintln!("  Provisioning packages inside builder VM...");
+        let status = builder_ssh_status(
+            &target,
+            launch,
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Starting builder provisioning unit exited with {status}");
+        }
+        if hold_in_unit {
+            let hold_started = Instant::now();
+            loop {
+                crate::signal::check_shutdown()?;
+                let hold_remaining = Duration::from_secs(10).saturating_sub(hold_started.elapsed());
+                if hold_remaining.is_zero() {
+                    bail!("Builder test provisioning unit did not reach its hold marker");
+                }
+                let status = builder_ssh_probe(
+                    &target,
+                    RemoteCommand::new().literal("test -f /run/coop-builder-unit-hold-started && systemctl is-active --quiet coop-builder-provision.service"),
+                    builder_remaining(started, deadline)?.min(hold_remaining).min(Duration::from_secs(2)),
+                );
+                if status.is_ok_and(|status| status.success()) {
+                    let output_policy = builder_ssh_probe(
+                        &target,
+                        RemoteCommand::new().literal("test \"$(systemctl show -P StandardOutput coop-builder-provision.service)\" = null && test \"$(systemctl show -P StandardError coop-builder-provision.service)\" = null"),
+                        builder_remaining(started, deadline)?.min(Duration::from_secs(2)),
+                    )?;
+                    if !output_policy.success() {
+                        bail!("Builder provisioning unit output policy changed");
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("  Builder test hold inside provisioning unit");
+        }
+        let provision_timeout = if hold_in_unit {
+            builder_remaining(started, deadline)?.min(Duration::from_secs(10))
+        } else {
+            builder_remaining(started, deadline)?
+        };
+        wait_builder_provision(&target, &builder, provision_timeout)?;
+
+        crate::guest::verify_required_binaries_for_agents(
+            guest_user,
+            agents,
+            "builder VM",
+            |path| {
+                let status = builder_ssh_status(
+                    &target,
+                    RemoteCommand::new().literal("test -x ").arg(path),
+                    builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+                )?;
+                match status.code() {
+                    Some(0) => Ok(true),
+                    Some(1) => Ok(false),
+                    _ => bail!("Builder binary probe failed with {status}"),
+                }
+            },
+            String::new,
+        )?;
+        let resize2fs = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal(
+                "test -f /usr/sbin/resize2fs && test -x /usr/sbin/resize2fs && test ! -L /usr/sbin/resize2fs",
+            ),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !resize2fs.success() {
+            bail!("New Firecracker image lacks guest resize2fs");
+        }
+        let status = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal(
+                "systemctl stop coop-builder-provision.service && \
+             systemctl disable coop-builder-bootstrap.service && \
+             rm -f /etc/systemd/system/coop-builder-bootstrap.service \
+             /root/coop-builder-bootstrap.sh \
+             /root/.coop-builder-recipe.sh \
+             /root/.coop-builder-run.sh \
+             /etc/ssh/sshd_config.d/99-coop-builder.conf && \
+             systemctl daemon-reload && \
+             systemctl is-enabled --quiet coop-vsock-ssh.socket && sync",
+            ),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        )?;
+        if !status.success() {
+            bail!("Builder cleanup command exited with {status}");
+        }
+        // The builder-only reboot=k argument makes reboot exit Firecracker.
+        let _ = builder_ssh_status(
+            &target,
+            RemoteCommand::new().literal("sync && systemctl reboot"),
+            builder_remaining(started, deadline)?.min(Duration::from_secs(30)),
+        );
+        if !crate::firecracker_service::wait_for_exit(
+            &builder,
+            builder_remaining(started, deadline)?.min(Duration::from_secs(45)),
+        )? {
+            bail!("Builder did not exit after guest reboot");
+        }
+        reflink_copy(&builder.rootfs_path(), staging)?;
+        Ok(())
+    })();
+    let cleanup = cleanup_builder_vm(cfg, &builder);
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => crate::signal::check_shutdown(),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), Err(cleanup)) => Err(cleanup).context("Builder cleanup failed"),
+        (Err(error), Err(cleanup)) => {
+            Err(error).context(format!("Builder cleanup also failed: {cleanup:#}"))
+        }
     }
-    command
-        .args(["/bin/bash", "-c"])
-        .redacted_arg(script)
-        .run_bounded(host_deadline)
-        .context("Guest package installation failed")?;
-
-    verify_chroot_binaries(&mount_str, guest_user, agents)?;
-
-    guard.finish()
 }
 
-fn chroot_host_deadline(builder_timeout: Option<Duration>) -> Duration {
-    builder_timeout.map_or(SETUP_TOOL_DEADLINE, |timeout| {
-        timeout.saturating_add(Duration::from_secs(60))
+#[cfg(target_os = "linux")]
+fn builder_remaining(started: std::time::Instant, budget: Duration) -> Result<Duration> {
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        bail!("Builder deadline expired");
+    }
+    Ok(remaining)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_provision_runner(hold_in_unit: bool) -> String {
+    let mut script = String::from("#!/bin/bash\nset -u\nexport COOP_GUEST_IP=\"$1\"\n");
+    if hold_in_unit {
+        script.push_str("touch /run/coop-builder-unit-hold-started || exit 1\nsleep 300\n");
+    }
+    script.push_str(
+        "result=0\n\
+         if /bin/bash /root/.coop-builder-recipe.sh </dev/null; then\n\
+           if ! test -f /etc/coop-template || ! test -x /usr/local/libexec/coop-instance-network.sh \
+             || ! systemctl is-enabled --quiet coop-instance-network.service; then\n\
+             result=1\n\
+           fi\n\
+         else\n\
+           result=$?\n\
+           printf '%s\\n' \"$result\" > /run/coop-builder-recipe-failed || exit 1\n\
+         fi\n\
+         rm -f /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service || result=1\n\
+         cat > /etc/systemd/system/coop-vsock-ssh.socket <<'COOP_SOCKET_UNIT' || result=1\n",
+    );
+    script.push_str(FIRECRACKER_VSOCK_SOCKET_UNIT);
+    script.push_str("\nCOOP_SOCKET_UNIT\ncat > /etc/systemd/system/coop-vsock-ssh.service <<'COOP_SERVICE_UNIT' || result=1\n");
+    script.push_str(FIRECRACKER_VSOCK_SERVICE_UNIT);
+    script.push_str(
+        "\nCOOP_SERVICE_UNIT\n\
+         chmod 0644 /etc/systemd/system/coop-vsock-ssh.socket /etc/systemd/system/coop-vsock-ssh.service || result=1\n\
+         systemctl daemon-reload || result=1\n\
+         systemctl enable --now ssh.service coop-vsock-ssh.socket || result=1\n\
+         if [[ $result -eq 0 ]]; then\n\
+           touch /run/coop-builder-provision-ready || exit 1\n\
+         else\n\
+           touch /run/coop-builder-provision-failed || exit 1\n\
+           exit \"$result\"\n\
+         fi\n",
+    );
+    script
+}
+
+#[cfg(target_os = "linux")]
+fn wait_builder_provision(
+    target: &crate::backend::SshTarget,
+    builder: &Instance,
+    timeout: Duration,
+) -> Result<()> {
+    use crate::remote_command::RemoteCommand;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    let mut last_progress_interval = 0;
+    loop {
+        crate::signal::check_shutdown()?;
+        let progress_interval = started.elapsed().as_secs() / 30;
+        if progress_interval > last_progress_interval {
+            eprintln!(
+                "  Builder provisioning still running ({}s elapsed)",
+                started.elapsed().as_secs()
+            );
+            last_progress_interval = progress_interval;
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            bail!("Builder provisioning did not complete within {timeout:?}");
+        }
+        // RemainAfterExit keeps a successful transient unit loaded, so the
+        // ready file alone cannot make a still-running recipe publishable.
+        let probe = builder_ssh_probe(
+            target,
+            RemoteCommand::new().literal("test -f /run/coop-builder-provision-ready && test \"$(systemctl show -P ActiveState coop-builder-provision.service)\" = active && test \"$(systemctl show -P SubState coop-builder-provision.service)\" = exited && test \"$(systemctl show -P Result coop-builder-provision.service)\" = success"),
+            remaining.min(Duration::from_secs(5)),
+        );
+        if probe.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero()
+            && builder_ssh_probe(
+                target,
+                RemoteCommand::new().literal("test -f /run/coop-builder-provision-failed"),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .is_ok_and(|status| status.success())
+        {
+            if let Some(reason) = builder_recipe_failure_reason(target) {
+                bail!("{reason}");
+            }
+            bail!("Builder provisioning or listener repair failed in the guest");
+        }
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero()
+            && builder_ssh_probe(
+                target,
+                RemoteCommand::new()
+                    .literal("systemctl is-failed --quiet coop-builder-provision.service"),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .is_ok_and(|status| status.success())
+        {
+            // A marker probe can miss during listener repair even when the
+            // recipe exit code was already recorded in the guest.
+            if let Some(reason) = builder_recipe_failure_reason(target) {
+                bail!("{reason}");
+            }
+            bail!("Builder provisioning unit failed in the guest");
+        }
+        match crate::firecracker_service::probe(builder)? {
+            crate::firecracker_service::ServiceProbe::Active(_) => {}
+            crate::firecracker_service::ServiceProbe::None => {
+                bail!("Builder exited before provisioning completed")
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn builder_ssh_probe(
+    target: &crate::backend::SshTarget,
+    remote: crate::remote_command::RemoteCommand,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let mut command = target.ssh_command()?;
+    command
+        .arg("--")
+        .arg(target.addr())
+        .arg(remote.into_string());
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 0,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(timeout),
+        },
+    )?;
+    Ok(output.status)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_recipe_exit_code(target: &crate::backend::SshTarget) -> Option<u8> {
+    use crate::remote_command::RemoteCommand;
+
+    let mut command = target.ssh_command().ok()?;
+    command.arg("--").arg(target.addr()).arg(
+        RemoteCommand::new()
+            .literal("cat /run/coop-builder-recipe-failed")
+            .into_string(),
+    );
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 8,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(5)),
+        },
+    )
+    .ok()?;
+    output.status.success().then_some(())?;
+    String::from_utf8(output.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn builder_recipe_failure_reason(target: &crate::backend::SshTarget) -> Option<String> {
+    let code = builder_recipe_exit_code(target)?;
+    Some(match builder_recipe_stage(target) {
+        Some(stage) => format!("Builder recipe exited with status {code} at stage {stage}"),
+        None => format!("Builder recipe exited with status {code}"),
     })
 }
 
-/// Verify critical binaries exist in the chroot after provisioning.
-///
-/// The fixed resize2fs path is checked without following guest symlinks.
-/// Other agent binaries are tested inside the newly built chroot so their
-/// absolute symlink targets resolve against the guest root.
-fn verify_chroot_binaries(
-    mount_str: &str,
-    guest_user: &GuestUser,
-    agents: &crate::agents::AgentSet,
-) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    verify_guest_regular_file(Path::new(mount_str), &["usr", "sbin"], "resize2fs", true)
-        .context("New Firecracker image lacks guest resize2fs")?;
-    crate::guest::verify_required_binaries_for_agents(
-        guest_user,
-        agents,
-        "install script",
-        |path| {
-            let path = path.to_string();
-            let status = chroot_test_executable(mount_str, &path)?;
-            if status.success() {
-                return Ok(true);
-            }
-            if status.code() != Some(1)
-                || !chroot_test_executable(mount_str, "/usr/bin/test")?.success()
-            {
-                bail!("Could not verify guest binary {path}: chroot probe failed with {status}");
-            }
-            Ok(false)
+/// A fixed stage name is safe to show; arbitrary recipe output is not.
+#[cfg(target_os = "linux")]
+fn builder_recipe_stage(target: &crate::backend::SshTarget) -> Option<String> {
+    use crate::remote_command::RemoteCommand;
+
+    let mut command = target.ssh_command().ok()?;
+    command.arg("--").arg(target.addr()).arg(
+        RemoteCommand::new()
+            .literal("head -c 64 /run/coop-builder-stage")
+            .into_string(),
+    );
+    let output = crate::process_output::run_bounded_tail(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 64,
+            stderr_max: 0,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(5)),
         },
-        String::new,
     )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_builder_stage(&output.stdout).map(str::to_owned)
 }
 
-fn chroot_test_executable(mount_str: &str, path: &str) -> Result<std::process::ExitStatus> {
-    const PROBE_DEADLINE: Duration = Duration::from_secs(30);
-    let (mut command, mode) = SetupTool::Chroot
-        .elevated_with_deadline(PROBE_DEADLINE)?
-        .args([mount_str, "/usr/bin/test", "-x", path])
-        .bounded_command()?;
+#[cfg(target_os = "linux")]
+fn parse_builder_stage(bytes: &[u8]) -> Option<&str> {
+    let stage = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
+    [
+        "base-update",
+        "core-tools",
+        "profile-pre-install",
+        "repositories",
+        "third-party-update",
+        "third-party-install",
+        "profile-post-install",
+        "guest-config",
+        "claude-installer",
+        "codex-installer",
+        "grok-installer",
+        "post-install",
+        "version-marker",
+        "cleanup",
+        "builder-network",
+    ]
+    .contains(&stage)
+    .then_some(stage)
+}
+
+#[cfg(target_os = "linux")]
+fn builder_ssh_status(
+    target: &crate::backend::SshTarget,
+    remote: crate::remote_command::RemoteCommand,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus> {
+    let mut command = target.ssh_command()?;
     command
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    crate::process_output::run_status_bounded_with_mode(&mut command, PROBE_DEADLINE, None, mode)
-        .with_context(|| format!("Failed to run guest binary probe for {path}"))
+        .arg("--")
+        .arg(target.addr())
+        .arg(remote.into_string());
+    crate::process_output::run_status_bounded(&mut command, timeout, None)
+        .context("Builder SSH command failed")
 }
 
 #[cfg(target_os = "linux")]
-fn mount_chroot(rootfs: &str, mount_str: &str) -> Result<()> {
-    let disk = Path::new(rootfs);
-    crate::privileged_disk::mount(disk)?;
-    let result = (|| {
-        for child in ["proc", "sys", "dev", "devpts", "tmp"] {
-            crate::privileged_disk::mount_sub(disk, child)?;
+fn wait_builder_bootstrap(
+    target: &crate::backend::SshTarget,
+    builder: &Instance,
+    timeout: Duration,
+) -> Result<()> {
+    use crate::remote_command::RemoteCommand;
+    use std::time::Instant;
+
+    let started = Instant::now();
+    loop {
+        crate::signal::check_shutdown()?;
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            dump_builder_bootstrap_diagnostics(target, builder);
+            bail!("Builder bootstrap did not complete within {timeout:?}");
         }
-        if let Err(e) = crate::privileged_disk::write_resolv_conf(disk) {
-            tracing::debug!("Failed to copy resolv.conf into chroot (non-fatal): {e}");
+        let probe = builder_ssh_status(
+            target,
+            RemoteCommand::new().literal("test -f /run/coop-builder-ready"),
+            remaining.min(Duration::from_secs(5)),
+        );
+        if let Ok(status) = probe {
+            if status.success() {
+                return Ok(());
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if !remaining.is_zero()
+                && builder_ssh_status(
+                    target,
+                    RemoteCommand::new()
+                        .literal("systemctl is-failed --quiet coop-builder-bootstrap.service"),
+                    remaining.min(Duration::from_secs(5)),
+                )
+                .is_ok_and(|status| status.success())
+            {
+                dump_builder_bootstrap_diagnostics(target, builder);
+                bail!("Builder bootstrap service failed before its ready marker was written");
+            }
         }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = unmount_chroot(disk, mount_str);
+        match crate::firecracker_service::probe(builder)? {
+            crate::firecracker_service::ServiceProbe::Active(_) => {}
+            crate::firecracker_service::ServiceProbe::None => {
+                dump_builder_bootstrap_diagnostics(target, builder);
+                bail!("Builder exited before bootstrap completed")
+            }
+            crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+        }
+        if started.elapsed() >= timeout {
+            dump_builder_bootstrap_diagnostics(target, builder);
+            bail!("Builder bootstrap did not complete within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
-    result
 }
 
+/// Only called before the provisioning recipe runs, so these bounded guest
+/// bootstrap logs cannot contain user script output or forwarded credentials.
 #[cfg(target_os = "linux")]
-fn unmount_chroot(disk: &Path, mount_str: &str) -> Result<()> {
-    let mut first_error = None;
-    for child in ["tmp", "devpts", "dev", "sys", "proc"] {
-        if let Err(e) = crate::privileged_disk::unmount_sub(disk, child) {
-            first_error.get_or_insert_with(|| {
-                anyhow::anyhow!("Failed to unmount {mount_str}/{child}: {e}")
-            });
+fn dump_builder_bootstrap_diagnostics(target: &crate::backend::SshTarget, builder: &Instance) {
+    use crate::remote_command::RemoteCommand;
+
+    if let Ok(mut command) = target.ssh_command() {
+        command.arg("--").arg(target.addr()).arg(
+            RemoteCommand::new()
+                .literal("journalctl --no-pager -o cat -n 30 -u coop-builder-bootstrap.service; \
+                          systemctl show -p ActiveState,SubState,Result coop-builder-bootstrap.service")
+                .into_string(),
+        );
+        let policy = crate::process_output::CapturePolicy {
+            stdout_max: 8192,
+            stderr_max: 1024,
+            completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(10)),
+        };
+        if let Ok(output) = crate::process_output::run_bounded_tail(&mut command, policy)
+            && !output.stdout.is_empty()
+        {
+            eprintln!(
+                "  Builder bootstrap guest status (bounded): {:?}",
+                String::from_utf8_lossy(&output.stdout)
+            );
         }
     }
-    if let Err(e) = crate::privileged_disk::unmount(disk) {
-        first_error.get_or_insert_with(|| anyhow::anyhow!("Failed to unmount {mount_str}: {e}"));
-    }
-    if first_error.is_some() {
-        // A child can briefly retain cwd or an open descriptor after its
-        // parent exits. Retry only the mounts still present, while the guard
-        // continues to hold the shared mount lock.
-        crate::privileged_disk::recover_template_mount_under_lock(disk)
-            .context("Failed to finish chroot mount cleanup")?;
-    }
-    if let Err(error) = SetupTool::Rmdir
-        .elevated()?
-        .arg(mount_str)
-        .run_bounded(SETUP_TOOL_DEADLINE)
+    let unit = match crate::firecracker_service::probe(builder) {
+        Ok(crate::firecracker_service::ServiceProbe::Active(service)) => {
+            Some(service.unit().to_owned())
+        }
+        _ => fs::read_link(builder.log_path())
+            .ok()
+            .and_then(|target| crate::firecracker_jail::checked_log_target(builder, &target).ok())
+            .and_then(|path| {
+                path.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .and_then(|id| id.rsplit_once('-').map(|(_, generation)| generation))
+                    .and_then(|generation| {
+                        crate::firecracker_service::unit_for_generation(builder, generation).ok()
+                    })
+            }),
+    };
+    if let Some(unit) = unit
+        && let Ok(journalctl) = SetupTool::Journalctl.resolve()
+        && let Ok(command) = SetupTool::Sudo.command()
+        && let Ok(output) = crate::process_output::run_bounded_tail(
+            &mut command
+                .arg("--")
+                .arg(journalctl.launch_path())
+                .args([
+                    "--no-pager",
+                    "--quiet",
+                    "--output=cat",
+                    "--unit",
+                    &unit,
+                    "--lines=30",
+                ])
+                .build(),
+            crate::process_output::CapturePolicy {
+                stdout_max: 8192,
+                stderr_max: 1024,
+                completion: crate::process_output::CompletionPolicy::Deadline(Duration::from_secs(
+                    10,
+                )),
+            },
+        )
+        && output.status.success()
+        && !output.stdout.is_empty()
     {
-        tracing::warn!("Failed to remove mount directory {mount_str} (non-fatal): {error}");
+        eprintln!(
+            "  Builder bootstrap VMM console (bounded): {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_builder_image(builder: &Instance) -> Result<()> {
+    let disk = builder.rootfs_path();
+    let mount = builder.dir.join("rootfs-mount");
+    let guard = MountGuard::simple(&disk.display().to_string(), &mount.display().to_string())?;
+    SetupTool::sudo_command(SETUP_TOOL_DEADLINE)?
+        .arg(crate::privileged_disk::running_executable_path())
+        .arg("__prepare-builder-rootfs")
+        .arg(&mount)
+        .arg(builder.guest_ip().to_string())
+        .run_bounded(SETUP_TOOL_DEADLINE)
+        .context("Cannot prepare builder guest boot files")?;
+    guard.finish()
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_builder_vm(cfg: &CoopConfig, builder: &Instance) -> Result<()> {
+    let _cleanup = crate::signal::CleanupGuard::enter();
+    match crate::firecracker_service::probe(builder)? {
+        crate::firecracker_service::ServiceProbe::Active(service) => {
+            crate::firecracker_service::stop(&service)?;
+        }
+        crate::firecracker_service::ServiceProbe::None => {}
+        crate::firecracker_service::ServiceProbe::Uncertain(reason) => bail!("{reason}"),
+    }
+    // Keep the registration and disk if any teardown step fails, so a later
+    // recovery attempt still has the network identity and paths to inspect.
+    let mut errors = Vec::new();
+    if let Err(error) = crate::vm::cleanup_runtime_paths(builder) {
+        errors.push(format!("runtime paths: {error:#}"));
+    }
+    if let Err(error) = crate::firecracker_jail::cleanup_stopped(builder) {
+        errors.push(format!("jail: {error:#}"));
+    }
+    if let Err(error) = crate::network::teardown_builder_tap(&cfg.network, builder) {
+        errors.push(format!("network: {error:#}"));
+    }
+    if let Err(error) = crate::privileged_disk::ensure_disk_unmounted(&builder.rootfs_path()) {
+        errors.push(format!("disk mount: {error:#}"));
+    }
+    if !errors.is_empty() {
+        bail!("Builder teardown incomplete: {}", errors.join("; "));
+    }
+    crate::firecracker_jail::release_identity(builder)?;
+    SetupTool::Rm
+        .elevated()?
+        .args(["-rf", "--"])
+        .arg(&builder.dir)
+        .run_bounded(SETUP_TOOL_DEADLINE)?;
     Ok(())
 }
 
@@ -3041,13 +3812,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn builder_lock_survives_data_directory_wipe() {
+        use std::os::fd::AsRawFd as _;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path().join("data")),
+            ..CoopConfig::default()
+        };
+        let lock = lock_firecracker_builder(&cfg).unwrap();
+        fs::create_dir(&cfg.data_dir).unwrap();
+        fs::remove_dir(&cfg.data_dir).unwrap();
+        fs::create_dir(&cfg.data_dir).unwrap();
+
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join("data.builder-lock/lifecycle"))
+            .unwrap();
+        // SAFETY: probe owns a live file descriptor and flock takes no pointers.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            -1
+        );
+        drop(lock);
+        // SAFETY: probe still owns a live file descriptor.
+        assert_eq!(
+            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn mount_guard_unmount_preserves_error_and_mounted_state_on_ebusy() {
         let root = tempfile::tempdir().unwrap();
         let mount_path = root.path().join("rootfs-mount");
         let mut guard = MountGuard {
             mount_path: mount_path.display().to_string(),
             disk_path: root.path().join("rootfs.ext4"),
-            kind: MountKind::Simple,
             mounted: true,
             _mount_lock: crate::fs_util::lock_sibling(&mount_path).unwrap(),
         };
@@ -3366,7 +4169,7 @@ mod tests {
         let script = compose_recipe(&[], &[], &user);
         assert!(
             script.contains("export GUEST_USER='vscode'"),
-            "recipe must export GUEST_USER for the chroot scripts:\n{script}"
+            "recipe must export GUEST_USER for guest scripts:\n{script}"
         );
     }
 
@@ -3412,6 +4215,7 @@ mod tests {
         assert!(tc.grok_marketplaces.is_empty());
         assert!(tc.grok_plugins.is_empty());
         assert!(tc.capabilities.is_empty());
+        assert_eq!(tc.origin, ImageOrigin::Unknown);
         assert!(
             template_config_needs_rebuild(&tc, tc.install_script_hash, tc.post_install_hash),
             "matching legacy hashes must not bypass the missing capability"
@@ -3461,6 +4265,7 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: BTreeSet::new(),
+            origin: ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
         let inst = Instance {
@@ -3483,6 +4288,36 @@ mod tests {
             std::fs::metadata(&template).unwrap().len(),
             crate::config::GIB_BYTES
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn firecracker_builder_identity_is_stable_hidden_and_reserves_its_index() {
+        let root = crate::test_support::private_tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let name = ensure_firecracker_builder_name(&cfg).unwrap();
+        assert_eq!(ensure_firecracker_builder_name(&cfg).unwrap(), name);
+        let image = ImageName::new("default").unwrap();
+        assert!(
+            cfg.allocate_for_provisioning(crate::config::AllocationName::Explicit(&name), &image)
+                .is_err(),
+            "ordinary allocation must not claim the saved builder name"
+        );
+        let (builder, lock) = cfg
+            .allocate_for_provisioning(crate::config::AllocationName::Builder(&name), &image)
+            .unwrap();
+        assert!(cfg.list_instances().unwrap().is_empty());
+        assert!(cfg.resolve_instance(Some(&name)).is_err());
+        let ordinary = InstanceName::new("ordinary").unwrap();
+        let (instance, _lock) = cfg
+            .allocate_for_provisioning(crate::config::AllocationName::Explicit(&ordinary), &image)
+            .unwrap();
+        assert_ne!(builder.index, instance.index);
+        assert_eq!(cfg.list_instances().unwrap().len(), 1);
+        drop(lock);
     }
 
     #[cfg(target_os = "linux")]
@@ -3515,9 +4350,10 @@ mod tests {
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: BTreeSet::from([ImageCapability::FirecrackerVsockSsh]),
+            origin: ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
-        assert!(!needs_rebuild(&cfg, &image, hash, None));
+        assert!(!template_config_needs_rebuild(&metadata, hash, None));
 
         let disk = cfg.template_path_for(&image);
         let staging = disk.with_extension("ext4.new");
@@ -3595,6 +4431,82 @@ mod tests {
         assert_eq!(std::fs::read(&disk).unwrap(), b"committed checkpoint");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plain_setup_preserves_builder_checkpoint_when_capability_was_cleared_on_commit() {
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let mut opts = setup_options(&[], None);
+        opts.image = ImageName::new("builder-checkpoint").unwrap();
+        crate::fs_util::private_dir(&cfg.image_dir(&opts.image)).unwrap();
+        let disk = cfg.template_path_for(&opts.image);
+        std::fs::write(&disk, b"committed builder disk").unwrap();
+        let (profiles, packages) = resolve_template_config(&cfg, &opts).unwrap();
+        let recipe = compose_recipe(&profiles, &packages, &opts.guest_user);
+        let mut metadata: TemplateConfig = serde_json::from_str(
+            r#"{"version":2,"created":"2026-01-01T00:00:00Z","install_script_hash":"0000000000000000000000000000000000000000000000000000000000000000","profiles":[],"extra_packages":[],"post_install_hash":null}"#,
+        )
+        .unwrap();
+        metadata.install_script_hash = Sha256Hash::of(format!("{recipe}{SCRIPT_BUILDER_NETWORK}"));
+        assert_ne!(metadata.install_script_hash, Sha256Hash::of(&recipe));
+        metadata.origin = ImageOrigin::Committed;
+        metadata.capabilities = BTreeSet::from([ImageCapability::FirecrackerVsockSsh]);
+        assert!(
+            !existing_image_needs_rebuild(
+                &metadata,
+                &opts.image,
+                metadata.install_script_hash,
+                None,
+            )
+            .unwrap(),
+            "an unchanged committed builder image must remain usable"
+        );
+        let mut built_image = metadata.clone();
+        built_image.origin = ImageOrigin::Built;
+        assert!(
+            existing_image_needs_rebuild(
+                &built_image,
+                &opts.image,
+                metadata.install_script_hash,
+                None,
+            )
+            .unwrap(),
+            "a base image without guest networking must migrate to the builder"
+        );
+        metadata.save_for(&cfg, &opts.image).unwrap();
+        build_or_check_template(&cfg, &opts).unwrap();
+        metadata.install_script_hash = Sha256Hash::of("stale recipe");
+        metadata.save_for(&cfg, &opts.image).unwrap();
+
+        let error = build_or_check_template(&cfg, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("committed checkpoint"), "{error}");
+        assert!(error.contains("--rebuild"), "{error}");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"committed builder disk");
+
+        // A checkpoint saved before origin tracking has the same capability
+        // shape after commit. Missing provenance must fail closed on staleness.
+        let mut legacy = serde_json::to_value(&metadata).unwrap();
+        legacy.as_object_mut().unwrap().remove("origin");
+        std::fs::write(
+            cfg.template_config_path_for(&opts.image),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let error = build_or_check_template(&cfg, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("predates image-origin tracking"), "{error}");
+        assert_eq!(std::fs::read(&disk).unwrap(), b"committed builder disk");
+    }
+
     #[test]
     fn canonical_vsock_units_match_the_template_install_script() {
         let script = include_str!("../scripts/guest/guest-config.sh");
@@ -3670,8 +4582,39 @@ mod tests {
         let recipe = "recipe-end";
         let script = compose_full_script(recipe, "{}", Some("user-post"));
 
-        assert!(script.contains("user-post\n"));
+        assert!(script.contains("(\nuser-post\n)\n"));
         no_consecutive_concat(&script);
+    }
+
+    #[test]
+    fn post_install_exit_does_not_skip_finalization() {
+        let script = compose_full_script("printf recipe\n", "{}", Some("exit 0"));
+        let post_start = script
+            .find("echo '  [guest] Running post-install script...'")
+            .unwrap();
+        let marker = script
+            .find("echo '  [guest] Writing version marker")
+            .unwrap();
+        let shell = format!(
+            "set -e\n{}printf finalization-ran",
+            &script[post_start..marker]
+        );
+        let status = std::process::Command::new("bash")
+            .args(["-c", &shell])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.ends_with(b"finalization-ran"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_provision_runner_is_valid_shell() {
+        let status = std::process::Command::new("bash")
+            .args(["-n", "-c", &builder_provision_runner(false)])
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
@@ -3830,7 +4773,6 @@ mod tests {
                 SetupTool::Install,
                 SetupTool::Mv,
                 SetupTool::Tee,
-                SetupTool::Chroot,
                 SetupTool::Rmdir,
                 SetupTool::MkfsExt4,
                 SetupTool::E2fsck,
@@ -3851,15 +4793,6 @@ mod tests {
         let error = preflight_bootstrap(&cfg).unwrap_err().to_string();
         assert!(error.contains("Custom firecracker_bin"));
         assert!(error.contains("Remove that override"));
-    }
-
-    #[test]
-    fn explicit_builder_timeout_extends_the_host_deadline() {
-        assert_eq!(chroot_host_deadline(None), SETUP_TOOL_DEADLINE);
-        assert_eq!(
-            chroot_host_deadline(Some(Duration::from_secs(8 * 60 * 60))),
-            Duration::from_secs(8 * 60 * 60 + 60)
-        );
     }
 
     #[cfg(target_os = "linux")]
@@ -4447,6 +5380,59 @@ mod tests {
     fn hosts_with_hostname_is_idempotent() {
         let once = hosts_with_hostname("127.0.0.1 localhost\n127.0.1.1 coop-vm\n", "coop-a");
         assert_eq!(hosts_with_hostname(&once, "coop-a"), once);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_stage_diagnostics_reject_guest_output() {
+        assert_eq!(
+            super::parse_builder_stage(b"core-tools\n"),
+            Some("core-tools")
+        );
+        assert_eq!(super::parse_builder_stage(b"secret token\n"), None);
+        assert_eq!(super::parse_builder_stage(b"core-tools\nsecret\n"), None);
+        assert_eq!(super::parse_builder_stage(b"core-tools"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn builder_preparation_replaces_resolv_symlink_and_uses_reserved_ip() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let guest = root.path().join("guest");
+        fs::create_dir_all(guest.join("etc/systemd")).unwrap();
+        fs::create_dir_all(guest.join("root")).unwrap();
+        fs::write(guest.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+        let outside = root.path().join("outside");
+        fs::write(&outside, "sentinel").unwrap();
+        symlink(&outside, guest.join("etc/resolv.conf")).unwrap();
+
+        prepare_builder_rootfs_files(&guest, "172.16.0.17".parse().unwrap()).unwrap();
+
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "sentinel");
+        assert_eq!(
+            fs::read_to_string(guest.join("etc/resolv.conf")).unwrap(),
+            "nameserver 8.8.8.8\nnameserver 8.8.4.4\n"
+        );
+        assert!(
+            fs::read_to_string(guest.join("etc/systemd/network/10-eth0.network"))
+                .unwrap()
+                .contains("Address=172.16.0.17/24")
+        );
+        assert_eq!(
+            fs::read_link(guest.join("etc/systemd/system/fcnet.service")).unwrap(),
+            PathBuf::from("/dev/null")
+        );
+        assert_eq!(
+            fs::read_link(
+                guest.join(
+                    "etc/systemd/system/multi-user.target.wants/coop-builder-bootstrap.service"
+                )
+            )
+            .unwrap(),
+            PathBuf::from("../coop-builder-bootstrap.service")
+        );
     }
 
     #[cfg(target_os = "linux")]

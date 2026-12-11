@@ -470,7 +470,6 @@ pub(crate) enum SetupTool {
     SystemdRun,
     Journalctl,
     Tee,
-    Chroot,
     #[cfg_attr(
         all(target_os = "macos", not(test)),
         expect(dead_code, reason = "Firecracker-only cleanup")
@@ -517,7 +516,6 @@ impl SetupTool {
             Self::SystemdRun => "systemd-run",
             Self::Journalctl => "journalctl",
             Self::Tee => "tee",
-            Self::Chroot => "chroot",
             Self::Rmdir => "rmdir",
             Self::MkfsExt4 => "mkfs.ext4",
             Self::E2fsck => "e2fsck",
@@ -578,7 +576,6 @@ impl SetupTool {
             | Self::Mount
             | Self::Umount
             | Self::Tee
-            | Self::Chroot
             | Self::Rmdir
             | Self::Id
             | Self::Timeout => policy.with_allowed_target_beneath_anchor(&format!(
@@ -1195,7 +1192,6 @@ mod tests {
             SetupTool::Mount,
             SetupTool::Umount,
             SetupTool::Tee,
-            SetupTool::Chroot,
             SetupTool::Rmdir,
             SetupTool::Id,
             SetupTool::Timeout,
