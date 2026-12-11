@@ -10,7 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::agents::{AgentId, AgentSet};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use semver::Version;
 
 use crate::backend::{Hostname, LogMode, SshTarget, SshUser};
 use crate::config::{CoopConfig, GiB, ImageName, Instance, InstanceName, LimaBuilderId, MiB};
@@ -24,6 +25,10 @@ use crate::setup::{SetupOptions, TEMPLATE_VERSION, TemplateConfig, utc_timestamp
 use crate::sha256_hash::Sha256Hash;
 
 use crate::instance_name::{DERIVED_NAME_PREFIX, LimaVmName, MAX_INSTANCE_NAME_LEN};
+
+const MIN_TEMPLATE_LIMA_VERSION: Version = Version::new(2, 1, 3);
+const UBUNTU_ARM64_IMAGE: &str = "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-arm64.img";
+const UBUNTU_AMD64_IMAGE: &str = "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img";
 
 // Lima 2.3 checks the longest possible SSH multiplexing socket path against
 // macOS's 104-byte sockaddr_un limit (including its terminating NUL).
@@ -202,7 +207,7 @@ pub fn setup(cfg: &CoopConfig, opts: &SetupOptions) -> Result<()> {
     )?;
     let (profiles, _) = crate::setup::resolve_template_config(cfg, opts)?;
     crate::setup::report_skipped_claude_profile_plugins(image, &profiles, &agents);
-    check_requirements()?;
+    check_template_lima_version()?;
     let builder = BuilderContext::acquire(cfg)?;
     ensure_ssh_key(cfg, &builder.lock)?;
     if base_img.exists()
@@ -690,6 +695,7 @@ pub fn commit_disk(
     image: &ImageName,
     metadata: &TemplateConfig,
 ) -> Result<()> {
+    check_template_lima_version()?;
     let (_disk_dir, src, source) = open_instance_disk(inst, DiskAccess::Read)?;
 
     let image_dir = cfg.image_dir(image);
@@ -1210,33 +1216,38 @@ fn ssh_target_from_info(
     ))
 }
 
-// ── Setup helpers ─────────────────────────────────────────────
+// ── Image helpers ──────────────────────────────────────────────
 
-fn check_requirements() -> Result<()> {
+fn check_template_lima_version() -> Result<()> {
     eprintln!("\n=> Checking Lima requirements");
 
     let output = private_limactl()
         .context("Could not resolve limactl; install Lima with `brew install lima`")?
         .arg("--version")
-        .output();
+        .output()
+        .context("Failed to run `limactl --version`; check your Lima installation")?;
+    ensure!(
+        output.status.success(),
+        "`limactl --version` failed ({}); check your Lima installation",
+        output.status
+    );
 
-    match output {
-        Ok(o) if o.status.success() => {
-            let version = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            eprintln!("  limactl: {version}");
-        }
-        _ => {
-            bail!(
-                "limactl not found. Install it with:\n\
-                 \n\
-                 \x20   brew install lima\n\
-                 \n\
-                 Then re-run `coop setup`."
-            );
-        }
-    }
-
+    let version = require_template_lima_version(&output.stdout)?;
+    eprintln!("  limactl: limactl version {version}");
     Ok(())
+}
+
+fn require_template_lima_version(stdout: &[u8]) -> Result<Version> {
+    let version = std::str::from_utf8(stdout)
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("limactl version "))
+        .and_then(|version| Version::parse(version).ok())
+        .context("Could not determine the Lima version from `limactl --version`; check your Lima installation")?;
+    ensure!(
+        version >= MIN_TEMPLATE_LIMA_VERSION,
+        "Creating coop images requires Lima {MIN_TEMPLATE_LIMA_VERSION} or newer (found {version}). If you installed Lima with Homebrew, run `brew upgrade lima`; otherwise update your Lima installation."
+    );
+    Ok(version)
 }
 
 fn ensure_ssh_key(cfg: &CoopConfig, builder_lock: &FileLock) -> Result<()> {
@@ -1266,15 +1277,15 @@ fn ensure_ssh_key(cfg: &CoopConfig, builder_lock: &FileLock) -> Result<()> {
 }
 
 #[cfg(test)]
-fn provision_script_hash(
+fn image_recipe_hash(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
 ) -> Sha256Hash {
-    provision_script_hash_for_agents(cfg, profiles, guest_user, &AgentSet::default())
+    image_recipe_hash_for_agents(cfg, profiles, guest_user, &AgentSet::default())
 }
 
-fn provision_script_hash_for_agents(
+fn image_recipe_hash_for_agents(
     cfg: &CoopConfig,
     profiles: &[ProfileDef],
     guest_user: &GuestUser,
@@ -1283,7 +1294,9 @@ fn provision_script_hash_for_agents(
     let pubkey_path = cfg.ssh_key_path().with_extension("pub");
     let pubkey = read_public_key(&pubkey_path).unwrap_or_default();
     let script = compose_provision_script_for_agents(pubkey.trim(), profiles, guest_user, agents);
-    Sha256Hash::of(&script)
+    Sha256Hash::of(format!(
+        "{UBUNTU_ARM64_IMAGE}\n{UBUNTU_AMD64_IMAGE}\n{script}"
+    ))
 }
 
 fn read_public_key(path: &Path) -> Result<String> {
@@ -1298,8 +1311,8 @@ fn read_public_key(path: &Path) -> Result<String> {
 /// Returns `true` if the golden image needs rebuilding.
 ///
 /// A rebuild is needed when the config file is missing (orphaned
-/// image), the provision-script hash has changed, the persisted guest
-/// user differs from the requested one, or the baked marketplace/plugin
+/// image), the source image or provision script has changed, the persisted
+/// guest user differs from the requested one, or the baked marketplace/plugin
 /// lists have changed.
 #[cfg(test)]
 fn needs_rebuild(
@@ -1318,7 +1331,7 @@ fn needs_rebuild_for_agents(
     guest_user: &GuestUser,
     agents: &AgentSet,
 ) -> bool {
-    let current_hash = provision_script_hash_for_agents(cfg, profiles, guest_user, agents);
+    let current_hash = image_recipe_hash_for_agents(cfg, profiles, guest_user, agents);
     let Ok(existing) = TemplateConfig::load_for(cfg, image) else {
         tracing::info!("Template config missing — treating golden image as stale");
         return true;
@@ -1464,7 +1477,7 @@ fn build_golden_image(
         version: TEMPLATE_VERSION,
         agents: agents.clone(),
         created: utc_timestamp(),
-        install_script_hash: provision_script_hash_for_agents(cfg, profiles, guest_user, agents),
+        install_script_hash: image_recipe_hash_for_agents(cfg, profiles, guest_user, agents),
         profiles: profiles.iter().map(|p| p.name.clone()).collect(),
         extra_packages: Vec::new(),
         post_install_hash: None,
@@ -2103,6 +2116,9 @@ containerd:
   system: false
   user: false
 
+param:
+  internal_netplanOptional: "true"
+
 video:
   display: "none"
 "#,
@@ -2167,11 +2183,11 @@ fn compose_template_yaml(cfg: &CoopConfig, provision_script: &str) -> Result<Str
         "rosetta": { "enabled": true, "binfmt": true },
         "images": [
             {
-                "location": "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img",
+                "location": UBUNTU_ARM64_IMAGE,
                 "arch": "aarch64",
             },
             {
-                "location": "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img",
+                "location": UBUNTU_AMD64_IMAGE,
                 "arch": "x86_64",
             },
         ],
@@ -2181,6 +2197,7 @@ fn compose_template_yaml(cfg: &CoopConfig, provision_script: &str) -> Result<Str
         "mountType": "virtiofs",
         "mounts": [],
         "containerd": { "system": false, "user": false },
+        "param": { "internal_netplanOptional": "true" },
         "provision": [{ "mode": "system", "script": provision_script }],
     });
     let yaml = serde_saphyr::to_string(&template).context("Failed to serialize Lima template")?;
@@ -3889,6 +3906,20 @@ mod tests {
     }
 
     #[test]
+    fn image_recipe_hash_includes_both_source_images() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let user = GuestUser::default();
+        let script = compose_provision_script("", &[], &user);
+        let recipe = [UBUNTU_ARM64_IMAGE, UBUNTU_AMD64_IMAGE, script.as_str()].join("\n");
+
+        assert_eq!(image_recipe_hash(&cfg, &[], &user), Sha256Hash::of(recipe));
+    }
+
+    #[test]
     fn plain_setup_refuses_interrupted_publication_with_matching_metadata() {
         let root = tempfile::tempdir().unwrap();
         let cfg = CoopConfig {
@@ -3900,11 +3931,11 @@ mod tests {
         PrivateDir::create(&cfg.data_dir).unwrap();
         PrivateDir::create(&cfg.images_dir()).unwrap();
         PrivateDir::create(&cfg.image_dir(&image)).unwrap();
-        let metadata = TemplateConfig {
+        let mut metadata = TemplateConfig {
             version: TEMPLATE_VERSION,
             agents: crate::agents::AgentSet::default(),
             created: "2026-01-01T00:00:00Z".to_string(),
-            install_script_hash: provision_script_hash(&cfg, &[], &user),
+            install_script_hash: Sha256Hash::of(compose_provision_script("", &[], &user)),
             profiles: Vec::new(),
             extra_packages: Vec::new(),
             post_install_hash: None,
@@ -3917,6 +3948,9 @@ mod tests {
             guest_user: user.clone(),
             capabilities: std::collections::BTreeSet::new(),
         };
+        metadata.save_for(&cfg, &image).unwrap();
+        assert!(needs_rebuild(&cfg, &image, &[], &user));
+        metadata.install_script_hash = image_recipe_hash(&cfg, &[], &user);
         metadata.save_for(&cfg, &image).unwrap();
         assert!(!needs_rebuild(&cfg, &image, &[], &user));
 
@@ -4627,7 +4661,7 @@ mod tests {
 
         let generated = compose_template_yaml(&cfg, script).unwrap();
         let parsed: serde_json::Value = serde_saphyr::from_str(&generated).unwrap();
-        assert_eq!(parsed.as_object().unwrap().len(), 10, "{generated}");
+        assert_eq!(parsed.as_object().unwrap().len(), 11, "{generated}");
         assert_eq!(
             parsed["provision"].as_array().unwrap().len(),
             1,
@@ -4647,9 +4681,38 @@ mod tests {
         assert!(parsed["memory"].is_string(), "{generated}");
         assert!(parsed["disk"].is_string(), "{generated}");
         assert_eq!(parsed["images"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed["images"][0]["location"],
+            "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-arm64.img"
+        );
+        assert_eq!(
+            parsed["images"][1]["location"],
+            "https://cloud-images.ubuntu.com/releases/resolute/release/ubuntu-26.04-server-cloudimg-amd64.img"
+        );
+        assert_eq!(parsed["param"]["internal_netplanOptional"], "true");
         assert_eq!(parsed["mounts"].as_array().unwrap().len(), 0);
 
         assert_eq!(parsed["provision"][0]["script"].as_str(), Some(script));
+    }
+
+    #[test]
+    fn fast_start_template_keeps_ubuntu_netplan_optional() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = CoopConfig {
+            data_dir: crate::config::ConfigPath::new(root.path()),
+            ..CoopConfig::default()
+        };
+        let image = ImageName::new("default").unwrap();
+        PrivateDir::create(&cfg.data_dir).unwrap();
+        PrivateDir::create(&cfg.images_dir()).unwrap();
+        PrivateDir::create(&cfg.image_dir(&image)).unwrap();
+        fs::write(cfg.lima_base_path(&image), b"image").unwrap();
+
+        generate_start_template(&cfg, &image).unwrap();
+        let generated = fs::read_to_string(cfg.lima_template_path(&image)).unwrap();
+        let parsed: serde_json::Value = serde_saphyr::from_str(&generated).unwrap();
+        assert_eq!(parsed["param"]["internal_netplanOptional"], "true");
+        assert_eq!(parsed["images"].as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -5014,11 +5077,53 @@ mod tests {
     }
 
     #[test]
+    fn lima_image_templates_require_at_least_version_2_1_3() {
+        for version in ["1.0.2", "2.1.2", "2.1.3-rc.1"] {
+            let output = format!("limactl version {version}\n");
+            let error = require_template_lima_version(output.as_bytes()).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("requires Lima 2.1.3 or newer"),
+                "{message}"
+            );
+            assert!(message.contains(version), "{message}");
+            assert!(message.contains("brew upgrade lima"), "{message}");
+        }
+
+        for version in ["2.1.3", "2.1.3+build", "2.3.0", "3.0.0"] {
+            let output = format!("limactl version {version}\n");
+            assert_eq!(
+                require_template_lima_version(output.as_bytes()).unwrap(),
+                Version::parse(version).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn lima_image_templates_reject_unknown_version_output() {
+        for output in [b"".as_slice(), b"limactl version unknown\n", b"\xff"] {
+            let error = require_template_lima_version(output).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Could not determine the Lima version")
+            );
+        }
+    }
+
+    #[test]
     fn commit_disk_preserves_sparse_allocation() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let Ok(root) = std::env::var("COOP_TEST_LIMA_SPARSE_ROOT") else {
             let root = tempfile::tempdir().unwrap();
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let shim = root.path().join("limactl");
+            fs::write(
+                &shim,
+                "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho 'limactl version 2.1.2'\n",
+            )
+            .unwrap();
+            fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -5026,6 +5131,7 @@ mod tests {
                 ])
                 .env("COOP_TEST_LIMA_SPARSE_ROOT", root.path())
                 .env("LIMA_HOME", root.path().join("lima"))
+                .env("PATH", root.path())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -5068,6 +5174,15 @@ mod tests {
             guest_user: GuestUser::default(),
             capabilities: std::collections::BTreeSet::new(),
         };
+        let error = commit_disk(&cfg, &inst, &image, &metadata).unwrap_err();
+        assert!(error.to_string().contains("requires Lima 2.1.3 or newer"));
+        assert!(!cfg.image_dir(&image).exists());
+
+        fs::write(
+            root.join("limactl"),
+            "#!/bin/sh\ntest \"$1\" = --version || exit 1\necho 'limactl version 2.1.3'\n",
+        )
+        .unwrap();
         commit_disk(&cfg, &inst, &image, &metadata).unwrap();
         let copied = fs::metadata(cfg.lima_base_path(&image)).unwrap();
         assert_eq!(copied.len(), 64 * 1024 * 1024);

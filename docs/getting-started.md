@@ -13,8 +13,8 @@ credentials on the host.
 
 **macOS (Lima backend)**
 
-- [Lima](https://github.com/lima-vm/lima) installed in a [supported system directory](backends.md#macos--lima)
-  (`brew install lima`) — `coop setup` fails without it
+- [Lima](https://github.com/lima-vm/lima) 2.1.3 or newer in a [supported system directory](backends.md#macos--lima).
+  Install it with `brew install lima` or update an existing Homebrew installation with `brew upgrade lima`.
 - Apple Silicon (arm64)
 - Rosetta 2 for x86_64 guests on Apple Silicon: `softwareupdate --install-rosetta`
 
