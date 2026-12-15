@@ -85,8 +85,14 @@ impl BuilderContext {
     }
 
     fn start_command(&self) -> io::Result<Command> {
+        use std::os::fd::AsFd as _;
+
         let mut command = headless_limactl_start()?;
-        self.lock.inherit_in(&mut command);
+        // Keep the lock across a coop crash until `limactl start` exits.
+        // This noninteractive start reads its template from a file, so fd 0
+        // is unused. Lima replaces it with /dev/null for the host agent,
+        // which would otherwise inherit an extra fd and block every retry.
+        command.stdin(self.lock.as_fd().try_clone_to_owned()?);
         Ok(command)
     }
 }
@@ -3594,6 +3600,58 @@ mod tests {
             unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
             0
         );
+    }
+
+    #[test]
+    fn builder_start_holds_lock_but_host_agent_does_not() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = crate::test_support::private_tempdir().unwrap();
+        let shim = root.path().join("limactl");
+        fs::write(
+            &shim,
+            r#"#!/bin/sh
+set -e
+test "$1" = start
+if test "$STAGE" = hostagent; then
+    exec </dev/null
+fi
+echo ready
+exec /bin/sleep 15
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(shim, fs::Permissions::from_mode(0o700)).unwrap();
+        for stage in ["launcher", "hostagent"] {
+            let builder = BuilderContext {
+                name: "test".into(),
+                lock: crate::fs_util::lock_sibling(&root.path().join("builder")).unwrap(),
+                registration: BuilderRegistration::New,
+            };
+            let mut child = builder
+                .start_command()
+                .unwrap()
+                .env("PATH", root.path())
+                .env("STAGE", stage)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            drop(builder);
+            let mut ready = String::new();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            let probe = File::open(root.path().join(".builder.lock")).unwrap();
+            let result = probe.try_lock();
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(ready, "ready\n");
+            if stage == "launcher" {
+                assert!(matches!(result, Err(std::fs::TryLockError::WouldBlock)));
+            } else {
+                assert!(result.is_ok(), "host agent blocked recovery: {result:?}");
+            }
+        }
     }
 
     #[test]
