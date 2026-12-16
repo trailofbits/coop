@@ -325,6 +325,7 @@ exclude_re = [
   # fs_util.rs — flock syscall wrapper; callers always target existing dirs.
   "\\block_sibling\\b",
   "\\block_sibling_bounded\\b",
+  "\\block_private_file\\b",
   "\\block_existing_dir_bounded\\b",
 
   # network.rs — the guest-to-guest isolation shell-outs. Each drives `bridge`
@@ -346,7 +347,15 @@ exclude_re = [
   # commands. Their effects are covered by the Firecracker and isolated Linux
   # network gates; the candidate/config policy they delegate to stays scoped.
   "src/network\\.rs:.*\\bsetup_tap\\b",
+  "src/network\\.rs:.*\\bsetup_builder_tap\\b",
+  "src/network\\.rs:.*\\bnetwork_run\\b",
+  "src/network\\.rs:.*\\bnetwork_capture\\b",
+  "src/network\\.rs:.*\\bnetwork_status\\b",
   "src/network\\.rs:.*\\bteardown_tap\\b",
+  "src/network\\.rs:.*\\bteardown_builder_tap\\b",
+  "src/network\\.rs:.*\\bbuilder_network_output\\b",
+  "src/network\\.rs:.*\\bbuilder_network_status\\b",
+  "src/network\\.rs:.*\\bbuilder_network_require\\b",
   "src/network\\.rs:.*\\bteardown_all\\b",
   "src/network\\.rs:.*\\bensure_bridge\\b",
   "src/network\\.rs:.*\\bbridge_is_empty\\b",

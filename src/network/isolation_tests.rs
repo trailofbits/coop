@@ -56,10 +56,10 @@ fn bridge_port_isolation_blocks_peers_without_firewall() {
     assert_peers_reachable();
     assert_gateway_reachable();
     let tools = IsolationNetworkTools::resolve_production().unwrap();
-    isolate_tap_port("port-a", &tools).unwrap();
+    isolate_tap_port("port-a", &tools, None).unwrap();
     // Isolation is pairwise: marking just one port must leave peers reachable.
     assert_peers_reachable();
-    isolate_tap_port("port-b", &tools).unwrap();
+    isolate_tap_port("port-b", &tools, None).unwrap();
     assert_eq!(ping("guest-a", "192.0.2.3"), 1, "A must not reach B");
     assert_eq!(ping("guest-b", "192.0.2.2"), 1, "B must not reach A");
     assert_gateway_reachable();

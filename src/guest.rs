@@ -166,8 +166,8 @@ impl From<GuestUser> for String {
 /// CLI and Code Mode host links that form its supported guest contract.
 ///
 /// Returns `GuestPath`s rather than raw strings so call sites that
-/// build shell commands or inspect the chroot get path semantics for
-/// free (and the `/usr/bin/docker`/`/usr/bin/gh` entries can't be
+/// build shell commands or probe a guest image preserve guest path semantics
+/// (and the `/usr/bin/docker`/`/usr/bin/gh` entries can't be
 /// mistaken for host paths).
 #[cfg(test)]
 pub fn required_guest_binaries(user: &GuestUser) -> Vec<GuestPath> {
@@ -206,11 +206,10 @@ pub fn required_guest_binaries_for_agents(
 /// uniform error if any are missing.
 ///
 /// `probe` answers whether a binary exists in the image; its errors abort
-/// verification. Its mechanism differs per backend (`test -x` inside the
-/// chroot for Firecracker, or over `limactl shell` for Lima).
-/// `source_label` names what produced the image ("install script" vs
-/// "provision script"). `diagnostics` supplies trailing detail, such as a
-/// build-log tail, and is evaluated only when something is missing.
+/// verification. Its mechanism differs per backend (SSH to the temporary
+/// builder for Firecracker, or `limactl shell` for Lima).
+/// `source_label` names what produced the image. `diagnostics` supplies trailing
+/// detail, such as a build-log tail, only when something is missing.
 #[cfg(test)]
 pub fn verify_required_binaries(
     guest_user: &GuestUser,

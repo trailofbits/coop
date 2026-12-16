@@ -108,7 +108,7 @@ sudo -n "$coop_bin" __disk-op truncate "$data_dir" "$sparse_eight" 8
 [[ $(stat -c %s "$sparse_eight") == 8589934592 ]]
 [[ $(stat -c %b "$sparse_eight") -lt 1048576 ]]
 
-# Rebuild with ordinary guest directories and exercise all chroot mounts twice.
+# Rebuild with ordinary guest directories and exercise legacy chroot mount recovery.
 rm "$data_dir/squashfs-root/proc"
 mkdir "$data_dir/squashfs-root/proc"
 sudo -n "$coop_bin" __disk-op format "$data_dir" "$stage" >/dev/null

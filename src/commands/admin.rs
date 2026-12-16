@@ -165,7 +165,7 @@ pub(crate) fn cmd_uninstall(
     let remove_data = decide_remove_data(cfg, opts, prompt::confirm)?;
 
     if remove_data {
-        purge_all_data(be, cfg)?;
+        let _builder_lock = purge_all_data(be, cfg)?;
         wipe_data_dir(&cfg.data_dir)?;
         if let Err(e) = update::remove_state() {
             tracing::debug!("Failed to remove update-check state (non-fatal): {e}");

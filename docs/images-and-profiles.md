@@ -190,10 +190,18 @@ provisioning beyond apt packages:
 coop setup --profile python --post-install ./my-setup.sh
 ```
 
-The script runs inside the template's chroot after all packages are installed.
-It has root access and network connectivity. coop hashes the script content for
+The script runs inside a temporary Firecracker builder VM after packages are
+installed, with root access and network connectivity. It runs in its own shell:
+filesystem changes persist,
+`exit 0` does not skip image finalization, and a nonzero exit fails the build.
+Setup reports elapsed time, exit status, and an allowlisted failing stage when
+available, but suppresses script stdout and stderr, limiting failure
+diagnostics. coop hashes the script content for
 staleness detection; modifying the script causes the next `coop setup` to
-rebuild automatically for a current, complete template. An interrupted image
+rebuild automatically for a current, complete base template. Existing Linux
+images built by the former host chroot have unknown origin metadata and need
+`--rebuild` to move to the builder VM path. Rebuilding a committed checkpoint
+discards its guest changes, so inspect the image first. An interrupted image
 publication or an older Firecracker image without the vsock listener capability
 requires an explicit `--rebuild`. The Lima backend refuses `--post-install`.
 
@@ -238,7 +246,7 @@ coop stop my-project
 coop commit my-project --image my-project-baseline
 ```
 
-The committed image is an ordinary coop image stored under `~/.coop/images/<name>/`: it carries over the source image's `template-config.json` (profiles, guest user, hashes) with a fresh creation timestamp, so `coop images` lists it and `coop up --image <name>` launches new instances from it. The instance must be stopped first for filesystem consistency. Committing onto an existing image name requires `--force`.
+The committed image is an ordinary coop image stored under `~/.coop/images/<name>/`: it carries over the source image's `template-config.json` (profiles, guest user, hashes), records `origin=committed`, and uses a fresh creation timestamp, so `coop images` lists it and `coop up --image <name>` launches new instances from it. The instance must be stopped first for filesystem consistency. Committing onto an existing image name requires `--force`.
 
 `coop restore` rolls a stopped instance back to an image's filesystem in place:
 
@@ -264,12 +272,14 @@ coop records what went into each template in a `template-config.json` file along
 - **Agent set, profile list, and extra packages**: the exact inputs used to build the template; explicit extra packages are Linux/Firecracker only.
 - **Marketplaces and plugins**: the marketplace sources and plugins that were baked into the template. On VM startup, coop compares this list against the current config and only installs the delta (marketplaces or plugins added since the template was built).
 - **Creation timestamp**: when the template was built.
+- **Origin**: whether setup built the image or `coop commit` saved a guest disk. Older records have unknown origin.
 
-On Firecracker, `coop setup` compares the install recipe and post-install script hashes with the stored config. On Lima, it checks the provision-script hash, guest user, and baked marketplace and plugin lists for automatic rebuilds. Changing the selected agent set requires `--rebuild` or a new image name. The template version number is not compared. A change detected by the automatic checks rebuilds a current, complete base image. Use `--rebuild` for changes outside these checks. A missing or unreadable config file for an existing disk requires an explicit `--rebuild`, because coop cannot recover its agent set. Plain setup refuses an interrupted publication on either backend and an older Firecracker image whose metadata lacks the vsock listener capability, regardless of recipe hashes. For a base image, use `coop setup --image NAME --rebuild`; rebuilding a committed checkpoint discards its contents. An interrupted commit can instead be retried from its source instance with `coop commit --image NAME --force`.
+On Firecracker, `coop setup` compares the install recipe and post-install script hashes with the stored config and rebuilds built images lacking guest network configuration. On Lima, it checks the provision-script hash, guest user, and baked marketplace and plugin lists for automatic rebuilds. Changing the selected agent set requires `--rebuild` or a new image name. The template version number is not compared. A change detected by the automatic checks rebuilds a current, complete base image. On Linux, a stale committed image or an older image with unknown origin requires explicit `--rebuild` so coop cannot silently discard guest changes. Lima does not yet apply the origin guard. Use `--rebuild` for changes outside these checks. A missing or unreadable config file for an existing disk requires an explicit `--rebuild`, because coop cannot recover its agent set. Plain setup refuses an interrupted publication on either backend and an older Firecracker image whose metadata lacks the vsock listener capability, regardless of recipe hashes. For a base image, use `coop setup --image NAME --rebuild`; rebuilding a committed checkpoint discards its contents. An interrupted commit can instead be retried from its source instance with `coop commit --image NAME --force`.
 
 On Linux/Firecracker, when you omit `--profile` and `--extra-packages`, `coop
 setup` reuses the values from the existing template config. Running `coop setup`
-with no flags only rebuilds if the underlying install logic changed.
+with no flags rebuilds a current base image only if the underlying install
+logic changed. A stale checkpoint or legacy image instead asks for `--rebuild`.
 
 ## Rebuilding
 

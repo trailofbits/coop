@@ -1,5 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -339,6 +341,43 @@ fn host_is_loopback(host: Option<&url::Host<&str>>) -> bool {
     }
 }
 
+fn network_time_left(deadline: Instant) -> Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("Builder network setup deadline expired");
+    }
+    Ok(remaining)
+}
+
+fn network_run(cmd: &Cmd, deadline: Option<Instant>) -> Result<()> {
+    match deadline {
+        Some(deadline) => cmd.run_bounded(network_time_left(deadline)?),
+        None => cmd.run(),
+    }
+}
+
+fn network_capture(cmd: &Cmd, deadline: Option<Instant>) -> Result<String> {
+    match deadline {
+        Some(deadline) => cmd.capture_bounded(network_time_left(deadline)?, 1024 * 1024),
+        None => cmd.capture(),
+    }
+}
+
+fn network_status(cmd: &Cmd, deadline: Option<Instant>) -> Result<bool> {
+    let Some(deadline) = deadline else {
+        return Ok(cmd.status_ok());
+    };
+    let (mut command, mode) = cmd.bounded_command()?;
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let status = crate::process_output::run_status_bounded_with_mode(
+        &mut command,
+        network_time_left(deadline)?,
+        None,
+        mode,
+    )?;
+    Ok(status.success())
+}
+
 /// Ensure the bridge exists with the host IP, then create and attach the
 /// instance's tap device. Sets up NAT rules if this is the first instance.
 pub fn setup_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
@@ -349,6 +388,7 @@ pub fn setup_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
         inst,
         &tools,
         crate::firecracker_jail::PreparedJail::uid_for_instance,
+        None,
     );
     if let Err(error) = result {
         return match teardown_tap(cfg, inst) {
@@ -361,6 +401,24 @@ pub fn setup_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn setup_builder_tap(
+    cfg: &NetworkConfig,
+    inst: &Instance,
+    deadline: Instant,
+) -> Result<()> {
+    let policy = production_network_policy()?;
+    let tools = SetupNetworkTools::resolve(cfg, &policy)?;
+    // The enclosing builder lifecycle owns recovery on every error path.
+    setup_tap_with_tools(
+        cfg,
+        inst,
+        &tools,
+        crate::firecracker_jail::PreparedJail::uid_for_instance,
+        Some(deadline),
+    )
+}
+
 #[cfg(test)]
 fn setup_tap_with_policy(
     cfg: &NetworkConfig,
@@ -369,7 +427,7 @@ fn setup_tap_with_policy(
     candidates: impl Fn(NetworkTool) -> Vec<PathBuf>,
 ) -> Result<()> {
     let tools = SetupNetworkTools::resolve_with(cfg, policy, candidates)?;
-    setup_tap_with_tools(cfg, inst, &tools, |_| Ok(200_000))
+    setup_tap_with_tools(cfg, inst, &tools, |_| Ok(200_000), None)
 }
 
 fn setup_tap_with_tools(
@@ -377,28 +435,34 @@ fn setup_tap_with_tools(
     inst: &Instance,
     tools: &SetupNetworkTools,
     tap_owner: impl FnOnce(&Instance) -> Result<u32>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
-    let host_iface = resolve_host_iface(&cfg.host_iface, tools.ip_probe())?;
+    let host_iface = match (&cfg.host_iface, deadline) {
+        (HostInterface::Auto, Some(_)) => parse_default_iface(&network_capture(
+            &tools.ip_probe().args(["route", "show", "default"]),
+            deadline,
+        )?)?,
+        _ => resolve_host_iface(&cfg.host_iface, tools.ip_probe())?,
+    };
     let tap = inst.tap_device();
 
-    ensure_bridge(cfg, &host_iface, tools)?;
+    ensure_bridge(cfg, &host_iface, tools, deadline)?;
     // Outside ensure_bridge, which returns early on a pre-existing bridge —
     // one left by a crashed teardown must still get the rule.
-    ensure_guest_isolation_rule(tools)?;
+    ensure_guest_isolation_rule(tools, deadline)?;
 
     tracing::info!("Setting up TAP device {tap} on bridge {BRIDGE_NAME}");
 
     // Remove existing TAP device if present (leftover from previous run)
-    if tap_exists(&tap, tools.ip_probe()) {
+    if network_status(&tools.ip_probe().args(["link", "show", &tap]), deadline)? {
         tracing::debug!("TAP device {tap} already exists, removing");
-        if let Err(e) = tools.ip().args(["link", "del", &tap]).run() {
+        if let Err(e) = network_run(&tools.ip().args(["link", "del", &tap]), deadline) {
             tracing::debug!("Failed to remove stale TAP {tap} (non-fatal): {e}");
         }
     }
 
-    tools
-        .ip()
-        .args([
+    network_run(
+        &tools.ip().args([
             "tuntap",
             "add",
             &tap,
@@ -406,26 +470,26 @@ fn setup_tap_with_tools(
             "tap",
             "user",
             &tap_owner(inst)?.to_string(),
-        ])
-        .run()
-        .context("Failed to create TAP device")?;
+        ]),
+        deadline,
+    )
+    .context("Failed to create TAP device")?;
     let result = (|| {
-        tools
-            .ip()
-            .args(["link", "set", &tap, "master", BRIDGE_NAME])
-            .run()
-            .context("Failed to add TAP to bridge")?;
+        network_run(
+            &tools
+                .ip()
+                .args(["link", "set", &tap, "master", BRIDGE_NAME]),
+            deadline,
+        )
+        .context("Failed to add TAP to bridge")?;
         // The L2 half: the bridge never forwards between two isolated ports.
         // Set before the TAP goes up, so it is never live and unisolated.
-        isolate_tap_port(&tap, tools)?;
-        tools
-            .ip()
-            .args(["link", "set", &tap, "up"])
-            .run()
+        isolate_tap_port(&tap, tools, deadline)?;
+        network_run(&tools.ip().args(["link", "set", &tap, "up"]), deadline)
             .context("Failed to bring up TAP device")
     })();
     if let Err(error) = result {
-        return match tools.ip().args(["link", "del", &tap]).run() {
+        return match network_run(&tools.ip().args(["link", "del", &tap]), deadline) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(error.context(format!(
                 "Cannot remove partially configured TAP {tap}: {cleanup:#}"
@@ -447,6 +511,192 @@ pub fn teardown_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
             .map(PathBuf::from)
             .collect()
     })
+}
+
+/// Tear down a temporary image builder without letting a stuck host network
+/// tool hold its instance registration and cancellation path indefinitely.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "bounded builder-only teardown follows the shared TAP and bridge rule set"
+)]
+pub(crate) fn teardown_builder_tap(cfg: &NetworkConfig, inst: &Instance) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let policy = production_network_policy()?;
+    let resolve = |tool| {
+        resolve_network_tool_with_candidates(
+            tool,
+            cfg,
+            &tool
+                .production_candidates()
+                .iter()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+            &policy,
+        )
+    };
+    let ip = resolve(NetworkTool::Ip)?;
+    let launch = TrustedLaunchContext::system();
+    let tap = inst.tap_device();
+    if builder_network_status(&launch.command(&ip).args(["link", "show", &tap]), deadline)? {
+        let sudo = resolve(NetworkTool::Sudo)?;
+        builder_network_require(
+            &launch.elevated(&sudo, &ip).args(["link", "del", &tap]),
+            deadline,
+            "builder TAP",
+        )?;
+    }
+    if !builder_network_status(
+        &launch.command(&ip).args(["link", "show", BRIDGE_NAME]),
+        deadline,
+    )? {
+        return Ok(());
+    }
+    let ports = builder_network_output(
+        &launch
+            .command(&ip)
+            .args(["link", "show", "master", BRIDGE_NAME]),
+        deadline,
+    )?;
+    if !ports.status.success() {
+        bail!("Failed to inspect builder bridge ports");
+    }
+    if !String::from_utf8_lossy(&ports.stdout).trim().is_empty() {
+        return Ok(());
+    }
+    let host_iface = match &cfg.host_iface {
+        HostInterface::Named(name) => name.as_str().to_owned(),
+        HostInterface::Auto => {
+            let output = builder_network_output(
+                &launch.command(&ip).args(["route", "show", "default"]),
+                deadline,
+            )?;
+            if !output.status.success() {
+                bail!("Failed to inspect host route during builder network teardown");
+            }
+            String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .skip_while(|part| *part != "dev")
+                .nth(1)
+                .context("No default host interface during builder network teardown")?
+                .to_owned()
+        }
+    };
+    let sudo = resolve(NetworkTool::Sudo)?;
+    let iptables = resolve(NetworkTool::Iptables)?;
+    {
+        let mut isolation = vec!["-D", "FORWARD"];
+        isolation.extend(GUEST_ISOLATION_SPEC);
+        for args in [
+            isolation,
+            vec![
+                "-t",
+                "nat",
+                "-D",
+                "POSTROUTING",
+                "-o",
+                &host_iface,
+                "-j",
+                "MASQUERADE",
+            ],
+            vec![
+                "-D",
+                "FORWARD",
+                "-i",
+                BRIDGE_NAME,
+                "-o",
+                &host_iface,
+                "-j",
+                "ACCEPT",
+            ],
+            vec![
+                "-D",
+                "FORWARD",
+                "-i",
+                &host_iface,
+                "-o",
+                BRIDGE_NAME,
+                "-m",
+                "state",
+                "--state",
+                "RELATED,ESTABLISHED",
+                "-j",
+                "ACCEPT",
+            ],
+        ] {
+            if !builder_network_status(&launch.elevated(&sudo, &iptables).args(&args), deadline)? {
+                let mut check = args.clone();
+                let rule = if check[0] == "-t" { 2 } else { 0 };
+                check[rule] = "-C";
+                if builder_network_status(
+                    &launch.elevated(&sudo, &iptables).args(&check),
+                    deadline,
+                )? {
+                    bail!("Failed to remove builder firewall rule");
+                }
+                let mut list = Vec::new();
+                if rule == 2 {
+                    list.extend(["-t", "nat"]);
+                }
+                list.extend(["-S", check[rule + 1]]);
+                builder_network_require(
+                    &launch.elevated(&sudo, &iptables).args(list),
+                    deadline,
+                    "builder firewall inspection",
+                )?;
+            }
+        }
+    }
+    builder_network_require(
+        &launch
+            .elevated(&sudo, &ip)
+            .args(["link", "set", BRIDGE_NAME, "down"]),
+        deadline,
+        "builder bridge shutdown",
+    )?;
+    builder_network_require(
+        &launch
+            .elevated(&sudo, &ip)
+            .args(["link", "del", BRIDGE_NAME]),
+        deadline,
+        "builder bridge removal",
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_output(
+    cmd: &Cmd,
+    deadline: Instant,
+) -> Result<crate::process_output::BoundedOutput> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("Builder network teardown deadline expired");
+    }
+    let (mut command, mode) = cmd.bounded_command()?;
+    crate::process_output::run_bounded_with_mode(
+        &mut command,
+        crate::process_output::CapturePolicy {
+            stdout_max: 64 * 1024,
+            stderr_max: 4096,
+            completion: crate::process_output::CompletionPolicy::Deadline(remaining),
+        },
+        mode,
+    )
+    .context("Builder network teardown command failed")
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_status(cmd: &Cmd, deadline: Instant) -> Result<bool> {
+    Ok(builder_network_output(cmd, deadline)?.status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn builder_network_require(cmd: &Cmd, deadline: Instant, operation: &str) -> Result<()> {
+    if !builder_network_status(cmd, deadline)? {
+        bail!("Failed to complete {operation}");
+    }
+    Ok(())
 }
 
 fn teardown_tap_with_policy(
@@ -565,17 +815,23 @@ fn teardown_all_with_policy(
 // ── Guest-to-guest isolation ──────────────────────────────────
 
 /// Apply the L2 half to one TAP and confirm it took effect.
-fn isolate_tap_port(tap: &str, tools: &impl BridgeToolset) -> Result<()> {
-    tools
-        .bridge()
-        .args(["link", "set", "dev", tap, "isolated", "on"])
-        .run()
-        .context("Failed to isolate TAP from peer guest ports")?;
-    let flags = tools
-        .bridge()
-        .args(["-d", "link", "show", "dev", tap])
-        .capture()
-        .with_context(|| format!("Failed to read back bridge port flags for {tap}"))?;
+fn isolate_tap_port(
+    tap: &str,
+    tools: &impl BridgeToolset,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    network_run(
+        &tools
+            .bridge()
+            .args(["link", "set", "dev", tap, "isolated", "on"]),
+        deadline,
+    )
+    .context("Failed to isolate TAP from peer guest ports")?;
+    let flags = network_capture(
+        &tools.bridge().args(["-d", "link", "show", "dev", tap]),
+        deadline,
+    )
+    .with_context(|| format!("Failed to read back bridge port flags for {tap}"))?;
     if !port_is_isolated(&flags) {
         bail!(
             "Bridge port {tap} did not accept the isolated flag, so peer guest VMs would be \
@@ -609,25 +865,25 @@ fn port_is_isolated(flags: &str) -> bool {
 /// Inserted at the head so it cannot lose to a pre-existing permissive
 /// `-A FORWARD -j ACCEPT` from libvirt or another tool. Existing rules are
 /// checked for precedence too; refuse startup if the firewall has shadowed it.
-fn ensure_guest_isolation_rule(tools: &SetupNetworkTools) -> Result<()> {
-    let present = tools
-        .iptables()
-        .args(["-C", "FORWARD"])
-        .args(GUEST_ISOLATION_SPEC)
-        .capture()
-        .is_ok();
-    if !present {
-        tools
+fn ensure_guest_isolation_rule(tools: &SetupNetworkTools, deadline: Option<Instant>) -> Result<()> {
+    let present = network_status(
+        &tools
             .iptables()
-            .args(["-I", "FORWARD", "1"])
-            .args(GUEST_ISOLATION_SPEC)
-            .run()
-            .context("Failed to deny inter-guest routing across the bridge")?;
+            .args(["-C", "FORWARD"])
+            .args(GUEST_ISOLATION_SPEC),
+        deadline,
+    )?;
+    if !present {
+        network_run(
+            &tools
+                .iptables()
+                .args(["-I", "FORWARD", "1"])
+                .args(GUEST_ISOLATION_SPEC),
+            deadline,
+        )
+        .context("Failed to deny inter-guest routing across the bridge")?;
     }
-    let rules = tools
-        .iptables()
-        .args(["-S", "FORWARD"])
-        .capture()
+    let rules = network_capture(&tools.iptables().args(["-S", "FORWARD"]), deadline)
         .context("Failed to verify guest isolation rule precedence")?;
     if !guest_isolation_rule_is_first(&rules) {
         bail!(
@@ -651,41 +907,52 @@ fn guest_isolation_rule_is_first(rules: &str) -> bool {
 
 // ── Bridge management ─────────────────────────────────────────
 
-fn ensure_bridge(cfg: &NetworkConfig, host_iface: &str, tools: &SetupNetworkTools) -> Result<()> {
-    if bridge_exists(tools.ip_probe()) {
+fn ensure_bridge(
+    cfg: &NetworkConfig,
+    host_iface: &str,
+    tools: &SetupNetworkTools,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    if network_status(
+        &tools.ip_probe().args(["link", "show", BRIDGE_NAME]),
+        deadline,
+    )? {
         tracing::debug!("Bridge {BRIDGE_NAME} already exists");
         return Ok(());
     }
 
     tracing::info!("Creating bridge {BRIDGE_NAME}");
-    tools
-        .ip()
-        .args(["link", "add", BRIDGE_NAME, "type", "bridge"])
-        .run()
-        .context("Failed to create bridge")?;
+    network_run(
+        &tools
+            .ip()
+            .args(["link", "add", BRIDGE_NAME, "type", "bridge"]),
+        deadline,
+    )
+    .context("Failed to create bridge")?;
 
     let host_cidr = format!("{}{}", cfg.host_ip, cfg.subnet_mask);
-    tools
-        .ip()
-        .args(["addr", "add", &host_cidr, "dev", BRIDGE_NAME])
-        .run()
-        .context("Failed to assign IP to bridge")?;
+    network_run(
+        &tools
+            .ip()
+            .args(["addr", "add", &host_cidr, "dev", BRIDGE_NAME]),
+        deadline,
+    )
+    .context("Failed to assign IP to bridge")?;
 
-    tools
-        .ip()
-        .args(["link", "set", BRIDGE_NAME, "up"])
-        .run()
-        .context("Failed to bring up bridge")?;
+    network_run(
+        &tools.ip().args(["link", "set", BRIDGE_NAME, "up"]),
+        deadline,
+    )
+    .context("Failed to bring up bridge")?;
 
-    tools
-        .sysctl()
-        .args(["-w", "net.ipv4.ip_forward=1"])
-        .run()
-        .context("Failed to enable IP forwarding")?;
+    network_run(
+        &tools.sysctl().args(["-w", "net.ipv4.ip_forward=1"]),
+        deadline,
+    )
+    .context("Failed to enable IP forwarding")?;
 
-    tools
-        .iptables()
-        .args([
+    network_run(
+        &tools.iptables().args([
             "-t",
             "nat",
             "-A",
@@ -694,13 +961,13 @@ fn ensure_bridge(cfg: &NetworkConfig, host_iface: &str, tools: &SetupNetworkTool
             host_iface,
             "-j",
             "MASQUERADE",
-        ])
-        .run()
-        .context("Failed to add NAT masquerade rule")?;
+        ]),
+        deadline,
+    )
+    .context("Failed to add NAT masquerade rule")?;
 
-    tools
-        .iptables()
-        .args([
+    network_run(
+        &tools.iptables().args([
             "-A",
             "FORWARD",
             "-i",
@@ -709,13 +976,13 @@ fn ensure_bridge(cfg: &NetworkConfig, host_iface: &str, tools: &SetupNetworkTool
             host_iface,
             "-j",
             "ACCEPT",
-        ])
-        .run()
-        .context("Failed to add forward rule")?;
+        ]),
+        deadline,
+    )
+    .context("Failed to add forward rule")?;
 
-    tools
-        .iptables()
-        .args([
+    network_run(
+        &tools.iptables().args([
             "-A",
             "FORWARD",
             "-i",
@@ -728,9 +995,10 @@ fn ensure_bridge(cfg: &NetworkConfig, host_iface: &str, tools: &SetupNetworkTool
             "RELATED,ESTABLISHED",
             "-j",
             "ACCEPT",
-        ])
-        .run()
-        .context("Failed to add return traffic rule")?;
+        ]),
+        deadline,
+    )
+    .context("Failed to add return traffic rule")?;
 
     Ok(())
 }
@@ -867,7 +1135,10 @@ fn detect_default_iface(ip: Cmd) -> Result<String> {
         .args(["route", "show", "default"])
         .output()
         .context("Failed to detect default network interface")?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_default_iface(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_default_iface(stdout: &str) -> Result<String> {
     // Format: "default via X.X.X.X dev IFACE ..."
     let iface = stdout
         .split_whitespace()
@@ -891,6 +1162,19 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn bounded_network_probe_distinguishes_absent_rule_from_hung_tool() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(network_status(&Cmd::new("/bin/true"), Some(deadline)).unwrap());
+        assert!(!network_status(&Cmd::new("/bin/false"), Some(deadline)).unwrap());
+        let error = network_status(
+            &Cmd::new("/bin/sleep").arg("5"),
+            Some(Instant::now() + Duration::from_millis(20)),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+    }
 
     #[test]
     fn failed_bridge_port_listing_does_not_remove_shared_bridge() {

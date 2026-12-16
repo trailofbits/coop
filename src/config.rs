@@ -2188,6 +2188,8 @@ fn instance_name_limit(instances_dir: &Path) -> Result<usize> {
 #[derive(Clone, Copy)]
 pub(crate) enum AllocationName<'a> {
     Explicit(&'a InstanceName),
+    #[cfg(target_os = "linux")]
+    Builder(&'a InstanceName),
     Workspace(&'a Path),
     Generated(&'a InstanceName),
     Index,
@@ -2610,8 +2612,37 @@ impl CoopConfig {
         self.data_dir.join("instances")
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn firecracker_builder_name(&self) -> Result<Option<InstanceName>> {
+        let path = self.data_dir.join("firecracker-builder-name");
+        let Some(saved) = crate::fs_util::read_optional_private(&path)? else {
+            return Ok(None);
+        };
+        let name = saved.trim_end_matches('\n');
+        let suffix = name
+            .strip_prefix("setup-")
+            .context("Invalid builder identity prefix")?;
+        if suffix.len() != 32 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("Invalid persisted Firecracker builder identity");
+        }
+        Ok(Some(InstanceName::new(name)?))
+    }
+
     /// List all existing instances, sorted by index.
     pub fn list_instances(&self) -> Result<Vec<Instance>> {
+        let instances = self.list_instances_including_builder()?;
+        #[cfg(target_os = "linux")]
+        let instances = {
+            let mut instances = instances;
+            if let Some(builder) = self.firecracker_builder_name()? {
+                instances.retain(|instance| instance.name != builder);
+            }
+            instances
+        };
+        Ok(instances)
+    }
+
+    fn list_instances_including_builder(&self) -> Result<Vec<Instance>> {
         let dir = self.instances_dir();
         if !dir.exists() {
             return Ok(Vec::new());
@@ -2644,6 +2675,10 @@ impl CoopConfig {
     /// Resolve an instance by name, or auto-select if only one exists.
     pub fn resolve_instance(&self, name: Option<&InstanceName>) -> Result<Instance> {
         if let Some(name) = name {
+            #[cfg(target_os = "linux")]
+            if self.firecracker_builder_name()?.as_ref() == Some(name) {
+                bail!("'{name}' is a private image builder, not a user instance");
+            }
             // Fast path: `allocate_instance` writes each instance to
             // `instances_dir/<name>/`, so the metadata is one file read
             // away. Skipping the full directory walk avoids parsing every
@@ -2739,7 +2774,7 @@ impl CoopConfig {
             }
         }
 
-        let instances = self.list_instances()?;
+        let instances = self.list_instances_including_builder()?;
         let used_indices: HashSet<InstanceIndex> = instances.iter().map(|i| i.index).collect();
 
         // Start from highest + 1 (skipping if at the ceiling or already used),
@@ -2759,15 +2794,18 @@ impl CoopConfig {
                 .context("All 253 instance slots are in use")?,
         };
 
+        #[cfg(target_os = "linux")]
+        let builder_allocation = matches!(name, AllocationName::Builder(_));
         let max_name_len = instance_name_limit(&instances_dir)?;
         let available = |candidate: &InstanceName| {
             candidate_dir_available(
                 fs::symlink_metadata(instances_dir.join(candidate.as_str())).map(|_| ()),
             )
         };
-
         let name = match name {
             AllocationName::Explicit(name) => name.clone(),
+            #[cfg(target_os = "linux")]
+            AllocationName::Builder(name) => name.clone(),
             AllocationName::Workspace(path) => {
                 let basename = path
                     .file_name()
@@ -2781,6 +2819,15 @@ impl CoopConfig {
                 InstanceName::new(&s).context("BUG: InstanceIndex produced invalid name")?
             }
         };
+
+        #[cfg(target_os = "linux")]
+        if self.firecracker_builder_name()?.as_ref() == Some(&name) {
+            if !builder_allocation {
+                bail!("'{name}' is reserved for the private image builder");
+            }
+        } else if builder_allocation {
+            bail!("Builder allocation has no matching saved identity");
+        }
 
         if name.as_str().len() > max_name_len {
             bail!(
@@ -3270,7 +3317,7 @@ impl Instance {
         }
     }
 
-    fn load(dir: &Path) -> Result<Self> {
+    pub(crate) fn load(dir: &Path) -> Result<Self> {
         crate::private_storage::prepare_directory(dir)?;
         let directory = crate::fs_util::PrivateDir::open_existing(dir)?;
         let meta_path = dir.join("instance.json");

@@ -1495,6 +1495,7 @@ fn build_golden_image(
         grok_plugins: baked.grok_plugins,
         guest_user: guest_user.clone(),
         capabilities: std::collections::BTreeSet::new(),
+        origin: crate::setup::ImageOrigin::Built,
     };
     template_config.save_for(cfg, image)?;
 
@@ -4005,6 +4006,7 @@ exec /bin/sleep 15
             grok_plugins: Vec::new(),
             guest_user: user.clone(),
             capabilities: std::collections::BTreeSet::new(),
+            origin: crate::setup::ImageOrigin::Built,
         };
         metadata.save_for(&cfg, &image).unwrap();
         assert!(needs_rebuild(&cfg, &image, &[], &user));
@@ -5231,6 +5233,7 @@ exec /bin/sleep 15
             grok_plugins: Vec::new(),
             guest_user: GuestUser::default(),
             capabilities: std::collections::BTreeSet::new(),
+            origin: crate::setup::ImageOrigin::Built,
         };
         let error = commit_disk(&cfg, &inst, &image, &metadata).unwrap_err();
         assert!(error.to_string().contains("requires Lima 2.1.3 or newer"));

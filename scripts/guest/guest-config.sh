@@ -8,12 +8,12 @@ ln -sfnT /dev/null /etc/systemd/system/fcnet.service
 
 echo '  [guest] Configuring guest networking...'
 mkdir -p /etc/systemd/network
-cat > /etc/systemd/network/10-eth0.network <<'NETEOF'
+cat > /etc/systemd/network/10-eth0.network <<NETEOF
 [Match]
 Name=eth0
 
 [Network]
-Address=172.16.0.2/24
+Address=${COOP_GUEST_IP:-172.16.0.2}/24
 Gateway=172.16.0.1
 DNS=8.8.8.8
 DNS=8.8.4.4
