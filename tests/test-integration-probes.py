@@ -418,6 +418,19 @@ elif mode == "exit-error":
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.startswith("PASS"), succeeds, result.stdout)
 
+    def test_claude_restart_requires_a_modified_guest_file(self):
+        with tempfile.TemporaryDirectory() as home:
+            marker = Path(home) / ".claude/CLAUDE.md"
+            marker.parent.mkdir()
+            marker.write_text("host-claude-marker\n")
+            probe = functions("seed_guest_claude_md")
+            for stub in ("return 1", "echo host-claude-marker", 'echo guest-modified; return 1'):
+                result = shell(probe + f'\nguest_exec() {{ {stub}; }}\nseed_guest_claude_md', HOME=home)
+                self.assertNotEqual(result.returncode, 0)
+            result = shell(probe + '\nguest_exec() { "$@"; }\nseed_guest_claude_md', HOME=home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(marker.read_text(), "guest-modified\n")
+
     def test_codex_config_preservation_checks_actual_contents(self):
         fragment = functions("seed_codex_update_config", "check_codex_config_preserved")
         fragment = fragment.replace("$HOME/", "$FIXTURE_HOME/")

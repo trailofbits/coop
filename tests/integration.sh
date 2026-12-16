@@ -7992,6 +7992,12 @@ CFGEOF
 
 # ── Config sources test (--full only) ─────────────────────────
 
+seed_guest_claude_md() {
+    local marker
+    marker=$(guest_exec sh -c 'echo guest-modified > ~/.claude/CLAUDE.md && cat ~/.claude/CLAUDE.md') || return 1
+    [[ "$marker" == guest-modified ]]
+}
+
 test_config_dir() {
     echo ""
     echo "=== Phase: config_dir (Claude customizations and preferences) ==="
@@ -8078,7 +8084,7 @@ CFGEOF
 
     local guest_claude
     guest_claude=$(guest_exec cat /home/ubuntu/.claude/CLAUDE.md) || guest_claude=""
-    if echo "$guest_claude" | grep -q "host-claude-marker"; then
+    if [[ "$guest_claude" == host-claude-marker ]]; then
         pass "CLAUDE.md copied to guest ~/.claude/CLAUDE.md"
     else
         fail "CLAUDE.md copied to guest ~/.claude/CLAUDE.md" "got: $guest_claude"
@@ -8178,12 +8184,18 @@ PYPROBE
 
     # ── 2. Modify guest CLAUDE.md, restart → re-synced from host ──
 
-    guest_exec sh -c "'echo guest-modified > /home/ubuntu/.claude/CLAUDE.md'" || true
+    if ! seed_guest_claude_md; then
+        fail "replace guest CLAUDE.md before restart" "$(guest_stderr)"
+    fi
     # Force the next bootstrap through its real Claude onboarding invocation.
-    coop_exec sh -c 'rm -f ~/.claude.json' || true
+    if ! coop_exec sh -c 'rm -f ~/.claude.json'; then
+        fail "reset Claude onboarding before restart" "$(guest_stderr)"
+    fi
     unset GUEST_INSTANCE
 
-    cs stop "$inst_name" || true
+    if ! cs stop "$inst_name"; then
+        fail "stop before config_dir restart" "$HARNESS_ERR"
+    fi
 
     if cs start "$inst_name"; then
         pass "restart with config_dir exits 0"
@@ -8197,7 +8209,7 @@ PYPROBE
 
     GUEST_INSTANCE="$inst_name"
     guest_claude=$(guest_exec cat /home/ubuntu/.claude/CLAUDE.md) || guest_claude=""
-    if echo "$guest_claude" | grep -q "host-claude-marker"; then
+    if [[ "$guest_claude" == host-claude-marker ]]; then
         pass "restart re-syncs CLAUDE.md from host"
     else
         fail "restart re-syncs CLAUDE.md from host" "got: $guest_claude"
