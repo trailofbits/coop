@@ -886,6 +886,12 @@ pub struct FileLock {
     file: File,
 }
 
+impl std::os::fd::AsFd for FileLock {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 fn fcntl_result(result: libc::c_int) -> std::io::Result<libc::c_int> {
     if result == -1 {
         Err(std::io::Error::last_os_error())

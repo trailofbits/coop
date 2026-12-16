@@ -195,7 +195,7 @@ exclude_re = [
   # Disk identity flags have disjoint bits; XOR and OR yield identical open flags.
   "fs_util.rs:.*replace \\| with \\^ in PrivateDir::pin_existing_regular",
   # Creation-hook SSH execution and lifecycle orchestration require a guest.
-  "creation_hooks.rs:.*(run_pending|execute|execute_staged|wait_for_hook|lock_provisioning)\\b",
+  "creation_hooks.rs:.*(run_pending|execute|execute_staged|stop_hook_ssh|wait_for_hook|lock_provisioning)\\b",
   "\\b(creation_post_start|resume_creation|resume_running_creation|open_agent_session)\\b",
 
   # guest_files.rs: SSH transfer and cleanup; staging and path checks remain scoped.
