@@ -71,6 +71,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Firecracker pin update regression tests
+        run: python3 tests/test-update-firecracker.py
+
       - name: Release preflight regression tests
         run: python3 tests/test-preflight-release.py
 

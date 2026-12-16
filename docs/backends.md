@@ -145,15 +145,31 @@ The CI directory is pinned separately from the VMM. If an object disappears
 or changes, setup cannot fetch a verified replacement. Retry transient errors
 and report persistent failures so maintainers can review the pins.
 
-To update the pins, review both objects for `x86_64` and `aarch64` against
-trusted upstream information or independently retained copies. Check byte
-counts and SHA-256 values with `wc -c` and `sha256sum`. Update `GuestArtifact`
-in `src/setup.rs`, the URL tests and this reference together. Run
-`cargo test --lib guest_artifact_live_downloads -- --ignored` to check all
-four downloads against the pins. Check the kernel workarounds in
-[platform notes](platform-notes.md). On a clean Linux host, run setup with
-two fresh image names sharing the same data directory to exercise cold and
-warm caches. A pin change alone does not trigger a template rebuild.
+Every Monday at 06:23 UTC, [Update Firecracker pins](../.github/workflows/update-firecracker.yml)
+checks both architectures and opens or refreshes one draft PR when pins change.
+Maintainers can also dispatch it on `main`. Run `python3 scripts/update-firecracker.py`
+with Python 3.11+ and authenticated `gh` to preview a proposal without editing files.
+
+- A stable release must have been published at least seven full days ago.
+  Both archives must have been uploaded and last updated by the same cutoff.
+  The updater checks each archive against GitHub's SHA-256 and hashes the
+  Firecracker and jailer files in memory without running them.
+- The kernel and squashfs must each be at least seven days old on both
+  architectures. The updater chooses the newest eligible release directory
+  with a common pair of filenames and checks S3 modification times again on
+  download. If CI lags the VMM, the two versions can advance separately.
+- The updater refuses downgrades and stops if a selected file at a currently
+  pinned location has different bytes. Investigate such changes independently.
+  The age rule applies to update proposals. Setup uses the compiled pins.
+
+Before merging, verify the proposed hashes against trusted upstream evidence
+or independently retained copies. Check the [kernel workarounds](platform-notes.md)
+and the guest configuration script against the proposed kernel and rootfs.
+Run `cargo test --lib guest_artifact_live_downloads -- --ignored` to check the
+four guest downloads. On a clean Linux host, run setup with two fresh image
+names sharing one data directory to exercise cold and warm caches. Test boot
+and upgrade from the previous release. A pin change alone does not trigger a
+template rebuild.
 
 ### How instances work
 
