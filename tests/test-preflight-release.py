@@ -163,6 +163,20 @@ printf 'run-integration.sh %s\n' "$*" >> "$PREFLIGHT_CALLS"
         self.assertNotIn('integration-network.sh', self.log.read_text().splitlines())
         self.assertNotIn('Next: tag', result.stdout)
 
+    def test_release_notes_must_belong_to_the_selected_version(self):
+        heading = '## v9.8.7\n'
+        older = '## v9.8.6\nOlder notes.\n'
+        for suffix in ('', older):
+            with self.subTest(suffix=suffix):
+                (self.root / 'CHANGELOG.md').write_text(heading + suffix)
+                result = self.run_preflight()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('No release notes for v9.8.7', result.stdout)
+
+        (self.root / 'CHANGELOG.md').write_text(heading + 'Fixes.\n' + older)
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_proxy_lock_mismatch_fails(self):
         self.lock(proxy='9.8.6')
         result = self.run_preflight()

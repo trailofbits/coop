@@ -131,6 +131,17 @@ check_versions() {
     return 1
   fi
 
+  # The release workflow requires its extracted notes file to be nonempty.
+  if ! awk -v heading="## $tag" '
+    $0 == heading { found=1; next }
+    found && /^## / { exit }
+    found { notes=1; exit }
+    END { exit !notes }
+  ' CHANGELOG.md; then
+    printf 'No release notes for %s in CHANGELOG.md\n' "$tag"
+    return 1
+  fi
+
   if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
     printf 'Tag %s already exists — bump the version in Cargo.toml first\n' "$tag"
     return 1
