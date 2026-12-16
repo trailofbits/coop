@@ -78,7 +78,9 @@ pass() {
 fail() {
     fail_count=$((fail_count + 1))
     echo "  FAIL  $1"
-    [[ -n "${2:-}" ]] && echo "        $2"
+    if [[ -n "${2:-}" ]]; then
+        echo "        $2"
+    fi
 }
 
 if command -v sha256sum > /dev/null 2>&1; then
