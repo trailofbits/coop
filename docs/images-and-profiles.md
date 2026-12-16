@@ -15,10 +15,11 @@ A template is a fully provisioned ext4 root filesystem. The build process:
 coop stores the result under `~/.coop/images/<name>/`. When creating an instance, coop copies the template to create an instance-specific rootfs. The copy uses `cp --reflink=auto` on Linux. On filesystems that support reflinks (btrfs, XFS), this shares storage blocks until written, making the copy fast and space-efficient.
 
 On Linux, image builds reuse the downloaded Firecracker CI squashfs from the
-private coop data directory when its source URL and stored SHA-256 checksum
-match. Coop keeps one cached download, verifies it on each reuse, and downloads
-it again if it is missing, changed, or fails to unpack. Each build attempts to
-remove the previous working tree before unpacking. Cleanup failures are
+private coop data directory when its size and SHA-256 match the
+[architecture-specific pins](backends.md#firecracker-guest-artifact-pins).
+Coop ignores legacy cache manifests. It verifies each download before caching
+it, checks the file again on reuse and discards it after an unpack failure.
+Each build attempts to remove the previous working tree before unpacking. Cleanup failures are
 non-fatal, so extraction can retain stale files from an earlier build.
 
 ## Choose coding agents
