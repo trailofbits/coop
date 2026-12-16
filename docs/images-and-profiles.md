@@ -160,8 +160,13 @@ current, startup reuses it. A new profile-derived image includes all three
 agents; an existing one keeps its recorded selection. For a predictable
 subset, use `coop setup --image NAME --agent AGENT` and `coop up --image NAME`.
 
-Explicitly named images are not affected by this shorthand. To choose the
-image name yourself, build it with `setup` and start a project from that image:
+**Profile builds and checkpoints share image names.** For example, if you
+commit a VM as `node-python`, creating another VM with `--profile python,node`
+can reuse that checkpoint or replace it when the recipe differs. To preserve
+the checkpoint, give it a distinct name such as `my-project-baseline`. Use
+`--image` to select an existing image without running the profile build.
+
+You can also give the profile build a separate name.
 
 ```bash
 coop setup --image ml-dev --profile python,node
@@ -268,8 +273,10 @@ coop records what went into each template in a `template-config.json` file along
 On Firecracker, `coop setup` compares the install recipe and post-install script hashes with the stored config. On Lima, it checks the provision-script hash, guest user, and baked marketplace and plugin lists for automatic rebuilds. Changing the selected agent set requires `--rebuild` or a new image name. The template version number is not compared. A change detected by the automatic checks rebuilds a current, complete base image. Use `--rebuild` for changes outside these checks. A missing or unreadable config file for an existing disk requires an explicit `--rebuild`, because coop cannot recover its agent set. Plain setup refuses an interrupted publication on either backend and an older Firecracker image whose metadata lacks the vsock listener capability, regardless of recipe hashes. For a base image, use `coop setup --image NAME --rebuild`; rebuilding a committed checkpoint discards its contents. An interrupted commit can instead be retried from its source instance with `coop commit --image NAME --force`.
 
 On Linux/Firecracker, when you omit `--profile` and `--extra-packages`, `coop
-setup` reuses the values from the existing template config. Running `coop setup`
-with no flags only rebuilds if the underlying install logic changed.
+setup` reuses the values from the existing template config. Repeat any custom
+`--guest-user` and `--post-install` options when rebuilding the same recipe.
+Omitting them selects the default guest user and no post-install script,
+which can trigger a rebuild.
 
 ## Rebuilding
 
