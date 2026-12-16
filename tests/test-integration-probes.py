@@ -66,6 +66,28 @@ if [[ -e "$(dirname "$2")/coop-proxy" ]]; then echo with-proxy; else echo no-pro
                 self.assertEqual(result.stdout.splitlines()[-1], expected)
                 self.assertTrue((output / "coop-proxy").exists())
 
+    def test_fingerprint_uses_go_version_subcommand(self):
+        with tempfile.TemporaryDirectory() as root:
+            tmpdir = Path(root) / "work"
+            tmpdir.mkdir()
+            result = shell(functions("test_guest_fingerprint") + '''
+set -euo pipefail
+pass() { :; }
+guest_exec() {
+    case "$*" in
+        "go version") echo "go version go1.25.0 linux/arm64" ;;
+        "git --version") echo "git version 2.50.0" ;;
+        *) return 1 ;;
+    esac
+}
+test_guest_fingerprint
+''', tmpdir=str(tmpdir))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = (tmpdir / "fingerprint.txt").read_text().splitlines()
+            self.assertIn("go=go version go1.25.0 linux/arm64", lines)
+            self.assertIn("git=git version 2.50.0", lines)
+            self.assertIn("rustc=not installed", lines)
+
     def test_web_editor_reports_launch_when_kill_probe_fails(self):
         source = (Path(__file__).parent.parent / "scripts/guest/web-editor.sh").read_text()
         observe = re.search(r"^observe_launch\(\) \{\n.*?^\}", source, re.M | re.S)[0]
