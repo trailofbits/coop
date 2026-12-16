@@ -77,8 +77,6 @@
               substituteInPlace src/backend.rs \
                 --replace-fail 'let mut guest = Command::new("/bin/sh");' \
                   'let mut guest = Command::new("${pkgs.bash}/bin/bash");' \
-                --replace-fail 'guest.env_clear();' \
-                  'guest.env_clear().env("SHELL", "${pkgs.bash}/bin/bash");' \
                 --replace-fail 'guest.arg("-c").arg(ssh.get_args().last().unwrap());' \
                   'guest.arg("-c").arg(ssh.get_args().last().unwrap().to_string_lossy().replacen("/bin/sh -c", "${pkgs.bash}/bin/bash -c", 1));' \
                 --replace-fail '"/usr/bin/env -0"' '"${pkgs.coreutils}/bin/env -0"' \
