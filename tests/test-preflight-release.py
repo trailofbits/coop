@@ -321,6 +321,14 @@ if [[ "$1" == -m ]]; then echo {arch}; else echo Linux; fi
         self.assertIn('[target.aarch64-unknown-linux-musl]\n'
                       'linker = "aarch64-linux-musl-gcc"', config)
 
+    def test_remote_requires_a_host_before_running_gates(self):
+        for args in [('--remote',), ('--remote', ''), ('--remote', '--quick')]:
+            with self.subTest(args=args):
+                result = self.run_preflight(quick=False, extra_args=args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('--remote requires an SSH host', result.stderr)
+                self.assertFalse(self.log.exists())
+
     def test_nonquick_runs_full_required_proxy_suite_on_both_platforms(self):
         result = self.run_preflight(quick=False, remote='tester@other')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
