@@ -50,7 +50,9 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --remote) REMOTE="$2"; shift 2 ;;
+    --remote)
+      [[ -n "${2:-}" && "$2" != -* ]] || { echo "--remote requires an SSH host" >&2; exit 2; }
+      REMOTE="$2"; shift 2 ;;
     --mutants) RUN_MUTANTS=1; shift ;;
     --fuzz) RUN_FUZZ=1; shift ;;
     --install-targets) RUN_INSTALL_TARGETS=1; shift ;;

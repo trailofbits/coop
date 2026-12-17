@@ -1,6 +1,8 @@
 # Codex Integration
 
-coop installs Codex into every guest image and gives you a dedicated `coop codex` launcher. This guide covers the `coop codex` command, the configuration that controls what gets injected into the guest, and the bootstrap sequence that runs when a VM starts.
+New images include Codex by default. If you [selected specific agents](images-and-profiles.md#choose-coding-agents)
+when building the image, include `--agent codex` to use `coop codex` in VMs
+created from it.
 
 ## Shared dotfiles and hook dependencies
 
@@ -284,14 +286,19 @@ On restart (`coop start` of a stopped instance), the same Codex config files are
 
 ### Skipping bootstrap
 
-To create or restart a VM without any Claude Code or Codex configuration:
+Use `--no-agents` to skip agent setup for this boot.
 
 ```bash
 coop up . --no-agents
 coop start --no-agents
 ```
 
-This skips the guest bootstrap sequence entirely. The VM still includes both CLIs because they are baked into the image during `coop setup`.
+The VM keeps the tools and plugins baked into its image and any settings
+already on its disk. The flag does not prevent later sessions or startup
+hooks from receiving configured environment variables.
+
+For ChatGPT login, start without `--no-agents` so coop can configure the
+guest keyring before you launch Codex.
 
 ## Updating Codex
 

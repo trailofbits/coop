@@ -1,6 +1,8 @@
 # Claude Code Integration
 
-coop sets up Claude Code inside guest VMs and gives you a single command to launch it. This guide covers the `coop claude` command, the configuration that controls what gets injected into the guest, and the bootstrap sequence that runs when a VM starts.
+New images include Claude Code by default. If you [selected specific agents](images-and-profiles.md#choose-coding-agents)
+when building the image, include `--agent claude` to use `coop claude` in VMs
+created from it.
 
 ## Launching Claude Code
 
@@ -276,14 +278,19 @@ On restart (`coop start` of a stopped instance), coop refreshes GitHub auth (ste
 
 ### Skipping bootstrap
 
-To create or restart a VM without any Claude Code configuration:
+Use `--no-agents` to skip agent setup for this boot.
 
 ```bash
 coop up . --no-agents
 coop start --no-agents
 ```
 
-This skips the entire bootstrap sequence. The VM boots normally but gets no API key, no GitHub token, no plugins, and no MCP servers. With open networking, you can still run `coop claude` afterward and that session forwards `ANTHROPIC_API_KEY` and other `env_forward` variables via SSH. An [isolated-mode](firecracker-network-modes.md) `--no-agents` boot is control-only: after configuring the managed proxy, stop it and restart without `--no-agents` before launching Claude. Raw credential variables remain suppressed. Plugins and MCP servers won't be available unless you configure them manually inside the guest.
+The VM keeps the tools and plugins baked into its image and any settings
+already on its disk. The flag does not prevent later sessions or startup
+hooks from receiving configured environment variables.
+
+For [isolated networking](firecracker-network-modes.md), configure the managed
+proxy, then stop and restart without `--no-agents` before launching Claude.
 
 ## Updating Claude Code
 
