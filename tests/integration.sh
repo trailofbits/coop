@@ -3501,10 +3501,12 @@ test_guest_fingerprint() {
 
     # Base tool versions
     local tool
-    for tool in git curl docker node python3 rustc go; do
+    for tool in git curl docker node python3 rustc; do
         val=$(guest_exec "$tool" --version | head -1) || val="not installed"
         echo "${tool}=$val" >> "$fp"
     done
+    val=$(guest_exec go version) || val="not installed"
+    echo "go=$val" >> "$fp"
 
     # Docker info: storage driver and iptables mode
     val=$(guest_exec docker info --format '{{.Driver}}') || val="unknown"
