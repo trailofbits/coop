@@ -217,8 +217,8 @@ List all images:
 
 ```
 $ coop images
-default              profiles: python, node              created: 2026-03-20T14:30:00Z     size: 4.2 GiB
-polyglot             profiles: python, node, rust        created: 2026-03-22T09:15:00Z     size: 6.1 GiB
+default agents: claude,codex,grok    profiles: python, node                   created: 2026-03-20T14:30:00Z     size: 4.2 GiB
+polyglot agents: claude,codex,grok    profiles: python, node, rust             created: 2026-03-22T09:15:00Z     size: 6.1 GiB
 ```
 
 Output includes the image name, installed agents and profiles, creation timestamp, and disk size.
