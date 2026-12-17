@@ -212,8 +212,10 @@ enum Commands {
             add = ArgValueCandidates::new(completions::profile_candidates),
         )]
         profile: Vec<String>,
-        /// Skip `.git/` when copying/syncing local directories
+        /// Skip common VCS metadata and project-local tool settings when copying/syncing
         #[arg(long)]
+        exclude_local_config: bool,
+        #[arg(long, hide = true)]
         exclude_git: bool,
         /// Suppress the interactive VM PAT binding prompt; keep an existing binding
         #[arg(long)]
@@ -477,8 +479,10 @@ enum Commands {
         /// Overwrite guest changes without confirmation
         #[arg(long)]
         force: bool,
-        /// Skip the `.git` directory in this transfer
+        /// Skip common VCS metadata and project-local tool settings in this transfer
         #[arg(long)]
+        exclude_local_config: bool,
+        #[arg(long, hide = true)]
         exclude_git: bool,
     },
     /// Pull the untrusted guest workspace to a local directory
@@ -975,6 +979,21 @@ pub fn run() -> Result<()> {
     };
     validate_pre_config_command_inputs(&cli.command, setup::PLATFORM_EXPLICIT_SETUP_INPUT_SUPPORT)?;
     init_tracing(cli.verbose);
+    if matches!(
+        &cli.command,
+        Commands::Up {
+            exclude_git: true,
+            ..
+        } | Commands::Push {
+            exclude_git: true,
+            ..
+        }
+    ) {
+        tracing::warn!(
+            "--exclude-git is deprecated and will be removed in a future release. \
+             Use --exclude-local-config instead. Both flags skip common VCS metadata and project-local tool settings."
+        );
+    }
 
     if let Commands::VsockProxy { ref socket, port } = cli.command {
         return vsock_proxy::run(socket, port);
@@ -1134,6 +1153,7 @@ pub fn run() -> Result<()> {
             no_github,
             image,
             profile,
+            exclude_local_config,
             exclude_git,
             no_prompt,
             forward_port,
@@ -1173,7 +1193,9 @@ pub fn run() -> Result<()> {
                 runtime: UpRuntimeOpts {
                     no_agents,
                     no_github,
-                    exclude_git,
+                    push_filters: workspace::PushFilters::from_flag(
+                        exclude_local_config || exclude_git,
+                    ),
                     no_prompt,
                     forward_ports: forward_port,
                     post_start,
@@ -1245,7 +1267,7 @@ pub fn run() -> Result<()> {
                 no_prompt,
                 disk: None,
                 mounts: Vec::new(),
-                exclude_git: false,
+                push_filters: workspace::PushFilters::Default,
                 forward_ports,
                 config_path: &cli.config,
                 post_start_override: post_start.as_deref(),
@@ -1369,10 +1391,16 @@ pub fn run() -> Result<()> {
             name,
             dir,
             force,
+            exclude_local_config,
             exclude_git,
         } => {
             let running = resolve_running(&be, &cfg, name.as_ref())?;
-            workspace::push(&running, dir.as_deref(), force, exclude_git)
+            workspace::push(
+                &running,
+                dir.as_deref(),
+                force,
+                workspace::PushFilters::from_flag(exclude_local_config || exclude_git),
+            )
         }
         Commands::Pull { name, dir, force } => {
             let running = resolve_running(&be, &cfg, name.as_ref())?;
@@ -2294,10 +2322,6 @@ mod tests {
                 flag[0],
             );
         }
-        assert!(
-            super::Cli::try_parse_from(["coop", "start", "--exclude-git"]).is_err(),
-            "`coop start --exclude-git` should be rejected by clap",
-        );
     }
 
     #[test]
@@ -2445,9 +2469,53 @@ mod tests {
     }
 
     #[test]
-    fn pull_rejects_exclude_git_flag() {
-        let result = super::Cli::try_parse_from(["coop", "pull", "--exclude-git"]);
-        assert!(result.is_err(), "pull must reject its removed no-op flag");
+    fn deprecated_exclude_git_flag_is_available_only_for_up_and_push() {
+        assert!(matches!(
+            parse(&["up", "--exclude-git"]).command,
+            super::Commands::Up {
+                exclude_git: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["push", "--exclude-git"]).command,
+            super::Commands::Push {
+                exclude_git: true,
+                ..
+            }
+        ));
+        for command in ["start", "pull"] {
+            assert!(
+                super::Cli::try_parse_from(["coop", command, "--exclude-git"]).is_err(),
+                "{command} accepted --exclude-git"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_local_config_is_available_only_for_up_and_push() {
+        let up = parse(&["up", "--exclude-local-config"]);
+        assert!(matches!(
+            up.command,
+            super::Commands::Up {
+                exclude_local_config: true,
+                ..
+            }
+        ));
+        let push = parse(&["push", "--exclude-local-config"]);
+        assert!(matches!(
+            push.command,
+            super::Commands::Push {
+                exclude_local_config: true,
+                ..
+            }
+        ));
+        for command in ["start", "pull"] {
+            assert!(
+                super::Cli::try_parse_from(["coop", command, "--exclude-local-config"]).is_err(),
+                "{command} accepted --exclude-local-config"
+            );
+        }
     }
 
     #[test]
@@ -2462,6 +2530,7 @@ mod tests {
         assert!(help.contains("may be malicious"), "{help}");
         assert!(help.contains("non-empty destination"), "{help}");
         assert!(!help.contains("--exclude-git"), "{help}");
+        assert!(!help.contains("--exclude-local-config"), "{help}");
     }
 
     #[test]
