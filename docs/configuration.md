@@ -593,6 +593,12 @@ Codex configuration injected into the guest VM at start time. Every field is opt
 
 coop preserves any other settings already present in the staged `config.toml`, but the `mcp_servers` table is owned by coop when `codex.mcp_servers` is configured. With `auth = "chatgpt"`, coop also writes `cli_auth_credentials_store = "keyring"` so Codex caches account credentials in the guest OS credential store instead of `auth.json`.
 
+Images built with Codex include the Secret Service packages used for ChatGPT
+login (`dbus-user-session`, `gnome-keyring`, and `libsecret-tools`) even if
+you selected API key authentication at build time. Images built
+[without Codex](images-and-profiles.md#choose-coding-agents) omit these
+packages from the base installation.
+
 ## `grok` section
 
 Grok Build configuration injected into the guest VM at start time. Every field is optional.
@@ -650,12 +656,6 @@ holds only a per-instance capability token, while the real credential stays on
 the host and is injected onto outbound requests the guest never sees. Absent
 config means no proxy — credentials are forwarded into the guest exactly as
 before.
-
-Every golden image installs the Secret Service packages this mode needs
-(`dbus-user-session`, `gnome-keyring`, `libsecret-tools`) regardless of the
-`auth` setting, because the image is built once and reused across configs —
-gating them would let a later `auth = "chatgpt"` edit meet an image that cannot
-serve it.
 
 `[proxy.openai]` accepts an OpenAI API key or a Codex workspace personal access
 token and cannot be combined with

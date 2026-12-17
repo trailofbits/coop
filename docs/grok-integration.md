@@ -1,9 +1,8 @@
 # Grok Build Integration
 
-coop installs Grok Build into every guest image and gives you a dedicated
-`coop grok` launcher. This guide covers the command, the configuration that
-controls what gets injected into the guest, and the bootstrap sequence that
-runs when a VM starts.
+New images include Grok Build by default. If you [selected specific agents](images-and-profiles.md#choose-coding-agents)
+when building the image, include `--agent grok` to use `coop grok` in VMs
+created from it.
 
 ## Launching Grok Build
 
@@ -202,13 +201,16 @@ Marketplaces and plugins are not reinstalled.
 
 ### Skipping bootstrap
 
+Use `--no-agents` to skip agent setup for this boot.
+
 ```bash
 coop up . --no-agents
 coop start --no-agents
 ```
 
-This skips the guest bootstrap sequence entirely. The VM still includes the
-Grok Build CLI because it is baked into the image during `coop setup`.
+The VM keeps the tools and plugins baked into its image and any settings
+already on its disk. The flag does not prevent later sessions or startup
+hooks from receiving configured environment variables.
 
 ## Updating Grok Build
 
