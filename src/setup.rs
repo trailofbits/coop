@@ -1396,11 +1396,8 @@ fn build_template(
 ) -> Result<()> {
     step("Building template rootfs");
 
-    let rootfs_url = discover_ci_rootfs()?;
-    let rootfs_name = rootfs_url.rsplit('/').next().unwrap_or("rootfs");
-
-    eprintln!("  Found rootfs: {rootfs_name}");
-    eprintln!("  URL: {rootfs_url}");
+    let rootfs = GuestArtifact::rootfs(Architecture::current()?)?;
+    eprintln!("  Rootfs: {}", rootfs.url());
     if !recipe.profiles.is_empty() {
         eprintln!("  Profiles: {}", profile_names(recipe.profiles).join(", "));
     }
@@ -1428,7 +1425,7 @@ fn build_template(
         bail!("Template build cancelled");
     }
 
-    download_and_unpack_rootfs(cfg, &rootfs_url)?;
+    download_and_unpack_rootfs(cfg, &rootfs)?;
     crate::signal::check_shutdown()?;
 
     inject_ssh_keys(cfg)?;
@@ -2216,328 +2213,201 @@ fn open_extracted_regular_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
-    let _kernel_lock =
-        crate::fs_util::lock_sibling_bounded(&cfg.vm.kernel_path, Duration::from_secs(30))?;
-    let kernel_prefix = kernel_staging_prefix(&cfg.vm.kernel_path);
-    if let Some(parent) = cfg.vm.kernel_path.parent() {
-        cleanup_stale_staging(parent, &kernel_prefix)?;
+// The CI artifact set is versioned independently of the managed VMM release.
+// Review all four pins together when updating it (docs/backends.md).
+struct GuestArtifact {
+    arch: Architecture,
+    name: &'static str,
+    bytes: u64,
+    sha256: Sha256Hash,
+}
+
+impl GuestArtifact {
+    fn kernel(arch: Architecture) -> Result<Self> {
+        let (bytes, digest) = match arch {
+            Architecture::X86_64 => (
+                44_279_576,
+                "e20e46d0c36c55c0d1014eb20576171b3f3d922260d9f792017aeff53af3d4f2",
+            ),
+            Architecture::Aarch64 => (
+                17_111_552,
+                "e3544b10603acbf3db492cb52e000d22ba202cb4b63b9add027565683e11c591",
+            ),
+        };
+        Ok(Self {
+            arch,
+            name: "vmlinux-6.1.155",
+            bytes,
+            sha256: digest.parse()?,
+        })
     }
-    if cfg.vm.kernel_path.exists() {
-        step(&format!(
-            "Kernel: already at {}",
-            cfg.vm.kernel_path.display()
-        ));
+
+    fn rootfs(arch: Architecture) -> Result<Self> {
+        let (bytes, digest) = match arch {
+            Architecture::X86_64 => (
+                107_986_944,
+                "68321e0482baeb3844dafe8a6b08a6902401a7afc41fbfd8c3d9ea08aadd244f",
+            ),
+            Architecture::Aarch64 => (
+                105_332_736,
+                "0efb6a3ff2982baa6ca7e3d940966516ba7ddd2df5deb3e6c2161d369a15d608",
+            ),
+        };
+        Ok(Self {
+            arch,
+            name: "ubuntu-24.04.squashfs",
+            bytes,
+            sha256: digest.parse()?,
+        })
+    }
+
+    fn url(&self) -> String {
+        format!(
+            "{S3_BUCKET}/firecracker-ci/v1.15/{}/{}",
+            self.arch, self.name
+        )
+    }
+
+    fn download(&self, path: &Path) -> Result<()> {
+        curl_output(
+            &SetupTool::Curl
+                .command()?
+                .args(["-fSL", "--proto", "=https", "--max-filesize"])
+                .arg(self.bytes.to_string())
+                .arg("-o")
+                .arg(path)
+                .arg(self.url()),
+            Duration::from_secs(3600),
+            64 * 1024,
+        )
+        .with_context(|| format!("Failed to download {}", self.name))?;
+        Ok(())
+    }
+
+    fn verify(&self, path: &Path) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() || metadata.len() != self.bytes {
+            bail!(
+                "Expected {} to be a regular file of {} bytes",
+                self.name,
+                self.bytes
+            );
+        }
+        if guest_file_hash(path)? != self.sha256 {
+            bail!(
+                "SHA-256 mismatch for {} ({}), refusing to use it",
+                self.name,
+                self.arch
+            );
+        }
+        Ok(())
+    }
+
+    fn stage(
+        &self,
+        parent: &Path,
+        prefix: &str,
+        download: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<tempfile::NamedTempFile> {
+        let staged = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempfile_in(parent)?;
+        download(staged.path())?;
+        self.verify(staged.path())?;
+        Ok(staged)
+    }
+}
+
+fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
+    let kernel = GuestArtifact::kernel(Architecture::current()?)?;
+    ensure_kernel(
+        &cfg.vm.kernel_path,
+        &crate::config::VmConfig::default().kernel_path,
+        &kernel,
+        skip_confirm,
+        |path| kernel.download(path),
+    )
+}
+
+fn ensure_kernel(
+    path: &Path,
+    default_path: &Path,
+    kernel: &GuestArtifact,
+    skip_confirm: bool,
+    download: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let _kernel_lock = crate::fs_util::lock_sibling_bounded(path, Duration::from_secs(30))?;
+    let prefix = kernel_staging_prefix(path);
+    let parent = path.parent().context("Kernel path has no parent")?;
+    cleanup_stale_staging(parent, &prefix)?;
+    if path_exists_without_following_links(path)? {
+        if path != default_path {
+            if !path.is_file() {
+                bail!("Custom kernel path {} must point to a file", path.display());
+            }
+            step(&format!(
+                "Kernel: using custom kernel at {} without verification",
+                path.display()
+            ));
+            return Ok(());
+        }
+        kernel.verify(path).with_context(|| format!(
+            "Cannot verify existing kernel at {}. Move it aside and rerun coop setup to download the pinned kernel",
+            path.display()
+        ))?;
+        step(&format!("Kernel: verified at {}", path.display()));
         return Ok(());
     }
 
     step("Fetching guest kernel");
-
-    let arch = Architecture::current()?;
-    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
-
-    eprintln!(
-        "  Looking for kernels in CI bucket (managed release: {})...",
-        start.ci_dirname()
-    );
-
-    let (ci_version, keys) = find_latest_ci_assets(
-        start,
-        arch,
-        "vmlinux-",
-        |k| k.contains("vmlinux-") && !k.ends_with(".config"),
-        s3_list_keys,
-    )?;
-
-    let kernel_key = keys.into_iter().max().context("No kernel keys found")?;
-    let kernel_url = format!("{S3_BUCKET}/{kernel_key}");
-    let kernel_name = kernel_key.rsplit('/').next().unwrap_or("vmlinux");
-
-    eprintln!(
-        "  Found kernel: {kernel_name} (from {})",
-        ci_version.ci_dirname()
-    );
-    eprintln!("  URL: {kernel_url}");
-    eprintln!("  Output: {}", cfg.vm.kernel_path.display());
-
-    if !confirm(&format!("Download kernel {kernel_name}"), skip_confirm)? {
+    eprintln!("  URL: {}", kernel.url());
+    eprintln!("  Output: {}", path.display());
+    if !confirm(&format!("Download kernel {}", kernel.name), skip_confirm)? {
         bail!("Kernel download cancelled");
     }
 
-    let parent = cfg
-        .vm
-        .kernel_path
-        .parent()
-        .context("Kernel path has no parent")?;
-    fs::create_dir_all(parent)?;
-    let staged = tempfile::Builder::new()
-        .prefix(&kernel_prefix)
-        .tempfile_in(parent)
-        .context("Failed to stage kernel download")?;
-
-    curl_output(
-        &SetupTool::Curl
-            .command()?
-            .args(["-fSL", "-o"])
-            .arg(staged.path())
-            .arg(&kernel_url),
-        Duration::from_secs(3600),
-        64 * 1024,
-    )
-    .context("Failed to download kernel")?;
-    staged
-        .persist(&cfg.vm.kernel_path)
+    kernel
+        .stage(parent, &prefix, download)?
+        .persist_noclobber(path)
         .map_err(|error| error.error)
         .context("Failed to publish downloaded kernel")?;
-
     eprintln!("  Kernel downloaded");
     Ok(())
 }
 
 // ── Rootfs build helpers ──────────────────────────────────────
 
-fn discover_ci_rootfs() -> Result<String> {
-    let arch = Architecture::current()?;
-    let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
-
-    eprintln!(
-        "  Looking for rootfs in CI bucket (managed release: {})...",
-        start.ci_dirname()
-    );
-
-    let (ci_version, keys) = find_latest_ci_assets(
-        start,
-        arch,
-        "ubuntu-",
-        |k| k.ends_with(".squashfs"),
-        s3_list_keys,
-    )
-    .context(
-        "Could not find a Firecracker CI rootfs in S3. CI assets lag a \
-         Firecracker release by days to weeks; retry later once the matching \
-         firecracker-ci/vX.Y/ directory is published.",
-    )?;
-
-    let rootfs_key = keys.into_iter().max().context("No rootfs keys found")?;
-    eprintln!("  Found rootfs in {}", ci_version.ci_dirname());
-    Ok(format!("{S3_BUCKET}/{rootfs_key}"))
-}
-
-/// Maximum number of older minor versions to try when the latest
-/// Firecracker release has no CI assets in S3.
-///
-/// CI assets typically lag a release by days to weeks (the GitHub release
-/// is cut before the Buildkite pipeline publishes the matching
-/// `firecracker-ci/vX.Y/` directory). Walking back too far risks pulling
-/// a rootfs/kernel built for a Firecracker that has diverged in API.
-const FC_CI_FALLBACK_MINORS: u16 = 4;
-
-/// List S3 keys under a given prefix in the Firecracker CI bucket.
-///
-/// Returns the raw `<Key>` strings parsed out of the S3 `ListObjectsV2`
-/// XML response. An empty response (the prefix has no objects) returns
-/// an empty Vec rather than an error.
-fn s3_list_keys(prefix: &str) -> Result<Vec<String>> {
-    let list_url = format!("{S3_BUCKET}/?prefix={prefix}&list-type=2");
-    let output = curl_output(
-        &SetupTool::Curl.command()?.args(["-sf", &list_url]),
-        Duration::from_secs(60),
-        1024 * 1024,
-    )
-    .with_context(|| format!("Failed to list S3 artifacts under {prefix}"))?;
-    let body = String::from_utf8_lossy(&output.stdout);
-    Ok(body
-        .split("<Key>")
-        .skip(1)
-        .filter_map(|s| s.split("</Key>").next())
-        .map(str::to_owned)
-        .collect())
-}
-
-/// Walk back minor versions from `start` until a CI bucket with matching
-/// assets is found, returning the version used and the matching keys.
-///
-/// CI assets for the latest Firecracker release can lag the GitHub
-/// release by days. Rather than failing setup when that happens, fall
-/// back to the next older minor (still within the same major). The
-/// first version whose listing contains at least one key matching
-/// `filter` is returned. A WARN is logged whenever a fallback is used
-/// so the user knows the CI bucket is behind.
-///
-/// `list_keys` is injected so unit tests can exercise the walk without
-/// touching the network.
-fn find_latest_ci_assets(
-    start: FcVersion,
-    arch: Architecture,
-    prefix_suffix: &str,
-    filter: impl Fn(&str) -> bool,
-    list_keys: impl Fn(&str) -> Result<Vec<String>>,
-) -> Result<(FcVersion, Vec<String>)> {
-    let mut tried = Vec::with_capacity(usize::from(FC_CI_FALLBACK_MINORS));
-    for back in 0..FC_CI_FALLBACK_MINORS {
-        let Some(minor) = start.minor.checked_sub(back) else {
-            break;
-        };
-        let candidate = FcVersion {
-            major: start.major,
-            minor,
-        };
-        let ci_dir = candidate.ci_dirname();
-        let prefix = format!("firecracker-ci/{ci_dir}/{arch}/{prefix_suffix}");
-        let matches: Vec<String> = list_keys(&prefix)?
-            .into_iter()
-            .filter(|k| valid_ci_key(k, &prefix) && filter(k))
-            .collect();
-        if !matches.is_empty() {
-            if back > 0 {
-                tracing::warn!(
-                    latest = %start.ci_dirname(),
-                    using = %ci_dir,
-                    "Firecracker CI bucket has no '{prefix_suffix}' assets for the latest release; \
-                     falling back to {ci_dir}"
-                );
-                eprintln!(
-                    "  Warning: CI bucket has no '{prefix_suffix}' assets for {} \
-                     — using {ci_dir} instead",
-                    start.ci_dirname()
-                );
-            }
-            return Ok((candidate, matches));
-        }
-        tried.push(ci_dir);
-    }
-    bail!(
-        "No Firecracker CI assets matching '{prefix_suffix}' found for {arch} \
-         in any of: {}",
-        tried.join(", ")
-    );
-}
-
-/// S3 keys become URL paths. CI assets use one flat object name below the
-/// version/architecture prefix.
-fn valid_ci_key(key: &str, prefix: &str) -> bool {
-    let Some(suffix) = key.strip_prefix(prefix) else {
-        return false;
-    };
-    !suffix.is_empty()
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-/// Keep the unmodified CI artifact across image builds. The setup lock covers
-/// both publication and validation. Extraction attempts to remove the previous
-/// working tree first, but cleanup failures are non-fatal and can leave stale files.
-#[derive(Serialize, Deserialize)]
-struct RootfsCacheManifest {
-    source_url: String,
-    sha256: String,
-}
-
-fn rootfs_cache_paths(data_dir: &Path) -> (PathBuf, PathBuf) {
-    (
-        data_dir.join("rootfs-cache.squashfs"),
-        data_dir.join("rootfs-cache.json"),
-    )
-}
-
-fn cached_rootfs(
-    data_dir: &Path,
-    rootfs_url: &str,
-    download: impl FnOnce(&Path) -> Result<()>,
-) -> Result<PathBuf> {
-    let (cache, manifest_path) = rootfs_cache_paths(data_dir);
-    if rootfs_cache_valid(&cache, &manifest_path, rootfs_url) {
-        eprintln!("  Reusing verified rootfs download");
-        return Ok(cache);
-    }
-
-    let staged = tempfile::Builder::new()
-        .prefix(".coop-rootfs-download-")
-        .tempfile_in(data_dir)
-        .context("Failed to stage rootfs download")?;
-
-    eprintln!("  Downloading rootfs...");
-    download(staged.path())?;
-    let digest = rootfs_file_hash(staged.path()).context("Failed to hash rootfs download")?;
-    if fs::metadata(staged.path())?.len() == 0 {
-        bail!("Downloaded rootfs is empty");
-    }
-    staged
-        .persist(&cache)
-        .map_err(|error| error.error)
-        .context("Failed to publish rootfs download")?;
-
-    let manifest = tempfile::Builder::new()
-        .prefix(".coop-rootfs-download-")
-        .tempfile_in(data_dir)
-        .context("Failed to stage rootfs cache manifest")?;
-    let metadata = RootfsCacheManifest {
-        source_url: rootfs_url.to_owned(),
-        sha256: digest,
-    };
-    fs::write(manifest.path(), serde_json::to_vec(&metadata)?)
-        .context("Failed to write rootfs cache manifest")?;
-    manifest
-        .persist(&manifest_path)
-        .map_err(|error| error.error)
-        .context("Failed to publish rootfs cache manifest")?;
-    Ok(cache)
-}
-
-fn rootfs_cache_valid(cache: &Path, manifest_path: &Path, rootfs_url: &str) -> bool {
-    let Ok(cache_meta) = fs::symlink_metadata(cache) else {
-        return false;
-    };
-    let Ok(manifest_meta) = fs::symlink_metadata(manifest_path) else {
-        return false;
-    };
-    if !cache_meta.file_type().is_file()
-        || cache_meta.len() == 0
-        || !manifest_meta.file_type().is_file()
-        || manifest_meta.len() > 4096
-    {
-        return false;
-    }
-    let Ok(bytes) = fs::read(manifest_path) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_slice::<RootfsCacheManifest>(&bytes) else {
-        return false;
-    };
-    if manifest.source_url != rootfs_url {
-        return false;
-    }
-    let Ok(actual) = rootfs_file_hash(cache) else {
-        return false;
-    };
-    actual == manifest.sha256
-}
-
-/// An unpack failure can mean the downloaded bytes are invalid. Do not make
-/// every later setup retry the same artifact indefinitely.
+/// The setup lock serializes validation, publication and extraction. Ignore
+/// legacy rootfs-cache.json files: only the compiled digest authorizes reuse.
 fn unpack_cached_rootfs(
     data_dir: &Path,
-    rootfs_url: &str,
+    rootfs: &GuestArtifact,
     download: impl FnOnce(&Path) -> Result<()>,
     unpack: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let cache = cached_rootfs(data_dir, rootfs_url, download)?;
+    let cache = data_dir.join("rootfs-cache.squashfs");
+    if rootfs.verify(&cache).is_ok() {
+        eprintln!("  Reusing verified rootfs download");
+    } else {
+        eprintln!("  Downloading rootfs...");
+        rootfs
+            .stage(data_dir, ".coop-rootfs-download-", download)?
+            .persist(&cache)
+            .map_err(|error| error.error)
+            .context("Failed to publish rootfs download")?;
+    }
+
     let result = unpack(&cache);
-    if result.is_err() {
-        let (_, manifest_path) = rootfs_cache_paths(data_dir);
-        for path in [&manifest_path, &cache] {
-            if let Err(error) = fs::remove_file(path)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                tracing::warn!("Failed to discard invalid rootfs cache entry: {error}");
-            }
-        }
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&cache)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!("Failed to discard rootfs cache entry after unpack failure: {error}");
     }
     result
 }
 
-fn rootfs_file_hash(path: &Path) -> Result<String> {
+fn guest_file_hash(path: &Path) -> Result<Sha256Hash> {
     use sha2::Digest as _;
 
     let mut file = fs::File::open(path)?;
@@ -2550,27 +2420,15 @@ fn rootfs_file_hash(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    hex::encode(hasher.finalize()).parse()
 }
 
-fn download_and_unpack_rootfs(cfg: &CoopConfig, rootfs_url: &str) -> Result<()> {
+fn download_and_unpack_rootfs(cfg: &CoopConfig, rootfs: &GuestArtifact) -> Result<()> {
     let unpack_dir = cfg.data_dir.join("squashfs-root");
     unpack_cached_rootfs(
         &cfg.data_dir,
-        rootfs_url,
-        |path| {
-            curl_output(
-                &SetupTool::Curl
-                    .command()?
-                    .args(["-fSL", "-o"])
-                    .arg(path)
-                    .arg(rootfs_url),
-                Duration::from_secs(3600),
-                64 * 1024,
-            )
-            .context("Failed to download rootfs")?;
-            Ok(())
-        },
+        rootfs,
+        |path| rootfs.download(path),
         |squashfs| {
             eprintln!("  Unpacking squashfs...");
             if let Err(e) = SetupTool::Rm
@@ -2921,52 +2779,6 @@ impl FirecrackerRelease {
 impl fmt::Display for FirecrackerRelease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// Parsed Firecracker release version (e.g. `v1.15`).
-///
-/// Carries the major and minor components so the CI bucket directory
-/// name is derived from a parsed value rather than re-slicing a string
-/// each time it's needed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FcVersion {
-    pub major: u16,
-    pub minor: u16,
-}
-
-impl FcVersion {
-    /// Parse a Firecracker release tag like `v1.15.0`.
-    ///
-    /// Accepts the GitHub release tag format: a leading `v` followed by
-    /// at least `MAJOR.MINOR` numeric components. Any trailing `.PATCH`
-    /// (or further) segments are tolerated but discarded — the CI bucket
-    /// is keyed by `vMAJOR.MINOR` only.
-    pub fn parse(release: &str) -> Result<Self> {
-        let rest = release
-            .strip_prefix('v')
-            .with_context(|| format!("Firecracker version must start with 'v': '{release}'"))?;
-        let mut parts = rest.split('.');
-        let major_str = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .with_context(|| format!("Firecracker version is missing MAJOR: '{release}'"))?;
-        let minor_str = parts
-            .next()
-            .filter(|s| !s.is_empty())
-            .with_context(|| format!("Firecracker version is missing MINOR: '{release}'"))?;
-        let major = major_str.parse::<u16>().with_context(|| {
-            format!("Firecracker MAJOR is not a u16 in '{release}' (got '{major_str}')")
-        })?;
-        let minor = minor_str.parse::<u16>().with_context(|| {
-            format!("Firecracker MINOR is not a u16 in '{release}' (got '{minor_str}')")
-        })?;
-        Ok(Self { major, minor })
-    }
-
-    /// CI bucket directory name, e.g. `v1.15`.
-    pub fn ci_dirname(self) -> String {
-        format!("v{}.{}", self.major, self.minor)
     }
 }
 
@@ -3720,70 +3532,6 @@ mod tests {
     }
 
     #[test]
-    fn fc_version_parses_release_tag() {
-        let v = FcVersion::parse("v1.15.0").unwrap();
-        assert_eq!(
-            v,
-            FcVersion {
-                major: 1,
-                minor: 15
-            }
-        );
-    }
-
-    #[test]
-    fn fc_version_parses_double_digit_minor() {
-        let v = FcVersion::parse("v2.103.7").unwrap();
-        assert_eq!(
-            v,
-            FcVersion {
-                major: 2,
-                minor: 103,
-            }
-        );
-    }
-
-    #[test]
-    fn fc_version_ci_dirname_keeps_v_prefix() {
-        assert_eq!(
-            FcVersion {
-                major: 1,
-                minor: 15
-            }
-            .ci_dirname(),
-            "v1.15"
-        );
-    }
-
-    #[test]
-    fn fc_version_rejects_missing_v_prefix() {
-        let err = FcVersion::parse("1.15.0").unwrap_err().to_string();
-        assert!(err.contains("must start with 'v'"), "{err}");
-    }
-
-    #[test]
-    fn fc_version_rejects_missing_minor() {
-        let err = FcVersion::parse("v1").unwrap_err().to_string();
-        assert!(err.contains("missing MINOR"), "{err}");
-    }
-
-    #[test]
-    fn fc_version_rejects_non_numeric_major() {
-        let err = FcVersion::parse("vfoo.bar").unwrap_err().to_string();
-        assert!(err.contains("MAJOR is not a u16"), "{err}");
-    }
-
-    #[test]
-    fn fc_version_rejects_empty_segments() {
-        let err = FcVersion::parse("v.15").unwrap_err().to_string();
-        assert!(err.contains("missing MAJOR"), "{err}");
-    }
-
-    fn keys_with(values: &[&str]) -> Vec<String> {
-        values.iter().map(|s| (*s).to_string()).collect()
-    }
-
-    #[test]
     fn release_tag_cannot_become_a_host_path_or_url_escape() {
         assert_eq!(
             FirecrackerRelease::parse("v1.16.0").unwrap().as_str(),
@@ -4080,60 +3828,181 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    fn fixture_artifact() -> GuestArtifact {
+        GuestArtifact {
+            arch: Architecture::X86_64,
+            name: "fixture",
+            bytes: 7,
+            sha256: Sha256Hash::of(b"trusted"),
+        }
+    }
+
     #[test]
-    fn rootfs_cache_reuses_only_verified_artifact_for_same_url() {
+    fn guest_artifact_pins_cover_both_architectures() {
+        let mut digests = std::collections::HashSet::new();
+        for arch in [Architecture::X86_64, Architecture::Aarch64] {
+            let base =
+                format!("https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/{arch}");
+            let kernel = GuestArtifact::kernel(arch).unwrap();
+            let rootfs = GuestArtifact::rootfs(arch).unwrap();
+            assert_eq!(kernel.url(), format!("{base}/vmlinux-6.1.155"));
+            assert_eq!(rootfs.url(), format!("{base}/ubuntu-24.04.squashfs"));
+            for artifact in [kernel, rootfs] {
+                assert!(digests.insert(artifact.sha256));
+                assert!(artifact.bytes > 0);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "downloads both architectures from the public Firecracker CI bucket"]
+    fn guest_artifact_live_downloads() {
         let fixture = tempfile::tempdir().unwrap();
-        let downloads = std::cell::Cell::new(0);
-        let fetch = |path: &Path| -> Result<()> {
-            downloads.set(downloads.get() + 1);
-            fs::write(path, b"squashfs fixture")?;
+        for arch in [Architecture::X86_64, Architecture::Aarch64] {
+            for artifact in [
+                GuestArtifact::kernel(arch).unwrap(),
+                GuestArtifact::rootfs(arch).unwrap(),
+            ] {
+                artifact
+                    .stage(fixture.path(), "live-", |dest| artifact.download(dest))
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn guest_kernel_preserves_file_created_during_download() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("vmlinux");
+        let err = ensure_kernel(&path, &path, &fixture_artifact(), true, |dest| {
+            fs::write(dest, b"trusted")?;
+            fs::write(&path, b"other")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to publish"));
+        assert_eq!(fs::read(path).unwrap(), b"other");
+    }
+
+    #[test]
+    fn guest_kernel_verifies_download_and_reuse_without_overwriting_existing_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let kernel = fixture_artifact();
+        let path = fixture.path().join("vmlinux");
+        let bad = ensure_kernel(&path, &path, &kernel, true, |dest| {
+            fs::write(dest, b"changed")?;
+            Ok(())
+        });
+        assert!(bad.unwrap_err().to_string().contains("SHA-256 mismatch"));
+        assert!(!path.exists());
+        ensure_kernel(&path, &path, &kernel, true, |dest| {
+            fs::write(dest, b"trusted")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"trusted");
+        ensure_kernel(&path, &path, &kernel, true, |_| {
+            panic!("unexpected download")
+        })
+        .unwrap();
+        fs::write(&path, b"changed").unwrap();
+        let err = ensure_kernel(&path, &path, &kernel, true, |_| {
+            panic!("unexpected download")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Move it aside"));
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
+    }
+
+    #[test]
+    fn guest_kernel_trusts_only_existing_custom_files() {
+        let fixture = tempfile::tempdir().unwrap();
+        let kernel = fixture_artifact();
+        let default_path = fixture.path().join("vmlinux");
+        let custom = fixture.path().join("other");
+        let err = ensure_kernel(&custom, &default_path, &kernel, true, |dest| {
+            fs::write(dest, b"changed")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(!custom.exists());
+        fs::write(&custom, b"changed").unwrap();
+        ensure_kernel(&custom, &default_path, &kernel, true, |_| {
+            panic!("unexpected download")
+        })
+        .unwrap();
+        assert_eq!(fs::read(&custom).unwrap(), b"changed");
+        let directory = fixture.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        assert!(
+            ensure_kernel(&directory, &default_path, &kernel, true, |_| panic!(
+                "unexpected download"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn guest_artifact_rejects_symlinks_and_incorrect_sizes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("artifact");
+        let link = fixture.path().join("link");
+        fs::write(&path, b"trusted").unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let mut artifact = fixture_artifact();
+        assert!(artifact.verify(&link).is_err());
+        artifact.bytes += 1;
+        assert!(artifact.verify(&path).is_err());
+    }
+
+    #[test]
+    fn guest_rootfs_rejects_unpinned_cache_and_download_before_unpack() {
+        let fixture = tempfile::tempdir().unwrap();
+        let cache = fixture.path().join("rootfs-cache.squashfs");
+        let rootfs = fixture_artifact();
+        let bad_download = |dest: &Path| -> Result<()> {
+            fs::write(dest, b"changed")?;
             Ok(())
         };
-
-        let first = cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
-        let reused = cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
-        assert_eq!(first, reused);
-        assert_eq!(downloads.get(), 1);
-
-        // Keep the byte length unchanged so the checksum, not just metadata,
-        // must detect the corruption.
-        fs::write(&first, b"tampered fixture").unwrap();
-        cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
-        assert_eq!(downloads.get(), 2);
-        assert_eq!(fs::read(&first).unwrap(), b"squashfs fixture");
-
-        let (_, manifest_path) = rootfs_cache_paths(fixture.path());
-        fs::remove_file(&manifest_path).unwrap();
-        cached_rootfs(fixture.path(), "https://example.test/a", fetch).unwrap();
-        assert_eq!(downloads.get(), 3);
-
-        let other = cached_rootfs(fixture.path(), "https://example.test/b", fetch).unwrap();
-        assert_eq!(first, other);
-        assert_eq!(downloads.get(), 4);
-        let manifest: RootfsCacheManifest =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(manifest.source_url, "https://example.test/b");
-
-        let failed =
-            unpack_cached_rootfs(fixture.path(), "https://example.test/c", fetch, |_path| {
-                anyhow::bail!("invalid squashfs")
-            });
-        assert!(failed.unwrap_err().to_string().contains("invalid squashfs"));
-        assert!(!first.exists());
-        assert!(!manifest_path.exists());
-        assert_eq!(downloads.get(), 5);
-        cached_rootfs(fixture.path(), "https://example.test/c", fetch).unwrap();
-        assert_eq!(downloads.get(), 6);
-
-        for _ in 0..2 {
-            unpack_cached_rootfs(fixture.path(), "https://example.test/c", fetch, |path| {
-                assert_eq!(fs::read(path).unwrap(), b"squashfs fixture");
-                Ok(())
+        let reject = || {
+            let err = unpack_cached_rootfs(fixture.path(), &rootfs, bad_download, |_| {
+                panic!("unverified bytes reached unpack")
             })
-            .unwrap();
-        }
-        assert!(first.exists());
-        assert_eq!(downloads.get(), 6);
+            .unwrap_err();
+            assert!(err.to_string().contains("SHA-256 mismatch"));
+        };
+        reject();
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 0);
+
+        fs::write(&cache, b"olddata").unwrap();
+        let legacy = serde_json::json!({
+            "source_url": rootfs.url(),
+            "sha256": Sha256Hash::of(b"olddata"),
+        });
+        fs::write(fixture.path().join("rootfs-cache.json"), legacy.to_string()).unwrap();
+        reject();
+        assert_eq!(fs::read(&cache).unwrap(), b"olddata");
+
+        let fetch = |dest: &Path| -> Result<()> {
+            fs::write(dest, b"trusted")?;
+            Ok(())
+        };
+        let unpack = |path: &Path| -> Result<()> {
+            assert_eq!(fs::read(path)?, b"trusted");
+            Ok(())
+        };
+        unpack_cached_rootfs(fixture.path(), &rootfs, fetch, unpack).unwrap();
+        unpack_cached_rootfs(fixture.path(), &rootfs, |_| panic!("cache miss"), unpack).unwrap();
+        let failed = unpack_cached_rootfs(
+            fixture.path(),
+            &rootfs,
+            |_| panic!("cache miss"),
+            |_| anyhow::bail!("invalid squashfs"),
+        );
+        assert!(failed.unwrap_err().to_string().contains("invalid squashfs"));
+        assert!(!cache.exists());
+        unpack_cached_rootfs(fixture.path(), &rootfs, fetch, unpack).unwrap();
     }
 
     #[test]
@@ -4175,212 +4044,6 @@ mod tests {
             curl_exit_hint(Some(5)),
             "could not resolve the configured proxy"
         );
-    }
-
-    #[test]
-    fn ci_key_must_be_one_safe_object_under_the_queried_prefix() {
-        let prefix = "firecracker-ci/v1.16/x86_64/ubuntu-";
-        assert!(valid_ci_key(
-            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
-            prefix
-        ));
-        for key in [
-            "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
-            "firecracker-ci/v1.16/x86_64/ubuntu-../../escape.squashfs",
-            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs?x=1",
-            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs#fragment",
-        ] {
-            assert!(!valid_ci_key(key, prefix), "{key}");
-        }
-    }
-
-    #[test]
-    fn ci_asset_selection_discards_network_keys_outside_the_expected_object_name() {
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let (_, matches) = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |key| key.ends_with(".squashfs"),
-            |_| {
-                Ok(keys_with(&[
-                    "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
-                    "firecracker-ci/v1.16/x86_64/ubuntu-../../escape.squashfs",
-                    "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
-                ]))
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            matches,
-            ["firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs"]
-        );
-    }
-
-    #[test]
-    fn find_latest_ci_assets_returns_first_when_present() {
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let list = |prefix: &str| -> Result<Vec<String>> {
-            assert!(
-                prefix.starts_with("firecracker-ci/v1.16/"),
-                "expected to query v1.16 first, got {prefix}"
-            );
-            Ok(keys_with(&[
-                "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
-            ]))
-        };
-        let (version, matches) = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
-        )
-        .unwrap();
-        assert_eq!(version, start);
-        assert_eq!(matches.len(), 1);
-    }
-
-    #[test]
-    fn find_latest_ci_assets_falls_back_one_minor() {
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let list = |prefix: &str| -> Result<Vec<String>> {
-            if prefix.starts_with("firecracker-ci/v1.16/") {
-                Ok(Vec::new())
-            } else if prefix.starts_with("firecracker-ci/v1.15/") {
-                Ok(keys_with(&[
-                    "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
-                ]))
-            } else {
-                panic!("unexpected prefix: {prefix}")
-            }
-        };
-        let (version, matches) = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
-        )
-        .unwrap();
-        assert_eq!(
-            version,
-            FcVersion {
-                major: 1,
-                minor: 15
-            }
-        );
-        assert_eq!(matches.len(), 1);
-    }
-
-    #[test]
-    fn find_latest_ci_assets_filter_drops_non_matching_keys() {
-        // Bucket has objects but none match the filter — keep walking.
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let list = |prefix: &str| -> Result<Vec<String>> {
-            if prefix.starts_with("firecracker-ci/v1.16/") {
-                // Has files but none are .squashfs (e.g. only manifests/configs).
-                Ok(keys_with(&[
-                    "firecracker-ci/v1.16/x86_64/ubuntu-24.04.manifest",
-                ]))
-            } else if prefix.starts_with("firecracker-ci/v1.15/") {
-                Ok(keys_with(&[
-                    "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
-                ]))
-            } else {
-                panic!("unexpected prefix: {prefix}")
-            }
-        };
-        let (version, _) = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
-        )
-        .unwrap();
-        assert_eq!(version.minor, 15);
-    }
-
-    #[test]
-    fn find_latest_ci_assets_bails_when_all_empty() {
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let list = |_: &str| -> Result<Vec<String>> { Ok(Vec::new()) };
-        let err = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
-        )
-        .unwrap_err()
-        .to_string();
-        // Should mention each version it attempted, up to FC_CI_FALLBACK_MINORS.
-        for minor in (16 - i32::from(FC_CI_FALLBACK_MINORS) + 1)..=16 {
-            assert!(err.contains(&format!("v1.{minor}")), "{err}");
-        }
-    }
-
-    #[test]
-    fn find_latest_ci_assets_stops_at_minor_zero() {
-        use std::cell::RefCell;
-
-        // Don't underflow when start.minor < FC_CI_FALLBACK_MINORS.
-        let start = FcVersion { major: 1, minor: 2 };
-        let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
-        let err = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            |prefix: &str| -> Result<Vec<String>> {
-                seen.borrow_mut().push(prefix.to_string());
-                Ok(Vec::new())
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        let seen = seen.into_inner();
-        // We should have tried exactly minors 2, 1, 0 — three calls, not four.
-        assert_eq!(seen.len(), 3, "{seen:?}");
-        assert!(seen[0].contains("v1.2/"), "{}", seen[0]);
-        assert!(seen[1].contains("v1.1/"), "{}", seen[1]);
-        assert!(seen[2].contains("v1.0/"), "{}", seen[2]);
-        assert!(err.contains("v1.0"), "{err}");
-    }
-
-    #[test]
-    fn find_latest_ci_assets_propagates_lookup_error() {
-        let start = FcVersion {
-            major: 1,
-            minor: 16,
-        };
-        let list = |_: &str| -> Result<Vec<String>> { anyhow::bail!("network is on fire") };
-        let err = find_latest_ci_assets(
-            start,
-            Architecture::X86_64,
-            "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("network is on fire"), "{err}");
     }
 
     #[test]

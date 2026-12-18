@@ -48,6 +48,7 @@
 # vcpu_count = 2                # vCPUs per VM (override: --vcpus)
 # mem_size_mib = 4096           # Memory in MiB (override: --mem)
 # template_size_gib = 8         # Template disk in GiB (override: --template-size)
+# Linux setup trusts an existing kernel at a non-default path without verification.
 # kernel_path = "~/.coop/vmlinux"          # Linux/Firecracker only
 # boot_args = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
 

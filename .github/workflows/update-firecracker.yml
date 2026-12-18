@@ -1,0 +1,79 @@
+name: Update Firecracker pins
+
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-firecracker
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'trailofbits/coop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      proposal: ${{ steps.scan.outputs.proposal }}
+      cutoff: ${{ steps.scan.outputs.cutoff }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check release, archive and guest object ages before downloading
+        id: scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-firecracker.py >> "$GITHUB_OUTPUT"
+
+  propose:
+    needs: discover
+    if: needs.discover.outputs.proposal != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Apply validated values to the scanned revision
+        id: pins
+        env:
+          PROPOSAL: ${{ needs.discover.outputs.proposal }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/update-firecracker.py --apply >> "$GITHUB_OUTPUT"
+          git diff --check
+
+      - name: Open or refresh the draft
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          branch: automation/firecracker-pins
+          draft: always-true
+          add-paths: |
+            src/firecracker_install.rs
+            src/setup.rs
+            tests/integration.sh
+            config.example.toml
+            docs/backends.md
+            docs/configuration.md
+            docs/commands.md
+          commit-message: Update Firecracker and guest artifact pins
+          title: "Update Firecracker pins (${{ steps.pins.outputs.release }}, CI ${{ steps.pins.outputs.ci }})"
+          body: |
+            Propose [Firecracker ${{ steps.pins.outputs.release }}](https://github.com/firecracker-microvm/firecracker/releases/tag/${{ steps.pins.outputs.release }}) and its matching jailer for x86_64 and aarch64.
+            Guest files are `${{ steps.pins.outputs.kernel }}` and `${{ steps.pins.outputs.rootfs }}` from CI `${{ steps.pins.outputs.ci }}`.
+
+            Release publication, both archive uploads and updates, and all four guest objects passed the seven-day cutoff of `${{ needs.discover.outputs.cutoff }}`.
+            Review the digest changes independently. Check the kernel and resolver workarounds in the platform notes and guest configuration script.
+            Approve CI runs as needed and test Firecracker setup with cold and warm caches, boot and upgrade before merging.
