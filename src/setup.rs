@@ -2236,27 +2236,21 @@ fn fetch_kernel(cfg: &CoopConfig, skip_confirm: bool) -> Result<()> {
     let arch = Architecture::current()?;
     let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
-    eprintln!(
-        "  Looking for kernels in CI bucket (managed release: {})...",
-        start.ci_dirname()
-    );
+    eprintln!("  Looking for kernels in Firecracker CI bucket...");
 
-    let (ci_version, keys) = find_latest_ci_assets(
+    let (ci_source, kernel_key) = find_latest_ci_asset(
         start,
         arch,
         "vmlinux-",
-        |k| k.contains("vmlinux-") && !k.ends_with(".config"),
+        parse_ci_kernel_version,
+        s3_list_common_prefixes,
         s3_list_keys,
     )?;
 
-    let kernel_key = keys.into_iter().max().context("No kernel keys found")?;
     let kernel_url = format!("{S3_BUCKET}/{kernel_key}");
     let kernel_name = kernel_key.rsplit('/').next().unwrap_or("vmlinux");
 
-    eprintln!(
-        "  Found kernel: {kernel_name} (from {})",
-        ci_version.ci_dirname()
-    );
+    eprintln!("  Found kernel: {kernel_name} (from {ci_source})");
     eprintln!("  URL: {kernel_url}");
     eprintln!("  Output: {}", cfg.vm.kernel_path.display());
 
@@ -2300,37 +2294,229 @@ fn discover_ci_rootfs() -> Result<String> {
     let arch = Architecture::current()?;
     let start = FcVersion::parse(crate::firecracker_install::RELEASE)?;
 
-    eprintln!(
-        "  Looking for rootfs in CI bucket (managed release: {})...",
-        start.ci_dirname()
-    );
+    eprintln!("  Looking for rootfs in Firecracker CI bucket...");
 
-    let (ci_version, keys) = find_latest_ci_assets(
+    let (ci_source, rootfs_key) = find_latest_ci_asset(
         start,
         arch,
         "ubuntu-",
-        |k| k.ends_with(".squashfs"),
+        parse_ci_ubuntu_version,
+        s3_list_common_prefixes,
         s3_list_keys,
     )
     .context(
-        "Could not find a Firecracker CI rootfs in S3. CI assets lag a \
-         Firecracker release by days to weeks; retry later once the matching \
-         firecracker-ci/vX.Y/ directory is published.",
+        "Could not find a Firecracker CI rootfs in S3 under firecracker-ci/ \
+         dated build directories or legacy vX.Y directories.",
     )?;
 
-    let rootfs_key = keys.into_iter().max().context("No rootfs keys found")?;
-    eprintln!("  Found rootfs in {}", ci_version.ci_dirname());
+    eprintln!("  Found rootfs in {ci_source}");
     Ok(format!("{S3_BUCKET}/{rootfs_key}"))
 }
 
-/// Maximum number of older minor versions to try when the latest
-/// Firecracker release has no CI assets in S3.
-///
-/// CI assets typically lag a release by days to weeks (the GitHub release
-/// is cut before the Buildkite pipeline publishes the matching
-/// `firecracker-ci/vX.Y/` directory). Walking back too far risks pulling
-/// a rootfs/kernel built for a Firecracker that has diverged in API.
+/// Maximum number of recent dated CI build directories (`YYYYMMDD-<id>`) to
+/// check before falling back to legacy `vX.Y` directories.
+const FC_CI_FALLBACK_BUILDS: usize = 8;
+
+/// Maximum number of `ListObjectsV2` pages to follow when enumerating
+/// `firecracker-ci/` prefixes.
+const S3_MAX_LIST_PAGES: usize = 20;
+
+/// Maximum number of older legacy minor versions (`firecracker-ci/vX.Y/`) to
+/// try if no dated CI build directory contains matching assets.
 const FC_CI_FALLBACK_MINORS: u16 = 4;
+
+/// Validated dated Firecracker CI build directory under `firecracker-ci/`
+/// (e.g. `20261216-389b9d58e0cc-0`).
+///
+/// Upstream Firecracker switched its CI S3 bucket layout after `v1.15` from
+/// release-versioned `firecracker-ci/vX.Y/` directories to dated build
+/// snapshots `firecracker-ci/YYYYMMDD-<id>/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CiBuildDir(String);
+
+impl CiBuildDir {
+    /// Parse a validated dated CI build directory from an S3 `CommonPrefixes`
+    /// entry such as `firecracker-ci/20261216-389b9d58e0cc-0/`.
+    fn parse_s3_prefix(prefix: &str) -> Option<Self> {
+        let dir = prefix.strip_prefix("firecracker-ci/")?.strip_suffix('/')?;
+        let bytes = dir.as_bytes();
+        if bytes.len() < 10
+            || !bytes[..8].iter().all(u8::is_ascii_digit)
+            || bytes[8] != b'-'
+            || !bytes[9..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        Some(Self(dir.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn sort_key(&self) -> (&str, Option<u32>, &str) {
+        if let Some((head, tail)) = self.0.rsplit_once('-')
+            && head.len() > 8
+            && let Some(seq) = parse_ascii_u32(tail)
+        {
+            return (head, Some(seq), self.0.as_str());
+        }
+        (self.0.as_str(), None, self.0.as_str())
+    }
+}
+
+impl Ord for CiBuildDir {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for CiBuildDir {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for CiBuildDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Directory under `firecracker-ci/` where matching CI assets were located.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CiAssetSource {
+    /// Current Firecracker CI dated build directory (e.g. `20261216-389b9d58e0cc-0`).
+    Dated(CiBuildDir),
+    /// Legacy Firecracker CI release directory (e.g. `v1.15`).
+    LegacyVersion(FcVersion),
+}
+
+impl fmt::Display for CiAssetSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dated(dir) => f.write_str(dir.as_str()),
+            Self::LegacyVersion(version) => write!(f, "{}", version.ci_dirname()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct S3PrefixPage {
+    prefixes: Vec<String>,
+    next_continuation_token: Option<String>,
+}
+
+/// Parse `<CommonPrefixes><Prefix>...</Prefix></CommonPrefixes>` and pagination
+/// metadata from an S3 `ListObjectsV2` XML response.
+fn parse_s3_prefix_page(xml: &str) -> Result<S3PrefixPage> {
+    let prefixes = xml
+        .split("<CommonPrefixes>")
+        .skip(1)
+        .filter_map(|block| {
+            let inside = block.split("</CommonPrefixes>").next()?;
+            let after_open = inside.split("<Prefix>").nth(1)?;
+            after_open.split("</Prefix>").next()
+        })
+        .map(str::to_owned)
+        .collect();
+
+    let is_truncated = xml_tag_text(xml, "IsTruncated") == Some("true");
+    let next_continuation_token = if is_truncated {
+        let token = xml_tag_text(xml, "NextContinuationToken")
+            .filter(|t| !t.is_empty())
+            .context("S3 listing was truncated without a NextContinuationToken")?;
+        Some(unescape_xml_entities(token))
+    } else {
+        None
+    };
+
+    Ok(S3PrefixPage {
+        prefixes,
+        next_continuation_token,
+    })
+}
+
+fn xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let after = xml.split(&open).nth(1)?;
+    after.split(&close).next()
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Enumerate S3 `CommonPrefixes` under `prefix` using `delimiter=/`, following
+/// `NextContinuationToken` up to [`S3_MAX_LIST_PAGES`].
+fn s3_list_common_prefixes_with(
+    prefix: &str,
+    mut fetch_page: impl FnMut(&str) -> Result<String>,
+) -> Result<Vec<String>> {
+    let mut all_prefixes = Vec::new();
+    let mut continuation_token: Option<String> = None;
+
+    for _ in 0..S3_MAX_LIST_PAGES {
+        let mut list_url = format!("{S3_BUCKET}/?prefix={prefix}&delimiter=/&list-type=2");
+        if let Some(token) = &continuation_token {
+            list_url.push_str("&continuation-token=");
+            list_url.push_str(
+                &percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string(),
+            );
+        }
+        let body = fetch_page(&list_url)?;
+        let page = parse_s3_prefix_page(&body)?;
+        all_prefixes.extend(page.prefixes);
+        match page.next_continuation_token {
+            Some(token) => continuation_token = Some(token),
+            None => return Ok(all_prefixes),
+        }
+    }
+
+    bail!("S3 listing under {prefix} remained truncated after {S3_MAX_LIST_PAGES} pages");
+}
+
+fn s3_list_common_prefixes(prefix: &str) -> Result<Vec<String>> {
+    s3_list_common_prefixes_with(prefix, |list_url| {
+        let output = curl_output(
+            &SetupTool::Curl.command()?.args(["-sf", list_url]),
+            Duration::from_secs(60),
+            1024 * 1024,
+        )
+        .with_context(|| format!("Failed to list S3 prefixes under {prefix}"))?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+}
 
 /// List S3 keys under a given prefix in the Firecracker CI bucket.
 ///
@@ -2354,26 +2540,106 @@ fn s3_list_keys(prefix: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Walk back minor versions from `start` until a CI bucket with matching
-/// assets is found, returning the version used and the matching keys.
+fn parse_ascii_u32(segment: &str) -> Option<u32> {
+    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    segment.parse::<u32>().ok()
+}
+
+/// Parse a Firecracker CI kernel version (`MAJOR.MINOR.PATCH`) from a key under
+/// `.../<arch>/vmlinux-`.
 ///
-/// CI assets for the latest Firecracker release can lag the GitHub
-/// release by days. Rather than failing setup when that happens, fall
-/// back to the next older minor (still within the same major). The
-/// first version whose listing contains at least one key matching
-/// `filter` is returned. A WARN is logged whenever a fallback is used
-/// so the user knows the CI bucket is behind.
+/// Requiring three numeric components excludes `.config`, `-no-acpi`, and
+/// debug artifacts by construction and allows numeric version selection.
+fn parse_ci_kernel_version(key: &str, prefix: &str) -> Option<(u32, u32, u32)> {
+    let suffix = key.strip_prefix(prefix)?;
+    let mut parts = suffix.split('.');
+    let major = parse_ascii_u32(parts.next()?)?;
+    let minor = parse_ascii_u32(parts.next()?)?;
+    let patch = parse_ascii_u32(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Parse a Firecracker CI Ubuntu rootfs version (`MAJOR.MINOR` or
+/// `MAJOR.MINOR.PATCH`) from a `.squashfs` key under `.../<arch>/ubuntu-`.
+fn parse_ci_ubuntu_version(key: &str, prefix: &str) -> Option<(u32, u32, u32)> {
+    let version = key.strip_prefix(prefix)?.strip_suffix(".squashfs")?;
+    let mut parts = version.split('.');
+    let major = parse_ascii_u32(parts.next()?)?;
+    let minor = parse_ascii_u32(parts.next()?)?;
+    let patch = match parts.next() {
+        Some(segment) => parse_ascii_u32(segment)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Find the latest matching Firecracker CI asset for `arch`.
 ///
-/// `list_keys` is injected so unit tests can exercise the walk without
-/// touching the network.
-fn find_latest_ci_assets(
+/// Searches current dated CI build directories (`firecracker-ci/YYYYMMDD-<id>/`)
+/// newest-first up to [`FC_CI_FALLBACK_BUILDS`], then falls back to legacy
+/// release-versioned directories (`firecracker-ci/vX.Y/`) walking back up to
+/// [`FC_CI_FALLBACK_MINORS`] minor versions from `start`.
+///
+/// Within the first directory containing matching keys, selects the key with the
+/// highest parsed rank from `parse_key`.
+///
+/// `list_prefixes` and `list_keys` are injected so unit tests can exercise both
+/// layouts without touching the network.
+fn find_latest_ci_asset<K: Ord>(
     start: FcVersion,
     arch: Architecture,
     prefix_suffix: &str,
-    filter: impl Fn(&str) -> bool,
-    list_keys: impl Fn(&str) -> Result<Vec<String>>,
-) -> Result<(FcVersion, Vec<String>)> {
-    let mut tried = Vec::with_capacity(usize::from(FC_CI_FALLBACK_MINORS));
+    mut parse_key: impl FnMut(&str, &str) -> Option<K>,
+    list_prefixes: impl FnOnce(&str) -> Result<Vec<String>>,
+    mut list_keys: impl FnMut(&str) -> Result<Vec<String>>,
+) -> Result<(CiAssetSource, String)> {
+    let dated_dirs: BTreeSet<CiBuildDir> = list_prefixes("firecracker-ci/")?
+        .into_iter()
+        .filter_map(|prefix| CiBuildDir::parse_s3_prefix(&prefix))
+        .collect();
+
+    let mut tried = Vec::new();
+    let mut latest_dated_name: Option<String> = None;
+
+    for (index, dir) in dated_dirs
+        .into_iter()
+        .rev()
+        .take(FC_CI_FALLBACK_BUILDS)
+        .enumerate()
+    {
+        if index == 0 {
+            latest_dated_name = Some(dir.as_str().to_owned());
+        }
+        let prefix = format!("firecracker-ci/{dir}/{arch}/{prefix_suffix}");
+        if let Some(key) = select_best_ci_key(list_keys(&prefix)?, &prefix, &mut parse_key) {
+            if let Some(latest) = &latest_dated_name
+                && index > 0
+            {
+                tracing::warn!(
+                    latest = %latest,
+                    using = %dir,
+                    "Latest Firecracker CI build has no '{prefix_suffix}' assets; \
+                     falling back to {dir}"
+                );
+                eprintln!(
+                    "  Warning: latest CI build {latest} has no '{prefix_suffix}' assets \
+                     — using {dir} instead"
+                );
+            }
+            return Ok((CiAssetSource::Dated(dir), key));
+        }
+        tried.push(dir.as_str().to_owned());
+    }
+
+    let tried_dated = !tried.is_empty();
     for back in 0..FC_CI_FALLBACK_MINORS {
         let Some(minor) = start.minor.checked_sub(back) else {
             break;
@@ -2384,12 +2650,18 @@ fn find_latest_ci_assets(
         };
         let ci_dir = candidate.ci_dirname();
         let prefix = format!("firecracker-ci/{ci_dir}/{arch}/{prefix_suffix}");
-        let matches: Vec<String> = list_keys(&prefix)?
-            .into_iter()
-            .filter(|k| valid_ci_key(k, &prefix) && filter(k))
-            .collect();
-        if !matches.is_empty() {
-            if back > 0 {
+        if let Some(key) = select_best_ci_key(list_keys(&prefix)?, &prefix, &mut parse_key) {
+            if tried_dated {
+                tracing::warn!(
+                    using = %ci_dir,
+                    "No recent dated Firecracker CI builds had '{prefix_suffix}' assets; \
+                     falling back to legacy {ci_dir}"
+                );
+                eprintln!(
+                    "  Warning: no recent dated CI builds had '{prefix_suffix}' assets \
+                     — using legacy {ci_dir} instead"
+                );
+            } else if back > 0 {
                 tracing::warn!(
                     latest = %start.ci_dirname(),
                     using = %ci_dir,
@@ -2402,15 +2674,30 @@ fn find_latest_ci_assets(
                     start.ci_dirname()
                 );
             }
-            return Ok((candidate, matches));
+            return Ok((CiAssetSource::LegacyVersion(candidate), key));
         }
         tried.push(ci_dir);
     }
+
     bail!(
         "No Firecracker CI assets matching '{prefix_suffix}' found for {arch} \
          in any of: {}",
         tried.join(", ")
     );
+}
+
+fn select_best_ci_key<K: Ord>(
+    keys: Vec<String>,
+    prefix: &str,
+    parse_key: &mut impl FnMut(&str, &str) -> Option<K>,
+) -> Option<String> {
+    keys.into_iter()
+        .filter(|key| valid_ci_key(key, prefix))
+        .filter_map(|key| parse_key(&key, prefix).map(|rank| (rank, key)))
+        .max_by(|(rank_a, key_a), (rank_b, key_b)| {
+            rank_a.cmp(rank_b).then_with(|| key_a.cmp(key_b))
+        })
+        .map(|(_, key)| key)
 }
 
 /// S3 keys become URL paths. CI assets use one flat object name below the
@@ -4195,16 +4482,291 @@ mod tests {
     }
 
     #[test]
+    fn ci_build_dir_parses_only_safe_dated_prefixes() {
+        assert_eq!(
+            CiBuildDir::parse_s3_prefix("firecracker-ci/20261216-389b9d58e0cc-0/")
+                .as_ref()
+                .map(CiBuildDir::as_str),
+            Some("20261216-389b9d58e0cc-0")
+        );
+        assert_eq!(
+            CiBuildDir::parse_s3_prefix("firecracker-ci/20260107-abc_1/")
+                .as_ref()
+                .map(CiBuildDir::as_str),
+            Some("20260107-abc_1")
+        );
+        for prefix in [
+            "firecracker-ci/",
+            "firecracker-ci/4360-tmp-artifacts/",
+            "firecracker-ci/v1.15/",
+            "firecracker-ci/20261216-/",
+            "firecracker-ci/20261216-389b9d58e0cc-0",
+            "other/20261216-389b9d58e0cc-0/",
+            "firecracker-ci/20261216-../escape/",
+            "firecracker-ci/20261216-abc?x=1/",
+            "firecracker-ci/20261216-abc#frag/",
+            "firecracker-ci/20261216-abc/nested/",
+            "firecracker-ci/20261216-abc.0/",
+        ] {
+            assert_eq!(CiBuildDir::parse_s3_prefix(prefix), None, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn ci_build_dir_orders_chronologically_and_by_numeric_sequence() {
+        let older = CiBuildDir::parse_s3_prefix("firecracker-ci/20261209-zzzz-0/").unwrap();
+        let newer = CiBuildDir::parse_s3_prefix("firecracker-ci/20261216-0000-0/").unwrap();
+        assert!(newer > older);
+
+        let seq2 = CiBuildDir::parse_s3_prefix("firecracker-ci/20261216-abcd-2/").unwrap();
+        let seq10 = CiBuildDir::parse_s3_prefix("firecracker-ci/20261216-abcd-10/").unwrap();
+        assert!(seq10 > seq2);
+    }
+
+    #[test]
+    fn parse_s3_prefix_page_extracts_common_prefixes_and_pagination() {
+        let xml = concat!(
+            "<ListBucketResult>",
+            "<Prefix>firecracker-ci/</Prefix>",
+            "<IsTruncated>true</IsTruncated>",
+            "<NextContinuationToken>tok+1/2=a&amp;b&amp;lt;c</NextContinuationToken>",
+            "<CommonPrefixes><Prefix>firecracker-ci/20261209-aaa-0/</Prefix></CommonPrefixes>",
+            "<CommonPrefixes><Prefix>firecracker-ci/20261216-bbb-0/</Prefix></CommonPrefixes>",
+            "</ListBucketResult>"
+        );
+        let page = parse_s3_prefix_page(xml).unwrap();
+        assert_eq!(
+            page.prefixes,
+            [
+                "firecracker-ci/20261209-aaa-0/",
+                "firecracker-ci/20261216-bbb-0/",
+            ]
+        );
+        assert_eq!(
+            page.next_continuation_token.as_deref(),
+            Some("tok+1/2=a&b&lt;c")
+        );
+
+        let truncated_without_token =
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>";
+        assert!(parse_s3_prefix_page(truncated_without_token).is_err());
+
+        let final_page = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+        assert_eq!(
+            parse_s3_prefix_page(final_page).unwrap(),
+            S3PrefixPage {
+                prefixes: Vec::new(),
+                next_continuation_token: None,
+            }
+        );
+    }
+
+    #[test]
+    fn s3_list_common_prefixes_follows_encoded_continuation_and_bounds_pages() {
+        let mut urls = Vec::new();
+        let prefixes = s3_list_common_prefixes_with("firecracker-ci/", |url| {
+            urls.push(url.to_owned());
+            if urls.len() == 1 {
+                Ok(concat!(
+                    "<ListBucketResult>",
+                    "<IsTruncated>true</IsTruncated>",
+                    "<NextContinuationToken>a+b/c==</NextContinuationToken>",
+                    "<CommonPrefixes><Prefix>firecracker-ci/20260107-aaa-0/</Prefix></CommonPrefixes>",
+                    "</ListBucketResult>"
+                )
+                .to_owned())
+            } else {
+                Ok(concat!(
+                    "<ListBucketResult>",
+                    "<IsTruncated>false</IsTruncated>",
+                    "<CommonPrefixes><Prefix>firecracker-ci/20261216-bbb-0/</Prefix></CommonPrefixes>",
+                    "</ListBucketResult>"
+                )
+                .to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            prefixes,
+            [
+                "firecracker-ci/20260107-aaa-0/",
+                "firecracker-ci/20261216-bbb-0/",
+            ]
+        );
+        assert_eq!(urls.len(), 2);
+        assert!(
+            urls[1].ends_with("&continuation-token=a%2Bb%2Fc%3D%3D"),
+            "{}",
+            urls[1]
+        );
+
+        let err = s3_list_common_prefixes_with("firecracker-ci/", |_| {
+            Ok(concat!(
+                "<ListBucketResult>",
+                "<IsTruncated>true</IsTruncated>",
+                "<NextContinuationToken>loop</NextContinuationToken>",
+                "</ListBucketResult>"
+            )
+            .to_owned())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("remained truncated"), "{err}");
+    }
+
+    #[test]
+    fn ci_kernel_and_ubuntu_parsers_reject_non_assets_and_rank_numerically() {
+        let kernel_prefix = "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-";
+        assert_eq!(
+            parse_ci_kernel_version(&format!("{kernel_prefix}6.18.65"), kernel_prefix),
+            Some((6, 18, 65))
+        );
+        assert!(
+            parse_ci_kernel_version(&format!("{kernel_prefix}6.18.65"), kernel_prefix)
+                > parse_ci_kernel_version(&format!("{kernel_prefix}6.9.99"), kernel_prefix)
+        );
+        assert!(
+            parse_ci_kernel_version(&format!("{kernel_prefix}6.1.188"), kernel_prefix)
+                > parse_ci_kernel_version(&format!("{kernel_prefix}6.1.99"), kernel_prefix)
+        );
+        for bad in [
+            format!("{kernel_prefix}5.10.271-no-acpi"),
+            format!("{kernel_prefix}6.18.65.config"),
+            format!("{kernel_prefix}6.18.65.debug.gz"),
+            format!("{kernel_prefix}6.18"),
+            format!("{kernel_prefix}+6.18.65"),
+        ] {
+            assert_eq!(parse_ci_kernel_version(&bad, kernel_prefix), None, "{bad}");
+        }
+
+        let ubuntu_prefix = "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/ubuntu-";
+        assert_eq!(
+            parse_ci_ubuntu_version(&format!("{ubuntu_prefix}24.04.squashfs"), ubuntu_prefix),
+            Some((24, 4, 0))
+        );
+        assert!(
+            parse_ci_ubuntu_version(&format!("{ubuntu_prefix}26.04.squashfs"), ubuntu_prefix)
+                > parse_ci_ubuntu_version(
+                    &format!("{ubuntu_prefix}24.04.1.squashfs"),
+                    ubuntu_prefix
+                )
+        );
+        assert!(
+            parse_ci_ubuntu_version(&format!("{ubuntu_prefix}24.04.squashfs"), ubuntu_prefix)
+                > parse_ci_ubuntu_version(&format!("{ubuntu_prefix}9.10.squashfs"), ubuntu_prefix)
+        );
+        for bad in [
+            format!("{ubuntu_prefix}24.04.manifest"),
+            format!("{ubuntu_prefix}24.04.ext4"),
+            format!("{ubuntu_prefix}24.04-custom.squashfs"),
+        ] {
+            assert_eq!(parse_ci_ubuntu_version(&bad, ubuntu_prefix), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn find_latest_ci_asset_prefers_newest_dated_build_and_ranks_versions() {
+        let start = FcVersion {
+            major: 1,
+            minor: 19,
+        };
+        let (source, key) = find_latest_ci_asset(
+            start,
+            Architecture::X86_64,
+            "vmlinux-",
+            parse_ci_kernel_version,
+            |prefix| {
+                assert_eq!(prefix, "firecracker-ci/");
+                Ok(keys_with(&[
+                    "firecracker-ci/4360-tmp-artifacts/",
+                    "firecracker-ci/20261209-90f750c9a2cf-0/",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/",
+                    "firecracker-ci/v1.15/",
+                ]))
+            },
+            |prefix| {
+                assert_eq!(
+                    prefix,
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-"
+                );
+                Ok(keys_with(&[
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-5.10.271",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-5.10.271-no-acpi",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.9.99",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.18.65",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.18.65.config",
+                ]))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            source,
+            CiAssetSource::Dated(
+                CiBuildDir::parse_s3_prefix("firecracker-ci/20261216-389b9d58e0cc-0/").unwrap()
+            )
+        );
+        assert_eq!(
+            key,
+            "firecracker-ci/20261216-389b9d58e0cc-0/x86_64/vmlinux-6.18.65"
+        );
+    }
+
+    #[test]
+    fn find_latest_ci_asset_falls_back_to_earlier_dated_build_when_newest_incomplete() {
+        let start = FcVersion {
+            major: 1,
+            minor: 19,
+        };
+        let (source, key) = find_latest_ci_asset(
+            start,
+            Architecture::Aarch64,
+            "ubuntu-",
+            parse_ci_ubuntu_version,
+            |_| {
+                Ok(keys_with(&[
+                    "firecracker-ci/20261209-90f750c9a2cf-0/",
+                    "firecracker-ci/20261216-389b9d58e0cc-0/",
+                ]))
+            },
+            |prefix| {
+                if prefix.starts_with("firecracker-ci/20261216-389b9d58e0cc-0/") {
+                    Ok(keys_with(&[
+                        "firecracker-ci/20261216-389b9d58e0cc-0/aarch64/ubuntu-24.04.manifest",
+                    ]))
+                } else if prefix.starts_with("firecracker-ci/20261209-90f750c9a2cf-0/") {
+                    Ok(keys_with(&[
+                        "firecracker-ci/20261209-90f750c9a2cf-0/aarch64/ubuntu-24.04.squashfs",
+                    ]))
+                } else {
+                    panic!("unexpected prefix: {prefix}")
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            source,
+            CiAssetSource::Dated(
+                CiBuildDir::parse_s3_prefix("firecracker-ci/20261209-90f750c9a2cf-0/").unwrap()
+            )
+        );
+        assert_eq!(
+            key,
+            "firecracker-ci/20261209-90f750c9a2cf-0/aarch64/ubuntu-24.04.squashfs"
+        );
+    }
+
+    #[test]
     fn ci_asset_selection_discards_network_keys_outside_the_expected_object_name() {
         let start = FcVersion {
             major: 1,
             minor: 16,
         };
-        let (_, matches) = find_latest_ci_assets(
+        let (_, selected) = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |key| key.ends_with(".squashfs"),
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
             |_| {
                 Ok(keys_with(&[
                     "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
@@ -4215,8 +4777,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            matches,
-            ["firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs"]
+            selected,
+            "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs"
         );
     }
 
@@ -4235,16 +4797,17 @@ mod tests {
                 "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs",
             ]))
         };
-        let (version, matches) = find_latest_ci_assets(
+        let (source, key) = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
             list,
         )
         .unwrap();
-        assert_eq!(version, start);
-        assert_eq!(matches.len(), 1);
+        assert_eq!(source, CiAssetSource::LegacyVersion(start));
+        assert_eq!(key, "firecracker-ci/v1.16/x86_64/ubuntu-24.04.squashfs");
     }
 
     #[test]
@@ -4264,27 +4827,28 @@ mod tests {
                 panic!("unexpected prefix: {prefix}")
             }
         };
-        let (version, matches) = find_latest_ci_assets(
+        let (source, key) = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
             list,
         )
         .unwrap();
         assert_eq!(
-            version,
-            FcVersion {
+            source,
+            CiAssetSource::LegacyVersion(FcVersion {
                 major: 1,
                 minor: 15
-            }
+            })
         );
-        assert_eq!(matches.len(), 1);
+        assert_eq!(key, "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs");
     }
 
     #[test]
     fn find_latest_ci_assets_filter_drops_non_matching_keys() {
-        // Bucket has objects but none match the filter — keep walking.
+        // Bucket has objects but none match the parser — keep walking.
         let start = FcVersion {
             major: 1,
             minor: 16,
@@ -4303,15 +4867,22 @@ mod tests {
                 panic!("unexpected prefix: {prefix}")
             }
         };
-        let (version, _) = find_latest_ci_assets(
+        let (source, _) = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
             list,
         )
         .unwrap();
-        assert_eq!(version.minor, 15);
+        assert_eq!(
+            source,
+            CiAssetSource::LegacyVersion(FcVersion {
+                major: 1,
+                minor: 15
+            })
+        );
     }
 
     #[test]
@@ -4320,17 +4891,18 @@ mod tests {
             major: 1,
             minor: 16,
         };
-        let list = |_: &str| -> Result<Vec<String>> { Ok(Vec::new()) };
-        let err = find_latest_ci_assets(
+        let err = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
+            parse_ci_ubuntu_version,
+            |_| Ok(keys_with(&["firecracker-ci/20261216-389b9d58e0cc-0/"])),
+            |_| Ok(Vec::new()),
         )
         .unwrap_err()
         .to_string();
-        // Should mention each version it attempted, up to FC_CI_FALLBACK_MINORS.
+        assert!(err.contains("20261216-389b9d58e0cc-0"), "{err}");
+        // Should mention each legacy version it attempted, up to FC_CI_FALLBACK_MINORS.
         for minor in (16 - i32::from(FC_CI_FALLBACK_MINORS) + 1)..=16 {
             assert!(err.contains(&format!("v1.{minor}")), "{err}");
         }
@@ -4338,24 +4910,22 @@ mod tests {
 
     #[test]
     fn find_latest_ci_assets_stops_at_minor_zero() {
-        use std::cell::RefCell;
-
         // Don't underflow when start.minor < FC_CI_FALLBACK_MINORS.
         let start = FcVersion { major: 1, minor: 2 };
-        let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
-        let err = find_latest_ci_assets(
+        let mut seen = Vec::new();
+        let err = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
             |prefix: &str| -> Result<Vec<String>> {
-                seen.borrow_mut().push(prefix.to_string());
+                seen.push(prefix.to_string());
                 Ok(Vec::new())
             },
         )
         .unwrap_err()
         .to_string();
-        let seen = seen.into_inner();
         // We should have tried exactly minors 2, 1, 0 — three calls, not four.
         assert_eq!(seen.len(), 3, "{seen:?}");
         assert!(seen[0].contains("v1.2/"), "{}", seen[0]);
@@ -4365,22 +4935,125 @@ mod tests {
     }
 
     #[test]
-    fn find_latest_ci_assets_propagates_lookup_error() {
+    fn find_latest_ci_assets_propagates_lookup_errors() {
         let start = FcVersion {
             major: 1,
             minor: 16,
         };
-        let list = |_: &str| -> Result<Vec<String>> { anyhow::bail!("network is on fire") };
-        let err = find_latest_ci_assets(
+        let prefix_err = find_latest_ci_asset(
             start,
             Architecture::X86_64,
             "ubuntu-",
-            |k| k.ends_with(".squashfs"),
-            list,
+            parse_ci_ubuntu_version,
+            |_| anyhow::bail!("prefix listing failed"),
+            |_| Ok(Vec::new()),
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("network is on fire"), "{err}");
+        assert!(prefix_err.contains("prefix listing failed"), "{prefix_err}");
+
+        let key_err = find_latest_ci_asset(
+            start,
+            Architecture::X86_64,
+            "ubuntu-",
+            parse_ci_ubuntu_version,
+            |_| Ok(Vec::new()),
+            |_| anyhow::bail!("network is on fire"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(key_err.contains("network is on fire"), "{key_err}");
+    }
+
+    #[test]
+    fn find_latest_ci_asset_caps_dated_fallback_and_falls_back_to_legacy() {
+        let start = FcVersion {
+            major: 1,
+            minor: 15,
+        };
+        let prefixes: Vec<String> = (1..=(FC_CI_FALLBACK_BUILDS + 3))
+            .map(|day| format!("firecracker-ci/202612{day:02}-aaaa-0/"))
+            .collect();
+        let mut queried = Vec::new();
+        let (source, key) = find_latest_ci_asset(
+            start,
+            Architecture::X86_64,
+            "ubuntu-",
+            parse_ci_ubuntu_version,
+            |_| Ok(prefixes),
+            |prefix| {
+                queried.push(prefix.to_owned());
+                if prefix.starts_with("firecracker-ci/v1.15/") {
+                    Ok(keys_with(&[
+                        "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs",
+                    ]))
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(source, CiAssetSource::LegacyVersion(start));
+        assert_eq!(key, "firecracker-ci/v1.15/x86_64/ubuntu-24.04.squashfs");
+        // Queried exactly FC_CI_FALLBACK_BUILDS newest dated directories, then v1.15.
+        assert_eq!(queried.len(), FC_CI_FALLBACK_BUILDS + 1, "{queried:?}");
+        assert!(queried[0].contains("20261211-aaaa-0"), "{}", queried[0]);
+        assert!(
+            queried[FC_CI_FALLBACK_BUILDS - 1].contains("20261204-aaaa-0"),
+            "{}",
+            queried[FC_CI_FALLBACK_BUILDS - 1]
+        );
+        assert!(
+            queried[FC_CI_FALLBACK_BUILDS].contains("firecracker-ci/v1.15/"),
+            "{}",
+            queried[FC_CI_FALLBACK_BUILDS]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires network access to Firecracker CI S3 bucket"]
+    fn live_s3_discovery_finds_dated_kernel_and_rootfs() {
+        let start = FcVersion {
+            major: 1,
+            minor: 19,
+        };
+        for arch in [Architecture::X86_64, Architecture::Aarch64] {
+            let (kernel_source, kernel_key) = find_latest_ci_asset(
+                start,
+                arch,
+                "vmlinux-",
+                parse_ci_kernel_version,
+                s3_list_common_prefixes,
+                s3_list_keys,
+            )
+            .unwrap();
+            assert!(
+                matches!(kernel_source, CiAssetSource::Dated(_)),
+                "expected dated CI kernel source for {arch}, got {kernel_source:?}"
+            );
+            assert!(
+                kernel_key.contains("/vmlinux-"),
+                "unexpected kernel key for {arch}: {kernel_key}"
+            );
+
+            let (rootfs_source, rootfs_key) = find_latest_ci_asset(
+                start,
+                arch,
+                "ubuntu-",
+                parse_ci_ubuntu_version,
+                s3_list_common_prefixes,
+                s3_list_keys,
+            )
+            .unwrap();
+            assert!(
+                matches!(rootfs_source, CiAssetSource::Dated(_)),
+                "expected dated CI rootfs source for {arch}, got {rootfs_source:?}"
+            );
+            assert!(
+                rootfs_key.ends_with(".squashfs"),
+                "unexpected rootfs key for {arch}: {rootfs_key}"
+            );
+        }
     }
 
     #[test]
