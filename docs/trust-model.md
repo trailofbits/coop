@@ -194,6 +194,11 @@ origins runtime-selectable. See [architecture](ARCHITECTURE.md#coop-update).
 
 ## Documented, accepted trade-offs
 
+- Firecracker setup checks downloaded kernels and base filesystems against
+  [compiled pins](backends.md#firecracker-guest-artifact-pins) before publication
+  or privileged extraction. This trusts the initial pin review and private host
+  storage. A pre-existing custom kernel is a trusted host override. Setup does
+  not authenticate previously built templates or committed images.
 - Native agent installers are trusted build inputs. Firecracker provisioning
   runs them in a host-side chroot, which is not VM isolation; Lima provisioning
   and live updates run inside a VM.
