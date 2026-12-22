@@ -105,10 +105,13 @@ Creation options such as `--vcpus`, `--mem`, `--disk`, `--image`,
 `--profile`, `--extra-mount`, `--git-repo`, and `--exclude-git` apply only
 when `up` creates a new instance. `coop up --profile <list>`
 derives an image name from the sorted profile list, runs the same stale-image
-check as `coop setup`, and builds or rebuilds that image if needed. Explicit
-named images are unchanged: use `coop setup --image <name> --profile ...`
-followed by `coop up --image <name>` when you want to choose the image name
-yourself. To grow the disk or change memory or vCPUs on a stopped instance,
+check as `coop setup`, and builds or rebuilds that image if needed.
+**A rebuild replaces any checkpoint with the same name.** Keep
+[checkpoint names distinct from profile names](images-and-profiles.md#build-on-demand-from-up).
+Use `coop setup --image <name> --profile ...` followed by
+`coop up --image <name>` to choose a separate name.
+
+To grow the disk or change memory or vCPUs on a stopped instance,
 use [`coop resize`](#resize). A different project transport or set of extra
 mounts requires a new instance. Runtime startup options such as
 `--forward-port`, `--post-start`, and `--env` can be used when `up` creates or
@@ -905,6 +908,10 @@ coop resize my-project --mem 4096 --start
 Save a stopped instance's filesystem as a reusable image, like `docker container commit`. The committed image is an ordinary coop image: `coop images` lists it and `coop up --image <name>` launches new instances from it. The instance must be stopped first so the filesystem is consistent.
 On Firecracker, pending disk growth blocks commit until a successful start
 completes it.
+
+Choose a checkpoint name you will not use for `setup` or profile builds.
+The `--force` check applies to `commit`. It does not prevent a later
+`coop up --profile` from rebuilding a stale image with the same name.
 
 ```
 coop commit [NAME] --image <name> [FLAGS]
