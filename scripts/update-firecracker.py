@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tarfile
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
@@ -22,11 +23,15 @@ RELEASES = "repos/firecracker-microvm/firecracker/releases"
 BUCKET = "https://s3.amazonaws.com/spec.ccfc.min/"
 WEEK = timedelta(days=7)
 MIB = 1024 * 1024
+MAX_LIST_PAGES = 20
+MAX_DATED_CI_CANDIDATES = 16
 NUMBER = r"(?:0|[1-9][0-9]{0,5})"
 TRIPLE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
+DATED_CI = r"[0-9]{8}-[0-9a-f]{7,40}-[0-9]{1,5}"
+LEGACY_CI = rf"v{NUMBER}\.{NUMBER}"
 PATTERNS = {
     "release": rf"v{TRIPLE}",
-    "ci": rf"v{NUMBER}\.{NUMBER}",
+    "ci": rf"(?:{DATED_CI}|{LEGACY_CI})",
     "kernel": rf"vmlinux-{TRIPLE}",
     "rootfs": r"ubuntu-[0-9]{2}\.(?:04|10)\.squashfs",
 }
@@ -36,6 +41,16 @@ DIGEST = r"[0-9a-f]{64}"
 
 def version(name):
     return tuple(map(int, re.findall("[0-9]+", name)))
+
+
+def ci_key(name):
+    """Order legacy vX.Y directories below dated YYYYMMDD-<sha>-<seq> snapshots."""
+    if re.fullmatch(LEGACY_CI, name):
+        return (0, *version(name))
+    if re.fullmatch(DATED_CI, name):
+        date, commit, seq = name.split("-")
+        return (1, int(date), commit, int(seq))
+    raise ValueError(f"Invalid CI directory: {name}")
 
 
 def timestamp(value):
@@ -104,6 +119,34 @@ def component_hashes(archive, tag, arch):
             with tar.extractfile(members[0]) as file:
                 hashes[key] = hashlib.sha256(file.read()).hexdigest()
     return hashes
+
+
+def list_dated_ci():
+    """Return dated firecracker-ci/YYYYMMDD-<sha>-<seq> directories, newest first."""
+    directories = set()
+    token = None
+    for _ in range(MAX_LIST_PAGES):
+        params = {"list-type": "2", "prefix": "firecracker-ci/", "delimiter": "/"}
+        if token is not None:
+            params["continuation-token"] = token
+        with urlopen(f"{BUCKET}?{urlencode(params)}", timeout=30) as response:
+            listing = ET.fromstring(response.read(4 * MIB))
+        for item in listing.findall("{*}CommonPrefixes"):
+            prefix = item.findtext("{*}Prefix") or ""
+            if not prefix.startswith("firecracker-ci/") or not prefix.endswith("/"):
+                continue
+            name = prefix[len("firecracker-ci/") : -1]
+            if re.fullmatch(DATED_CI, name):
+                directories.add(name)
+        truncated = listing.findtext("{*}IsTruncated")
+        if truncated == "false":
+            return sorted(directories, key=ci_key, reverse=True)
+        if truncated != "true":
+            raise ValueError("Invalid S3 truncation flag")
+        token = listing.findtext("{*}NextContinuationToken")
+        if not token:
+            raise ValueError("Incomplete S3 prefix listing")
+    raise ValueError("S3 prefix listing exceeded page limit")
 
 
 def list_guest(ci):
@@ -190,13 +233,23 @@ def discover(current, cutoff):
     if not eligible or version(eligible[0][0]) < version(current["release"]):
         raise ValueError("No eligible Firecracker release at or above the current pin")
     tag, archives = eligible[0]
-    # CI images may lag several VMM releases. Never move an existing pin back.
-    directories = dict.fromkeys(
-        release.rsplit(".", 1)[0]
-        for release, _ in eligible
-        if version(release)[:2] >= version(current["ci"])
+    # Prefer dated CI build snapshots (newest first), then fall back to legacy
+    # release-versioned firecracker-ci/vX.Y/ directories while current["ci"] is legacy.
+    dated = [ci for ci in list_dated_ci() if ci_key(ci) >= ci_key(current["ci"])][
+        :MAX_DATED_CI_CANDIDATES
+    ]
+    legacy = (
+        list(
+            dict.fromkeys(
+                release.rsplit(".", 1)[0]
+                for release, _ in eligible
+                if version(release)[:2] >= version(current["ci"])
+            )
+        )
+        if re.fullmatch(LEGACY_CI, current["ci"])
+        else []
     )
-    for ci in directories:
+    for ci in [*dated, *legacy]:
         objects = list_guest(ci)
         guest = choose_guest(ci, objects, current, cutoff)
         if guest:
@@ -271,9 +324,12 @@ def render(files, current, pins):
         updated[path] = updated[path].replace(old, new)
 
     for key, pattern in PATTERNS.items():
-        if not re.fullmatch(pattern, pins[key]) or version(pins[key]) < version(current[key]):
+        if not re.fullmatch(pattern, pins[key]):
             raise ValueError(f"Invalid or older {key}")
-    if version(pins["ci"]) > version(pins["release"])[:2]:
+        order = ci_key if key == "ci" else version
+        if order(pins[key]) < order(current[key]):
+            raise ValueError(f"Invalid or older {key}")
+    if re.fullmatch(LEGACY_CI, pins["ci"]) and version(pins["ci"]) > version(pins["release"])[:2]:
         raise ValueError("Guest CI directory is newer than the VMM")
 
     for path, count in RELEASE_COUNTS.items():
