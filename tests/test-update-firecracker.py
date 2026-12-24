@@ -144,6 +144,7 @@ class UpdateTests(unittest.TestCase):
 
         with (
             patch.object(update.subprocess, "check_output", return_value=json.dumps(releases)),
+            patch.object(update, "list_dated_ci", return_value=[]),
             patch.object(update, "list_guest", side_effect=objects),
             patch.object(update, "release_hashes", side_effect=lambda *args: {}) as runtime,
             patch.object(update, "guest_hash") as guest,
@@ -161,6 +162,7 @@ class UpdateTests(unittest.TestCase):
                 update.list_guest("v1.18")
         with (
             patch.object(update.subprocess, "check_output") as fetch,
+            patch.object(update, "list_dated_ci", return_value=[]),
             patch.object(update, "list_guest", return_value={}),
             patch.object(update, "release_hashes") as download,
         ):
@@ -171,6 +173,113 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No eligible guest"):
                 update.discover(self.old, CUTOFF)
             download.assert_not_called()
+
+    def test_list_dated_ci_paginates_filters_and_orders_newest_first(self):
+        urls = []
+        pages = [
+            (
+                b"<ListBucketResult>"
+                b"<IsTruncated>true</IsTruncated>"
+                b"<NextContinuationToken>a+b/c==</NextContinuationToken>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/4360-tmp-artifacts/</Prefix></CommonPrefixes>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/v1.15/</Prefix></CommonPrefixes>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/20261209-90f750c9a2cf-0/</Prefix></CommonPrefixes>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/20261216-389b9d58e0cc-2/</Prefix></CommonPrefixes>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/20261216-../escape/</Prefix></CommonPrefixes>"
+                b"</ListBucketResult>"
+            ),
+            (
+                b"<ListBucketResult>"
+                b"<IsTruncated>false</IsTruncated>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/20261216-389b9d58e0cc-10/</Prefix></CommonPrefixes>"
+                b"<CommonPrefixes><Prefix>firecracker-ci/20261216-nothex!-0/</Prefix></CommonPrefixes>"
+                b"</ListBucketResult>"
+            ),
+        ]
+
+        def fetch(url, timeout):
+            urls.append(url)
+            return io.BytesIO(pages[len(urls) - 1])
+
+        with patch.object(update, "urlopen", side_effect=fetch):
+            result = update.list_dated_ci()
+
+        self.assertEqual(
+            result,
+            [
+                "20261216-389b9d58e0cc-10",
+                "20261216-389b9d58e0cc-2",
+                "20261209-90f750c9a2cf-0",
+            ],
+        )
+        self.assertEqual(len(urls), 2)
+        self.assertIn("continuation-token=a%2Bb%2Fc%3D%3D", urls[1])
+
+        bad_pages = [
+            (b"<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>", "Incomplete"),
+            (b"<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>", "Invalid"),
+        ]
+        for body, message in bad_pages:
+            with patch.object(update, "urlopen", return_value=io.BytesIO(body)):
+                with self.assertRaisesRegex(ValueError, message):
+                    update.list_dated_ci()
+
+        loop_page = (
+            b"<ListBucketResult>"
+            b"<IsTruncated>true</IsTruncated>"
+            b"<NextContinuationToken>next</NextContinuationToken>"
+            b"</ListBucketResult>"
+        )
+        with patch.object(update, "urlopen", side_effect=lambda *a, **kw: io.BytesIO(loop_page)):
+            with self.assertRaisesRegex(ValueError, "page limit"):
+                update.list_dated_ci()
+
+    def test_discover_prefers_aged_dated_ci_and_never_downgrades_dated_pin(self):
+        releases = [[release("v1.19.0")]]
+        dated_dirs = [
+            "20261216-389b9d58e0cc-0",
+            "20261209-90f750c9a2cf-0",
+            "20261202-5d68cf7f7993-0",
+        ]
+        names = ["vmlinux-6.18.65", "ubuntu-24.04.squashfs"]
+
+        def objects(ci):
+            result = listing(ci, names)
+            if ci == "20261216-389b9d58e0cc-0":
+                result[next(iter(result))] = FRESH
+            return result
+
+        with (
+            patch.object(update.subprocess, "check_output", return_value=json.dumps(releases)),
+            patch.object(update, "list_dated_ci", return_value=dated_dirs),
+            patch.object(update, "list_guest", side_effect=objects) as guest_list,
+            patch.object(update, "release_hashes", side_effect=lambda *args: {}),
+            patch.object(update, "guest_hash", side_effect=lambda *args: {}),
+        ):
+            pins = update.discover(self.old, CUTOFF)
+        self.assertEqual(pins["release"], "v1.19.0")
+        self.assertEqual(pins["ci"], "20261209-90f750c9a2cf-0")
+        self.assertEqual(pins["kernel"], "vmlinux-6.18.65")
+        self.assertEqual(
+            [call.args[0] for call in guest_list.call_args_list],
+            ["20261216-389b9d58e0cc-0", "20261209-90f750c9a2cf-0"],
+        )
+
+        # Once pinned to a dated CI directory, older dated builds and legacy vX.Y are never queried.
+        dated_current = {**self.old, "ci": "20261216-389b9d58e0cc-0"}
+        with (
+            patch.object(update.subprocess, "check_output", return_value=json.dumps(releases)),
+            patch.object(update, "list_dated_ci", return_value=dated_dirs),
+            patch.object(update, "list_guest", side_effect=objects) as guest_list,
+            patch.object(update, "release_hashes") as download,
+        ):
+            with self.assertRaisesRegex(ValueError, "No eligible guest"):
+                update.discover(dated_current, CUTOFF)
+        self.assertEqual(
+            [call.args[0] for call in guest_list.call_args_list],
+            ["20261216-389b9d58e0cc-0"],
+        )
+        download.assert_not_called()
 
     def test_only_a_change_emits_a_proposal(self):
         with (
@@ -271,6 +380,30 @@ class UpdateTests(unittest.TestCase):
                 changed["x86_64"][key] = "0" * 64
             with self.assertRaises(ValueError):
                 update.render(self.files, self.current, changed)
+
+    def test_render_transitions_legacy_to_dated_ci_and_rejects_downgrades(self):
+        dated = deepcopy(self.current)
+        dated.update(ci="20261216-389b9d58e0cc-2", kernel="vmlinux-6.18.65")
+        for arch in update.ARCHES:
+            for kind in update.GUEST:
+                dated[arch][kind] = dict(
+                    bytes=12345678,
+                    digest=hashlib.sha256((arch + kind + "dated").encode()).hexdigest(),
+                )
+        rendered = update.render(self.files, self.current, dated)
+        self.assertEqual(update.read_pins(rendered), dated)
+        self.assertEqual(update.render(rendered, dated, dated), rendered)
+
+        newer_seq = deepcopy(dated)
+        newer_seq["ci"] = "20261216-389b9d58e0cc-10"
+        rendered_seq = update.render(rendered, dated, newer_seq)
+        self.assertEqual(update.read_pins(rendered_seq), newer_seq)
+
+        for older_ci in ("v1.15", "20261209-90f750c9a2cf-0", "20261216-389b9d58e0cc-2"):
+            downgrade = deepcopy(newer_seq)
+            downgrade["ci"] = older_ci
+            with self.assertRaisesRegex(ValueError, "Invalid or older ci"):
+                update.render(rendered_seq, newer_seq, downgrade)
 
 
 if __name__ == "__main__":
