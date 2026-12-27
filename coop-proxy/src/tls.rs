@@ -11,23 +11,20 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::{ClientConfig, RootCertStore};
 
 /// Build the shared client TLS configuration: standard certificate
 /// verification against the pinned `webpki-roots`, no client auth.
 pub fn client_config() -> Result<Arc<ClientConfig>> {
-    // Install the aws-lc-rs provider as the process default so the builder
-    // below (and any downstream construction) resolves it unambiguously even
-    // though it is the only provider compiled in.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if roots.is_empty() {
         anyhow::bail!("no trust anchors compiled in — refusing to run without a root store");
     }
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
 
@@ -66,9 +63,9 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
-        let server_cfg = rustls::ServerConfig::builder()
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(UNTRUSTED_CERT_DER)],
