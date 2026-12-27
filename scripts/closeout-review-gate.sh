@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# PreToolUse gate: require a closeout review on the branch the PR is created
-# FROM, at its current tip. The closeout-review skill records the verdict;
-# this hook checks only that a review was completed for that commit.
-#
-# Worktree-aware: the branch under review usually lives in a linked worktree
-# while this hook runs from the main checkout (CLAUDE_PROJECT_DIR). So we
-# (a) resolve the git context from the command's `cd` prefix or the hook-
-# provided cwd instead of the hook's own PWD, (b) take the target branch from
-# `--head` when it is given (a PR can be opened for a branch you are not on),
-# and (c) store markers under the shared git common dir so a marker written
-# from a worktree is visible from every other worktree and the main checkout.
+# Read the planned PR command as JSON on stdin. Check the branch tip's
+# review marker without executing the command. A linked worktree can share
+# review markers with the main checkout via the common Git directory.
 #
 # Fail-open by design: anything that isn't an identifiable `gh pr create` in a
 # git repo is allowed through, so the gate never wedges unrelated work.
@@ -26,7 +18,7 @@ PR_CREATE_RE='(^|[[:space:]])gh[[:space:]]+pr[[:space:]]+create([[:space:]]|$)'
 [[ "$COMMAND" =~ $PR_CREATE_RE ]] || exit 0
 
 # Locate the directory the command actually runs git/gh in: an explicit
-# `cd <dir> && ...` prefix wins, else the cwd the hook was invoked with.
+# `cd <dir> && ...` prefix wins, else the supplied cwd or the current directory.
 WORKDIR=""
 if [[ "$COMMAND" =~ ^[[:space:]]*cd[[:space:]]+([^[:space:]\&\;\|]+) ]]; then
   WORKDIR="${BASH_REMATCH[1]}"
@@ -35,7 +27,7 @@ if [[ "$COMMAND" =~ ^[[:space:]]*cd[[:space:]]+([^[:space:]\&\;\|]+) ]]; then
   # A `cd` target we can't resolve — unexpanded `~`/`$VAR`, or a path truncated
   # at its first space — must NOT suppress the fallbacks below, or the gate
   # fails open on idiomatic `cd ~/wt && gh pr create`. Drop it and let the
-  # hook-provided cwd / $PWD decide.
+  # supplied cwd or $PWD decide.
   [ -d "$WORKDIR" ] || WORKDIR=""
 fi
 [ -z "$WORKDIR" ] && WORKDIR=$(jq -r '.cwd // empty' <<<"$INPUT" 2>/dev/null || true)
@@ -136,7 +128,7 @@ current commit.
 Branch: ${BRANCH}
 HEAD:   ${HEAD_SHA}
 
-Run the closeout-review skill now (invoke it via the Skill tool). It records
+Run the closeout-review skill. It records
 the completed review verdict for this exact commit. Follow its guidance on
 draft PRs when the verdict is blocked.
 
