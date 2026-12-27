@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise current-commit review markers in the Claude compatibility hook."""
+"""Exercise current-commit review markers with the closeout review gate."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 
-HOOK = Path(__file__).resolve().parents[1] / ".claude/hooks/closeout-review-gate.sh"
+HOOK = Path(__file__).resolve().parents[1] / "scripts/closeout-review-gate.sh"
 
 
 class CloseoutReviewGateTests(unittest.TestCase):

@@ -56,8 +56,8 @@ when a material decision remains unresolved.
 Iterate on the uncommitted diff as needed. After committing fixes, run one final
 full-diff review of the branch tip intended for the PR. Record its verdict in
 one marker. After a blocked verdict, open only a **draft** PR to carry unresolved
-findings or decisions for discussion. The compatibility hook checks that the
-commit was reviewed; it does not enforce PR readiness.
+findings or decisions for discussion. Run the marker check from the
+reviewed branch before creating a PR.
 Never write the marker before the final review or for an uncommitted diff:
 
 ```bash
@@ -68,10 +68,10 @@ COMMON_DIR="$(cd "$COMMON_DIR" && pwd)"
 DIR="$COMMON_DIR/closeout-review"
 mkdir -p "$DIR"
 printf '%s %s\n' "$(git rev-parse HEAD)" "$VERDICT" > "$DIR/$(git rev-parse --abbrev-ref HEAD | tr '/' '-')"
+printf '%s\n' '{"command":"gh pr create"}' | ./scripts/closeout-review-gate.sh
 ```
 
 The marker is valid only for that commit. Writing the latest verdict replaces
 any earlier verdict for the same commit. A clean code-review verdict does not
 claim that every validation gate ran. Before marking an existing draft PR
-ready, repeat the closeout and validation checks; the PR creation hook does
-not guard that later transition.
+ready, repeat the closeout and validation checks.
