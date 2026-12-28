@@ -728,15 +728,15 @@ import os
 import pathlib
 import stat
 
-root = pathlib.Path('/var/lib/coop/firecracker/v1.18.0')
+root = pathlib.Path('/var/lib/coop/firecracker/v1.19.0')
 expected = {
     'x86_64': (
-        'b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba',
-        'ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460',
+        '2f356bb4eeb6b2a2d7985825f68d88025a15d61b3018143c641c692de9da7c7a',
+        '774afbfb220a3eceadaf33175076ae7cfcfb00ddef9d862091b0f56ab1eb51d6',
     ),
     'aarch64': (
-        '6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3',
-        '7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540',
+        'ac5ea76a9751955a0c181c0fb4574426ff948c10d332eca6fc8a2e01539aa574',
+        'f007d50446d859ca27482328fe67ade42818a4ba18f931de6091cff844cfce50',
     ),
 }[os.uname().machine]
 for path in [pathlib.Path('/var/lib/coop'), root.parent, root]:
@@ -787,7 +787,7 @@ PYPAIR
         local component
         for component in firecracker jailer; do
             if sudo -n unshare -m --propagation private sh -c '
-            mount --bind "$1" "/var/lib/coop/firecracker/v1.18.0/$2"
+            mount --bind "$1" "/var/lib/coop/firecracker/v1.19.0/$2"
             if [ -n "$5" ]; then
                 exec sudo -n -u "$3" env HOME="$4" "$6" --config "$5" up "$7" --name "$8" --no-agents
             fi

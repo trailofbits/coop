@@ -1090,7 +1090,7 @@ Remove the coop binary and, optionally, its data directories (`~/.coop` and the 
 
 On Linux, removing data also reaps each instance's stopped Firecracker jail and
 VMM identity. Uninstall leaves the shared root-owned Firecracker/jailer pair
-under `/var/lib/coop/firecracker/v1.18.0/`. An administrator can remove that
+under `/var/lib/coop/firecracker/v1.19.0/`. An administrator can remove that
 release directory once no user has a VM depending on it.
 
 ```
