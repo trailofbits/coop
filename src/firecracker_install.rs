@@ -9,14 +9,14 @@ use anyhow::{Context, Result, bail};
 use crate::host_tool::{TrustedToolPolicy, validate_trusted_path};
 use crate::sha256_hash::Sha256Hash;
 
-pub(crate) const RELEASE: &str = "v1.18.0";
+pub(crate) const RELEASE: &str = "v1.19.0";
 const INSTALL_ROOT: &str = "/var/lib/coop/firecracker";
-const X86_64_ARCHIVE: &str = "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd";
-const AARCH64_ARCHIVE: &str = "2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2";
-const X86_64_VMM: &str = "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba";
-const X86_64_JAILER: &str = "ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460";
-const AARCH64_VMM: &str = "6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3";
-const AARCH64_JAILER: &str = "7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540";
+const X86_64_ARCHIVE: &str = "400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a";
+const AARCH64_ARCHIVE: &str = "73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d";
+const X86_64_VMM: &str = "2f356bb4eeb6b2a2d7985825f68d88025a15d61b3018143c641c692de9da7c7a";
+const X86_64_JAILER: &str = "774afbfb220a3eceadaf33175076ae7cfcfb00ddef9d862091b0f56ab1eb51d6";
+const AARCH64_VMM: &str = "ac5ea76a9751955a0c181c0fb4574426ff948c10d332eca6fc8a2e01539aa574";
+const AARCH64_JAILER: &str = "f007d50446d859ca27482328fe67ade42818a4ba18f931de6091cff844cfce50";
 
 pub(crate) fn install_root() -> &'static Path {
     Path::new(INSTALL_ROOT)
@@ -142,11 +142,11 @@ mod tests {
         assert_eq!(install_root(), Path::new("/var/lib/coop/firecracker"));
         assert_eq!(
             release_dir(),
-            PathBuf::from("/var/lib/coop/firecracker/v1.18.0")
+            PathBuf::from("/var/lib/coop/firecracker/v1.19.0")
         );
         assert_eq!(
             firecracker_path(),
-            PathBuf::from("/var/lib/coop/firecracker/v1.18.0/firecracker")
+            PathBuf::from("/var/lib/coop/firecracker/v1.19.0/firecracker")
         );
         let expected = match std::env::consts::ARCH {
             "x86_64" => X86_64_ARCHIVE,
