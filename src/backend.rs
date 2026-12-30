@@ -1248,14 +1248,16 @@ pub trait VmBackend: std::fmt::Display {
     fn as_running(&self, cfg: &CoopConfig, inst: Instance) -> Result<Option<RunningInstance>>;
     /// Visit instances for an unnamed status report in input order. Lima can
     /// share one inventory while retaining the stopped/uncertain distinction.
+    /// Pass individual probe errors to the visitor. Inventory and visitor
+    /// errors still abort the report.
     fn visit_running_for_status(
         &self,
         cfg: &CoopConfig,
         instances: &[Instance],
-        visit: &mut dyn FnMut(usize, Option<RunningInstance>) -> Result<()>,
+        visit: &mut dyn FnMut(usize, Result<Option<RunningInstance>>) -> Result<()>,
     ) -> Result<()> {
         for (index, inst) in instances.iter().enumerate() {
-            visit(index, self.as_running(cfg, inst.clone())?)?;
+            visit(index, self.as_running(cfg, inst.clone()))?;
         }
         Ok(())
     }
@@ -2009,15 +2011,17 @@ impl VmBackend for LimaBackend {
         &self,
         cfg: &CoopConfig,
         instances: &[Instance],
-        visit: &mut dyn FnMut(usize, Option<RunningInstance>) -> Result<()>,
+        visit: &mut dyn FnMut(usize, Result<Option<RunningInstance>>) -> Result<()>,
     ) -> Result<()> {
-        crate::lima::visit_running_ssh_targets(cfg, instances, &mut |index, target| {
+        crate::lima::visit_running_ssh_targets(cfg, instances, &mut |index, probe| {
             let inst = instances
                 .get(index)
                 .context("Lima returned an extra instance status")?;
             visit(
                 index,
-                target.map(|target| RunningInstance::new(inst.clone(), target)),
+                probe.map(|running| {
+                    running.map(|target| RunningInstance::new(inst.clone(), target))
+                }),
             )
         })
     }

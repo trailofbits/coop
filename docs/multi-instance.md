@@ -81,7 +81,9 @@ another-project  n/a
 ### All instances
 
 `coop status` shows running instances first, followed by stopped instances.
-Each group is sorted alphabetically by name.
+Each group is sorted alphabetically by name. If a VM's status check fails,
+[`coop status`](commands.md#status) still shows the other VMs, reports
+the failure on stderr, and exits nonzero.
 
 ```
 $ coop status

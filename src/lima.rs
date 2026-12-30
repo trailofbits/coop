@@ -1136,14 +1136,16 @@ pub(crate) fn running_ssh_target(cfg: &CoopConfig, inst: &Instance) -> Result<Op
 pub(crate) fn visit_running_ssh_targets(
     cfg: &CoopConfig,
     instances: &[Instance],
-    visit: &mut dyn FnMut(usize, Option<SshTarget>) -> Result<()>,
+    visit: &mut dyn FnMut(usize, Result<Option<SshTarget>>) -> Result<()>,
 ) -> Result<()> {
-    let Some(first) = instances.first() else {
+    if instances.is_empty() {
         return Ok(());
-    };
+    }
     let home = lima_home()?;
-    seal_instance_storage(&home.join(lima_name(first)))?;
-
+    let sealed: Vec<_> = instances
+        .iter()
+        .map(|inst| seal_instance_storage(&home.join(lima_name(inst))))
+        .collect();
     let names: std::collections::HashSet<_> = instances.iter().map(lima_name).collect();
     let output = limactl_list_output()?;
     let mut entries = std::collections::HashMap::new();
@@ -1155,11 +1157,8 @@ pub(crate) fn visit_running_ssh_targets(
         let info: serde_json::Value = match serde_json::from_str(line) {
             Ok(info) => info,
             Err(error) => {
-                parse_error = Some(
-                    anyhow::Error::new(error)
-                        .context(format!("Failed to parse limactl JSON output: {line}")),
-                );
-                break;
+                parse_error = Some(error);
+                continue;
             }
         };
         if let Some(name) = info["name"].as_str().filter(|name| names.contains(*name)) {
@@ -1167,17 +1166,17 @@ pub(crate) fn visit_running_ssh_targets(
         }
     }
 
-    for (index, inst) in instances.iter().enumerate() {
-        if index != 0 {
-            seal_instance_storage(&home.join(lima_name(inst)))?;
-        }
-        let Some(info) = entries.get(lima_name(inst).as_str()) else {
-            if let Some(error) = parse_error {
-                return Err(error);
-            }
-            bail!("Lima instance '{}' is absent", inst.name);
-        };
-        visit(index, running_ssh_target_from_info(cfg, inst, info)?)?;
+    for (index, (inst, seal)) in instances.iter().zip(sealed).enumerate() {
+        let target = seal.and_then(|()| {
+            let Some(info) = entries.get(lima_name(inst).as_str()) else {
+                if let Some(error) = &parse_error {
+                    bail!("Failed to parse limactl JSON output: {error}");
+                }
+                bail!("Lima instance '{}' is absent", inst.name);
+            };
+            running_ssh_target_from_info(cfg, inst, info)
+        });
+        visit(index, target)?;
     }
     Ok(())
 }
@@ -4134,7 +4133,7 @@ exec /bin/sleep 15
         let mut visited = Vec::new();
         crate::backend::LimaBackend
             .visit_running_for_status(&cfg, &instances[..2], &mut |index, running| {
-                visited.push((index, running.is_some()));
+                visited.push((index, running.unwrap().is_some()));
                 Ok(())
             })
             .unwrap();
@@ -4147,32 +4146,35 @@ exec /bin/sleep 15
             1
         );
 
-        fs::write(
-            root.join("inventory"),
-            "{\"name\":\"coop-alpha\",\"status\":\"Stopped\"}\ninvalid\n",
-        )
-        .unwrap();
-        fs::write(root.join("count"), "").unwrap();
-        visited.clear();
-        let error = crate::backend::LimaBackend
-            .visit_running_for_status(&cfg, &instances[..2], &mut |index, running| {
-                visited.push((index, running.is_some()));
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Failed to parse limactl JSON output")
-        );
-        assert_eq!(visited, [(0, false)]);
-        assert_eq!(
-            fs::read_to_string(root.join("count"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
+        for (first, reason) in [
+            ("invalid", "Failed to parse limactl JSON output"),
+            ("", "absent"),
+            (r#"{"name":"coop-alpha","status":"Starting"}"#, "Starting"),
+            (
+                r#"{"name":"coop-alpha","status":"Running"}"#,
+                "sshLocalPort",
+            ),
+        ] {
+            fs::write(
+                root.join("inventory"),
+                format!("{first}\n{{\"name\":\"coop-beta\",\"status\":\"Stopped\"}}\n"),
+            )
+            .unwrap();
+            fs::write(root.join("count"), "").unwrap();
+            let mut results = Vec::new();
+            crate::backend::LimaBackend
+                .visit_running_for_status(&cfg, &instances[..2], &mut |index, running| {
+                    assert_eq!(index, results.len());
+                    results.push(running.map(|instance| instance.is_some()));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(results.len(), 2);
+            let error = results[0].as_ref().unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert!(matches!(results[1], Ok(false)));
+            assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "query\n");
+        }
         fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Stopped\"}\n").unwrap();
         fs::write(root.join("count"), "").unwrap();
         assert_eq!(
@@ -4233,6 +4235,12 @@ exec /bin/sleep 15
                 .count(),
             2
         );
+        let error = crate::backend::LimaBackend
+            .visit_running_for_status(&cfg, &instances[..2], &mut |_, _| {
+                anyhow::bail!("a failed inventory must not produce rows")
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("limactl list failed"));
         fs::remove_file(root.join("fail")).unwrap();
         assert_eq!(list_running(&instances), vec![true, false, false]);
         fs::write(root.join("inventory"), "{\"name\":\"coop-alpha\",\"status\":\"Running\"}\n{\"name\":\"coop-beta\",\"status\":\"Running\"}\n").unwrap();
@@ -4240,6 +4248,39 @@ exec /bin/sleep 15
         std::os::unix::fs::symlink(root.join("outside"), root.join("coop-alpha")).unwrap();
         assert_eq!(list_running(&instances), vec![false, true, false]);
         assert!(probe_running_states(&instances[..2]).is_err());
+        fs::create_dir(&instances[1].dir).unwrap();
+        fs::write(
+            instances[1].dir.join("instance.json"),
+            r#"{"name":"beta","index":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("inventory"),
+            concat!(
+                r#"{"name":"coop-alpha","status":"Stopped"}"#,
+                "\n",
+                r#"{"name":"coop-beta","status":"Running","sshLocalPort":2222}"#,
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("count"), "").unwrap();
+        let mut results = Vec::new();
+        crate::backend::LimaBackend
+            .visit_running_for_status(&cfg, &instances[..2], &mut |index, probe| {
+                assert_eq!(index, results.len());
+                results.push(
+                    probe.map(|running| running.map(|vm| vm.target().connection_description())),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_err());
+        assert_eq!(
+            results[1].as_ref().unwrap().as_deref(),
+            Some("127.0.0.1:2222")
+        );
+        assert_eq!(fs::read_to_string(root.join("count")).unwrap(), "query\n");
         fs::remove_file(root.join("coop-alpha")).unwrap();
         fs::write(root.join("count"), "").unwrap();
         assert!(list_running(&[]).is_empty());
