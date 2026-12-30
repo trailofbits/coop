@@ -2614,27 +2614,35 @@ pub(crate) fn cmd_status(
     } else {
         let instances = cfg.list_instances()?;
         let mut statuses = Vec::with_capacity(instances.len());
+        let mut failures = Vec::new();
         be.visit_running_for_status(cfg, &instances, &mut |index, running| {
             anyhow::ensure!(
-                index == statuses.len(),
+                index == statuses.len() + failures.len(),
                 "Backend returned out-of-order instance status"
             );
             let inst = instances
                 .get(index)
                 .context("Backend returned an extra instance status")?;
-            statuses.push(instance_status_from_running(be, inst, running)?);
+            match running.and_then(|running| instance_status_from_running(be, inst, running)) {
+                Ok(status) => statuses.push(status),
+                Err(error) => failures.push(format!("{}: {error:#}", inst.name)),
+            }
             Ok(())
         })?;
         anyhow::ensure!(
-            statuses.len() == instances.len(),
+            statuses.len() + failures.len() == instances.len(),
             "Backend returned an incomplete instance status inventory"
         );
 
         if json_out {
-            return json::render_json(&statuses);
+            json::render_json(&statuses)?;
+        } else if !statuses.is_empty() || instances.is_empty() {
+            write_instance_status(std::io::stdout().lock(), &mut statuses, be)
+                .context("Failed to write status")?;
         }
-        write_instance_status(std::io::stdout().lock(), &mut statuses, be)
-            .context("Failed to write status")?;
+        if !failures.is_empty() {
+            bail!("Failed to read instance status:\n{}", failures.join("\n"));
+        }
     }
     Ok(())
 }

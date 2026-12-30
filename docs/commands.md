@@ -27,7 +27,7 @@ Commands that operate on a running VM, including `shell`, `exec`, and the
 agent launchers, select it automatically when exactly one VM is running.
 `start` selects the only stopped VM. Commands such as `stop`, `destroy`,
 and `resize` select from all registered instances. Pass a name when the
-selection is ambiguous. Bare `list` and `status` show the whole inventory.
+selection is ambiguous. Bare `list` and [`status`](#status) check all discovered instances.
 
 ## Commands
 
@@ -439,6 +439,14 @@ coop status [NAME]
 coop status
 coop status my-project
 ```
+
+If a discovered VM's status cannot be read, `coop status` still reports the other VMs,
+names each failed VM on stderr, and exits nonzero. The totals and JSON array
+include only successful results. If every VM fails, stdout is empty in text
+mode and `[]` in JSON mode. Check the exit status before treating the report
+as a complete inventory. A failed shared inventory query still stops the
+command. An unavailable usage measurement alone does not omit a running VM.
+Discovery still skips corrupt `instance.json` files with a warning.
 
 With `--json`, a bare `coop status` emits a JSON array and `coop status NAME`
 emits a single object. Each carries the common fields — `name`, `state`
